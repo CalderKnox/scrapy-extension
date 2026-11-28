@@ -551,8 +551,12 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         return kwargs
 
     @staticmethod
-    def _response_decode_kwargs(snapshot: _RedisConnectionSnapshot) -> dict[str, str]:
-        """Make opt-in response decoding lossless for byte-oriented contracts."""
+    def _response_decode_kwargs(snapshot: _RedisConnectionSnapshot) -> dict[str, Any]:
+        """Make opt-in response decoding lossless for byte-oriented contracts.
+
+        Returned as a generic kwargs bag for ``**`` expansion into SDK factories;
+        a concrete value type would be checked against every factory parameter.
+        """
         return (
             {"encoding_errors": "surrogateescape"} if snapshot.decode_responses else {}
         )
