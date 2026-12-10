@@ -66,7 +66,7 @@ services:
     # ES-compatible (e.g. OpenSearch) but the package's ElasticSearchBackend
     # uses the official elasticsearch-py client which expects ES APIs.
     # Version tracks the locked elasticsearch-py client (R50 contract test).
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.1
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
     container_name: scrapy-ext-es
     ports:
       - "127.0.0.1:9200:9200"
