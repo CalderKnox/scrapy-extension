@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from datetime import date, time, timedelta
 from decimal import Decimal
@@ -137,8 +138,34 @@ def test_ci_uploads_audit_report_even_when_the_scan_fails() -> None:
     }
 
 
-def test_integration_ci_and_compose_share_locked_elasticsearch_contract() -> None:
-    """R50: CI/Compose image versions derive from the exact locked client."""
+_ELASTICSEARCH_IMAGE_PREFIX = "docker.elastic.co/elasticsearch/elasticsearch:"
+
+
+def _elasticsearch_image_version(image: str) -> str:
+    """Return the pinned version from a fully-qualified Elasticsearch image."""
+    assert image.startswith(_ELASTICSEARCH_IMAGE_PREFIX), image
+    version = image.removeprefix(_ELASTICSEARCH_IMAGE_PREFIX)
+    # Reject digests, moving tags (``latest``, ``9.6``) and suffixes: the pin
+    # must name one immutable, released server version.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+    return version
+
+
+def _elasticsearch_major_minor(version: str) -> tuple[str, str]:
+    major, minor, _patch = version.split(".")
+    return major, minor
+
+
+def test_integration_ci_and_compose_track_locked_elasticsearch_minor() -> None:
+    """R50: CI/Compose images track the locked client's major.minor line.
+
+    Elasticsearch ships its Python client and server on independent patch
+    cadences: a client is supported against any server in the same
+    major.minor line (``ci.yml`` already requires the server minor to stay on
+    par with the client). The pins therefore must share the locked client's
+    ``major.minor`` -- not its exact patch -- while still naming one
+    immutable, fully-qualified release.
+    """
     repository_root = Path(__file__).resolve().parents[1]
     workflow = yaml.safe_load(
         (repository_root / ".github" / "workflows" / "ci.yml").read_text(
@@ -156,14 +183,21 @@ def test_integration_ci_and_compose_share_locked_elasticsearch_contract() -> Non
         for package in lock["package"]
         if package["name"] == "elasticsearch"
     )
+    client_minor = _elasticsearch_major_minor(elasticsearch_version)
 
     integration_job = workflow["jobs"]["integration-tests"]
-    expected_image = (
-        f"docker.elastic.co/elasticsearch/elasticsearch:{elasticsearch_version}"
-    )
+    workflow_image = integration_job["services"]["elasticsearch"]["image"]
+    compose_image = compose["services"]["elasticsearch"]["image"]
     assert integration_job["timeout-minutes"] == 30
-    assert integration_job["services"]["elasticsearch"]["image"] == expected_image
-    assert compose["services"]["elasticsearch"]["image"] == expected_image
+    assert workflow_image == compose_image
+    assert (
+        _elasticsearch_major_minor(_elasticsearch_image_version(workflow_image))
+        == client_minor
+    )
+    assert (
+        _elasticsearch_major_minor(_elasticsearch_image_version(compose_image))
+        == client_minor
+    )
 
 
 def test_integration_ci_keeps_external_socket_access_restricted() -> None:
