@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — design documentation and regression coverage
+
+- The [design index](../docs/02-design/README.md) links architecture checks
+  and delivery decisions to their tests. The September architecture review
+  and November codebase map are in the [archive](../docs/08-archive/README.md).
+- Regression tests cover concurrent acknowledgement attempts, strict
+  durability receipts, adapter import boundaries, and design record links.
+- Reusable AI-DLC template space is tracked while transient local runtime
+  state and project-local MCP configuration remain outside Git.
+
+### Removed — Cursor Cloud Agent bootstrap
+
+- The tracked `.cursor` bootstrap scripts are gone. Local agent tooling state
+  (`.cursor`, `.codegraph`, `.benchmarks`, `.mcp.json`) now stays outside Git.
+
 ### Added — artifact provenance and tag-driven releases
 
 - **Release artifacts carry verified build provenance, and a tag creates the
