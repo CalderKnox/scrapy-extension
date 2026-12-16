@@ -16,11 +16,17 @@ docs/superpowers/*
 !docs/superpowers/plans/
 docs/superpowers/plans/*
 !docs/superpowers/plans/2026-04-18-rocketmq-backend.md
-aaa
+!docs/01-adrs/[0-9]*.md
+!docs/02-design/01-decisions/[0-9]*.md
+!docs/08-archive/superpowers/2026-04-18-rocketmq-backend.md
+
 .pytest_cache/
 .tox/
 .omc
 .sisyphus
+.codegraph
+.benchmarks
+.cursor
 
 ### VisualStudioCode template
 .vscode/*
@@ -385,8 +391,39 @@ cython_debug/
 # Agent/orchestration tooling state (local only — never commit)
 .claude-flow/
 .swarm/
+.mcp.json
 agentdb.rvf
 agentdb.rvf.lock
 ruvector.db
 *.rvf
 *.rvf.lock
+
+# BEGIN AI-DLC:gitignore
+# AI-DLC: local working files
+aidlc/active-space
+aidlc/spaces/*/intents/active-intent
+aidlc/.aidlc-clone-id
+aidlc.settings.local.json
+aidlc/.aidlc-unit-scope.json
+aidlc/.aidlc-unit-parked
+aidlc/.aidlc-claim-generations.json
+aidlc/.aidlc-unit-participant
+aidlc/.aidlc-claim-registry.json
+aidlc/.aidlc-unit-releases/
+aidlc/.aidlc-unit-merges/
+aidlc/.aidlc-active-space-*.tmp
+aidlc/active-memory/
+aidlc/.aidlc-sessions/
+aidlc/.aidlc-request-text/
+aidlc/spaces/*/intents/.aidlc-*
+**/aidlc/spaces/*/intents/**/.aidlc-engine/
+**/aidlc/spaces/*/intents/**/.aidlc-sensors/
+aidlc/spaces/*/knowledge/documentkb/.journal/
+aidlc/spaces/*/knowledge/.sources.local.json
+aidlc/spaces/*/intents/*/runtime-graph.json
+aidlc/spaces/*/intents/*/.aidlc-*
+aidlc/diagnostics/
+.aidlc/worktree-meta.json
+.aidlc/base-source-listing.tsv
+.claude/settings.local.json
+# END AI-DLC:gitignore
