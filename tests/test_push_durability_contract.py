@@ -1,22 +1,9 @@
-"""U1 — pin ``_push_is_durable`` on the 7 real durable queue backends.
-
-The distributed-dedup value proposition depends on the scheduler seeing a durable
-push so it publishes a persistent cross-worker dedup marker (rather than a
-process-local shadow) on the enqueue path. Each of these 7 backends sets
-``_push_is_durable = True``; the production durability gate is
-``self._push_is_durable is True`` (base.py:590). This test pins that identity
-check on each real backend class so a regression (the ClassVar deleted or
-flipped to False) fails the build instead of silently breaking cross-worker
-dedup with zero signal — the same "mock the helper, not the real client"
-false-green anti-pattern that bit R-es-qlen/#65 and R-kqlen/#68.
-
-Only RabbitMQ overrides ``_push_with_durability`` (rabbitmq.py:935); it is
-covered by tests/test_rabbitmq_backend.py and is intentionally excluded here.
-The classification method itself is shared base code; the per-backend risk is
-the flag, which this pins directly against the real classes.
-"""
+"""Check backend durability defaults and per-operation evidence."""
 
 from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,6 +15,7 @@ from scrapy_extension.backends.pulsar import PulsarBackend
 from scrapy_extension.backends.redis import RedisBackend
 from scrapy_extension.backends.rocketmq import RocketMQBackend
 from scrapy_extension.backends.sqs import SqsBackend
+from scrapy_extension.queue.strategies.base import _PreparedQueuePush
 
 DURABLE_BACKEND_CLASSES = [
     RedisBackend,
@@ -53,3 +41,13 @@ def test_base_default_is_not_durable() -> None:
     explicit ``_push_is_durable = True`` declaration passes the pin above — a
     backend that dropped the ClassVar would inherit False and fail."""
     assert QueueBackend._push_is_durable is False
+
+
+@pytest.mark.parametrize("receipt", [True, False, 1, 0, None, "yes", object()])
+def test_prepared_route_accepts_only_literal_true(receipt):
+    commit = Mock(return_value=receipt)
+    route = _PreparedQueuePush(backend_route=True, _commit=commit)
+    with pytest.raises(FrozenInstanceError):
+        route.backend_route = False
+    assert route.commit(b"payload", require_durable=True) is (receipt is True)
+    commit.assert_called_once_with(b"payload", True)
