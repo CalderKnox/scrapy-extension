@@ -213,3 +213,22 @@ def test_blocked_failure_fences_concurrent_nack_then_restores_ack_retry():
     assert attempts == 2
     assert backend.ack.call_count == 2
     backend.nack.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["ack", "nack"])
+@pytest.mark.parametrize("second", ["ack", "nack"])
+def test_contender_returns_before_broker_callback_finishes(first, second):
+    backend = Mock(spec=QueueBackend)
+    delivery = _BoundQueueAckToken(backend, "physical-q", "raw-token")
+    contender = threading.Thread(target=getattr(delivery, second), daemon=True)
+
+    def settle(*args, **kwargs):
+        contender.start()
+        contender.join(timeout=2)
+        assert not contender.is_alive()
+        assert delivery.state == "pending"
+
+    getattr(backend, first).side_effect = settle
+    getattr(delivery, first)()
+    assert delivery.state == f"{first}ed"
+    assert len(backend.method_calls) == 1
