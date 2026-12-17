@@ -1072,7 +1072,14 @@ class BackendPipeline:
                     # this teardown after the backend call returns.
                     self._close_waiting_for_stores = True
                     return
-                self._store_condition.wait()
+                try:
+                    self._store_condition.wait()
+                except BaseException:
+                    # Keep stores fenced, but let a retry claim teardown.
+                    self._close_owner_thread_id = None
+                    self._close_waiting_for_stores = False
+                    self._store_condition.notify_all()
+                    raise
             self._close_waiting_for_stores = False
 
         primary_error: BaseException | None = None
