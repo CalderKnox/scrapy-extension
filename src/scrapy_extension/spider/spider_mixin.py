@@ -1623,13 +1623,13 @@ class BackendSpiderMixin(Spider):
                     queue.set_monitor(monitor, pop_rate_window_s=window)
             return cast(BackendQueue, queue)
 
-        if name is None:
-            name = self._mixin_queue_key()
         manager, construction = reserved
         factory_scheduler: BackendScheduler | None = None
         candidate: BackendQueue | None = None
         previous_claim: str | None = None
         try:
+            if name is None:
+                name = self._mixin_queue_key()
             with self._lifecycle_lock:
                 if not self._construction_is_current_locked(construction, manager):
                     raise RuntimeError("queue construction was invalidated by close")
@@ -1721,6 +1721,7 @@ class BackendSpiderMixin(Spider):
             close_parent_after_cleanup = False
             authoritative_cleanup: Deferred[Any] | None = None
             if factory_scheduler is not None:
+                assert name is not None  # Key resolution precedes factory creation.
                 had_snapshot_manager = (
                     factory_scheduler._snapshot_connection_manager is not None
                 )
