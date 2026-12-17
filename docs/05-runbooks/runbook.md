@@ -69,6 +69,22 @@ ports and the discovered Redis master accept TLS using the configured CA.
 verification is enabled by default. The backend never downgrades Sentinel
 discovery to plaintext when the Redis data-plane TLS flag is set.
 
+## Recovery checks
+
+- **Depth probe fails:** On a connection error or open circuit breaker,
+  `next_request()` still attempts a pop, even if backpressure was paused. The
+  pause flag stays unchanged. Check connectivity and broker backlog; unknown
+  depth is not zero.
+- **Synchronous pipeline close interrupted while waiting for stores:** New items remain
+  blocked. Let active stores finish, then retry `close_spider()` on the same
+  pipeline. Do not release its manager manually.
+- **Invalid default queue identity:** Correct the spider name or retry
+  `get_queue()` on the same spider with the intended literal queue name.
+  Verify the destination before sending traffic.
+- **Ring buffer restore:** The recovery log runs after the buffer lock is
+  released. Treat its count as items restored, not current depth; consumers
+  may already have popped work.
+
 ## Timeout ownership
 
 `SCRAPY_REACTOR_IO_TIMEOUT` bounds caller-visible waits and caps connection

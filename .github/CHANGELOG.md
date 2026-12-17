@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — recovery and shutdown
+
+- Synchronous pipeline shutdown can be retried after an interrupted wait for in-flight
+  stores. New stores remain blocked.
+- Ring buffer restores now log success after releasing the queue lock.
+- The scheduler still fetches ready requests without changing its pause state
+  when a connection failure or open circuit breaker prevents a queue depth check.
+- Spiders can retry queue creation with an explicit name after resolving the
+  default queue key fails.
+
 ### Changed — design documentation and regression coverage
 
 - The [design index](../docs/02-design/README.md) links architecture checks
