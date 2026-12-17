@@ -3605,7 +3605,12 @@ class BackendScheduler:
                 # crash or stall — matches has_pending_requests' error handling.
                 try:
                     depth = len(queue)
-                except (QueueError, NotImplementedError):
+                except (
+                    QueueError,
+                    NotImplementedError,
+                    BackendConnectionError,
+                    CircuitBreakerOpenError,
+                ):
                     depth = None
                 if depth is not None:
                     # _resume_at defaults to _pause_at in __init__, so it is non-None
