@@ -348,11 +348,11 @@ class RingBufferQueueStrategy(QueueStrategy):
                 self._dropped = previous_dropped
                 raise
             self._not_full.notify_all()
-            if decoded:
-                try:
-                    logger.info(
-                        "RingBufferQueueStrategy restore: recovered %d item(s) from snapshot.",
-                        len(decoded),
-                    )
-                except BaseException:
-                    pass
+        if decoded:
+            try:
+                logger.info(
+                    "RingBufferQueueStrategy restore: recovered %d item(s) from snapshot.",
+                    len(decoded),
+                )
+            except BaseException:
+                pass
