@@ -322,26 +322,36 @@ class SnapshotRepository:
             chunk_key = ""
 
     @staticmethod
-    def _chunk_key(key: str, generation: str, index: int) -> str:
+    def _chunk_key(
+        key: str,
+        generation: str,
+        index: int,
+        *,
+        logical_digest: str | None = None,
+    ) -> str:
         """Return a generation-addressable key for new manifests.
 
         The logical-key digest keeps the key bounded and opaque while the
         generation remains discoverable by a controlled maintenance scan. Older
         manifests continue using :meth:`_legacy_chunk_key` and are never guessed
-        during GC.
+        during GC. Callers that already hashed the logical key may pass its
+        ``logical_digest`` to avoid rehashing once per chunk.
         """
-        logical_digest = ""
+        digest = ""
         chunk_key = ""
         try:
-            logical_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-            chunk_key = (
-                f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:{generation}:{index}"
+            digest = (
+                logical_digest
+                if logical_digest is not None
+                else hashlib.sha256(key.encode("utf-8")).hexdigest()
             )
+            chunk_key = f"{_CURRENT_CHUNK_KEY_PREFIX}{digest}:{generation}:{index}"
             return chunk_key
         finally:
             key = ""
             generation = ""
-            logical_digest = ""
+            logical_digest = None
+            digest = ""
             chunk_key = ""
 
     @staticmethod
@@ -833,9 +843,11 @@ class SnapshotRepository:
                     )
                     identity = b""
                 else:
-                    chunk_key = (
-                        f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:"
-                        f"{manifest.generation}:{index}"
+                    chunk_key = self._chunk_key(
+                        key,
+                        manifest.generation,
+                        index,
+                        logical_digest=logical_digest,
                     )
                 chunk, retrieve_failed = self._retrieve(chunk_key)
                 if retrieve_failed:
@@ -1484,8 +1496,11 @@ class SnapshotRepository:
             for index in range(chunks):
                 start = index * self._chunk_bytes
                 chunk = payload[start : start + self._chunk_bytes]
-                chunk_key = (
-                    f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:{generation}:{index}"
+                chunk_key = self._chunk_key(
+                    key,
+                    generation,
+                    index,
+                    logical_digest=logical_digest,
                 )
                 if not self._store(chunk_key, chunk):
                     return "Snapshot chunk write failed."

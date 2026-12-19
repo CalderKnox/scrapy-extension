@@ -907,13 +907,6 @@ class BackendDupeFilter:
             self._remove_legacy_reservation_locked(reservation)
 
     @staticmethod
-    def _legacy_request_is(
-        reservation: _LegacyReservation,
-        request: object,
-    ) -> bool:
-        return reservation.request_ref() is request
-
-    @staticmethod
     def _remove_receipt_from_table_locked(
         table: dict[int, deque[_LegacyReservation]],
         reservation: _LegacyReservation,
