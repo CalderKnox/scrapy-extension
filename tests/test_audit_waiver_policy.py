@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from datetime import date
@@ -206,4 +207,71 @@ def test_waiver_rejects_non_object_fixture(tmp_path: Path) -> None:
     fixture_path.write_text("[]", encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="JSON object"):
+        validate_waivers(checkout, today=date(2026, 8, 18))
+
+
+def test_waiver_rejects_malformed_advisory_and_owner(tmp_path: Path) -> None:
+    advisory_dir = tmp_path / "advisory"
+    advisory_dir.mkdir()
+    checkout = _policy_checkout(advisory_dir)
+    _rewrite_waiver(
+        checkout,
+        'advisory = "PYSEC-2017-83"',
+        'advisory = "not-an-advisory-id"',
+    )
+    with pytest.raises(WaiverPolicyError, match="uppercase identifier"):
+        validate_waivers(checkout, today=date(2026, 8, 18))
+
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    owner_checkout = _policy_checkout(owner_dir)
+    _rewrite_waiver(owner_checkout, 'owner = "@azwpayne"', 'owner = "@bad!owner"')
+    with pytest.raises(WaiverPolicyError, match="accountable @owner"):
+        validate_waivers(owner_checkout, today=date(2026, 8, 18))
+
+
+def test_waiver_canonicalizes_package_name_for_lock_lookup(tmp_path: Path) -> None:
+    checkout = _policy_checkout(tmp_path)
+    _rewrite_waiver(checkout, 'package = "scrapy"', 'package = "Scrapy"')
+
+    assert validate_waivers(checkout, today=date(2026, 8, 18)) == ["PYSEC-2017-83"]
+
+
+def test_waiver_rejects_multiple_waivers(tmp_path: Path) -> None:
+    checkout = _policy_checkout(tmp_path)
+    fixture_path = checkout / ".github" / "audit-fixtures" / "PYSEC-2017-83.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    fixture["advisory"] = "PYSEC-2017-84"
+    fixture_path.with_name("PYSEC-2017-84.json").write_text(
+        json.dumps(fixture), encoding="utf-8"
+    )
+    waiver_path = checkout / ".github" / "audit-waivers.toml"
+    waiver_path.write_text(
+        waiver_path.read_text(encoding="utf-8")
+        + """
+[[waivers]]
+advisory = "PYSEC-2017-84"
+package = "scrapy"
+affected-range = ">=0.7,<=2.15.2"
+waived-lock-range = ">2.15.2,<3"
+rationale = "Second waiver fixture used only to verify the single-waiver CI invariant."
+owner = "@azwpayne"
+expires = 2026-12-31
+evidence-fixture = ".github/audit-fixtures/PYSEC-2017-84.json"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(WaiverPolicyError, match="exactly one waiver"):
+        validate_waivers(checkout, today=date(2026, 8, 18))
+
+
+def test_waiver_rejects_lock_package_missing_name(tmp_path: Path) -> None:
+    checkout = _policy_checkout(tmp_path)
+    (checkout / "uv.lock").write_text(
+        'version = 1\n[[package]]\nversion = "1.0.0"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(WaiverPolicyError, match="missing a name"):
         validate_waivers(checkout, today=date(2026, 8, 18))

@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tomllib
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import Version
+
+# Advisory identifiers from OSV/PyPA/GitHub/CVE feeds: an uppercase namespace
+# followed by at least one hyphen-separated alphanumeric segment.
+_ADVISORY_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9]+)+$")
+# GitHub-style @owner handle; reject punctuation, spaces, and bare "@".
+_OWNER_PATTERN = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9-]*$")
 
 
 class WaiverPolicyError(ValueError):
@@ -30,11 +38,13 @@ def _locked_versions(lock_path: Path) -> dict[str, set[str]]:
             raise WaiverPolicyError("uv.lock package entries must be tables")
         if "version" not in package:
             continue
+        if "name" not in package:
+            raise WaiverPolicyError("uv.lock package entry is missing a name")
         name = package["name"]
         version = package["version"]
         if not isinstance(name, str) or not isinstance(version, str):
             raise WaiverPolicyError("uv.lock package name and version must be strings")
-        versions.setdefault(name.lower(), set()).add(version)
+        versions.setdefault(canonicalize_name(name), set()).add(version)
     return versions
 
 
@@ -86,6 +96,11 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
             raise WaiverPolicyError(
                 f"{advisory!r} advisory must not contain whitespace"
             )
+        if _ADVISORY_ID_PATTERN.fullmatch(advisory) is None:
+            raise WaiverPolicyError(
+                f"{advisory!r} advisory must be an uppercase identifier such as "
+                "PYSEC-2017-83 or GHSA-xxxx-xxxx-xxxx"
+            )
         if advisory in approved:
             raise WaiverPolicyError(f"duplicate waiver for {advisory}")
         if not isinstance(package, str) or not package.strip():
@@ -93,12 +108,8 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
         package = package.strip().lower()
         if any(character.isspace() for character in package):
             raise WaiverPolicyError(f"{advisory} package must not contain whitespace")
-        if (
-            not isinstance(owner, str)
-            or not owner.startswith("@")
-            or len(owner) < 2
-            or any(character.isspace() for character in owner)
-        ):
+        package = canonicalize_name(package)
+        if not isinstance(owner, str) or _OWNER_PATTERN.fullmatch(owner) is None:
             raise WaiverPolicyError(f"{advisory} must have an accountable @owner")
         if not isinstance(rationale, str) or len(rationale.strip()) < 40:
             raise WaiverPolicyError(f"{advisory} rationale is not substantive")
@@ -190,23 +201,19 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
             )
         approved.append(advisory)
 
+    if len(approved) != 1:
+        raise WaiverPolicyError("CI supports exactly one waiver")
     return approved
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     try:
-        approved = validate_waivers(root, today=date.today())
+        approved = validate_waivers(root, today=datetime.now(UTC).date())
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         print(f"audit waiver policy failed: {error}", file=sys.stderr)
         return 1
 
-    if len(approved) != 1:
-        print(
-            "audit waiver policy failed: CI supports exactly one waiver",
-            file=sys.stderr,
-        )
-        return 1
     print(approved[0])
     return 0
 
