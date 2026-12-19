@@ -18,7 +18,12 @@ keep state in one worker only.
 
 ## Contract at a glance
 
-The default configuration — `passthrough` queue strategy, `set` deduplication, and `passthrough` storage — gives multi-worker crawls crash-safe, at-least-once scheduler admission: the bundled scheduler publishes a persistent seen marker only after the queue accepts the request durably. It does not promise a cross-worker single winner for a brand-new fingerprint, item-pipeline at-least-once delivery, or cross-worker state for opt-in per-process strategies.
+Three independent contracts govern a deployment: scheduler admission is safe
+by default, opt-in strategies trade cross-worker state for local scheduling,
+and item durability follows the storage strategy you choose. It does not
+promise a cross-worker single winner for a brand-new fingerprint, item-pipeline
+at-least-once delivery, or cross-worker state for opt-in per-process
+strategies.
 
 - **Default guarantees:** queue-before-marker publication with exact stored membership for `set`; per-message ack tokens under `CONCURRENT_REQUESTS > 1` for deferred-ack backends; JSON-only serialization with no code execution; whole-string name validation; lazy optional backend dependencies via PEP 562; and a shipped `py.typed` marker.
 - **Key limits:** `delay`, `throttle`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom`, and `cuckoo` keep state per process; concurrent workers may both enqueue the same new request; ACK is tied to downloader response delivery, not callback or pipeline completion; `batched` storage and stateful snapshots can lose buffered or held work on a hard crash; Bloom filter allocations are capped at 128 MiB per instance; Memcached keys are capped at 250 bytes and Elasticsearch names at 256 UTF-8 bytes.
@@ -356,7 +361,7 @@ SCRAPY_STORAGE_BACKEND_SETTINGS = {"uri": "mongodb://mongo:27017", "database": "
 
 Defaults preserve prior behavior exactly: `passthrough` queue, `set` dedup, and `passthrough` storage keep the distributed behavior, while opt-in stateful strategies trade cross-worker safety for local scheduling. Each layer is selected by one Scrapy setting with no code changes.
 
-Three strategy layers sit above the backend interfaces, selected via Scrapy settings — no code change required. Defaults preserve prior behavior exactly.
+Three strategy layers sit above the backend interfaces, selected via Scrapy settings — no code change required.
 
 ### Dedup strategy — `SCRAPY_DEDUP_STRATEGY`
 

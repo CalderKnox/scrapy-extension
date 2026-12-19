@@ -474,8 +474,8 @@ required. Names are case-sensitive: use lowercase `passthrough` or `batched`.
 ```python
 # settings.py
 SCRAPY_STORAGE_STRATEGY = "batched"
-# Default is 2 × the batch threshold (200 with the bundled threshold of 100).
-# Must be an integer no smaller than that threshold.
+# Default is 2 × the fixed 100-item batch threshold, i.e. 200; no setting
+# exposes the threshold. Must be an integer no smaller than 100.
 SCRAPY_STORAGE_BUFFER_MAX_PENDING = 200
 # Optional positive seconds; None (the default) disables age-based flushing.
 SCRAPY_STORAGE_BUFFER_MAX_AGE_S = 60.0

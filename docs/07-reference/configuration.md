@@ -20,11 +20,12 @@
   finite unsigned decimal floats, exact `BackendType` or registered strings for
   `backend_type`, and JSON arrays for list values from the environment.
 - **Key limits:** Redis namespaces are 1–128 characters matching
-  `[a-zA-Z0-9._-]+`; Elasticsearch names are capped at 256 UTF-8 bytes;
-  Memcached direct storage keys are limited to 250 bytes; Bloom and Cuckoo
-  allocations are capped at 128 MiB; remote plaintext or HTTP is denied by
-  default; bundled URI/DSN validators reject userinfo and credential-bearing
-  query options.
+  `[a-zA-Z0-9._-]+`; Elasticsearch logical names are capped at 256 UTF-8
+  bytes and configured index names are 1–255 ASCII characters starting with a
+  lowercase letter or digit; Memcached direct storage keys are limited to 250
+  bytes; Bloom and Cuckoo allocations are capped at 128 MiB; remote plaintext
+  or HTTP is denied by default; bundled URI/DSN validators reject userinfo and
+  credential-bearing query options.
 - **Error family:** direct explicit-argument construction raises pydantic
   `ValidationError` for field bounds/enums and some scalar-grammar failures;
   `ConfigurationError` covers cross-field, capability, unknown-name,
@@ -32,12 +33,6 @@
   failures. Component and connection-manager startup rebuild both families as
   redacted `ConfigurationError`, and `model_validate*()` share the redacted
   boundary.
-
-## Summary
-
-Environment-variable and settings-model lookup for the global controls shared by all components.
-
-## Reference
 
 `Settings` uses the `SCRAPY_` prefix (case-insensitive), rejects unknown constructor fields, and supports environment-variable loading. Backend settings use their own prefix: `SCRAPY_REDIS_`, `SCRAPY_MONGO_`, `SCRAPY_KAFKA_`, `SCRAPY_RABBITMQ_`, `SCRAPY_ELASTICSEARCH_`, `SCRAPY_ROCKETMQ_`, `SCRAPY_PULSAR_`, `SCRAPY_MEMCACHED_`, `SCRAPY_SQS_`, and `SCRAPY_DYNAMODB_`.
 
@@ -58,7 +53,7 @@ Component and strategy settings parsed by the factories use the same strict nume
 | `SCRAPY_QUEUE_STRATEGY` | `passthrough` | Queue scheduling strategy; see [Queue semantics](../../README.md#queue-semantics--scrapy_queue_strategy). |
 | `SCRAPY_STORAGE_STRATEGY` | `passthrough` | `passthrough` or `batched`. |
 | `SCRAPY_STORAGE_BUFFER_MAX_AGE_S` | unset (`None`) | Optional age-based flush window for `batched` storage. |
-| `SCRAPY_STORAGE_BUFFER_MAX_PENDING` | unset (`None`; defaults to 2× threshold) | Accepted-but-unpersisted item cap for `batched` storage. |
+| `SCRAPY_STORAGE_BUFFER_MAX_PENDING` | unset (`None`; defaults to 2× the fixed 100-item flush threshold, i.e. `200`) | Accepted-but-unpersisted item cap for `batched` storage; must be an integer at least the fixed `100`-item flush threshold (no setting exposes the threshold). |
 | `SCRAPY_DEDUP_STRICT` | `false` | Reject per-process dedup strategies instead of warning. |
 | `SCRAPY_PIPELINE_MAX_STORAGE_ERRORS` | `10` | Consecutive store failures before surfacing an error; `None` opts into loss. |
 | `SCRAPY_CIRCUIT_BREAKER_ENABLED` | `false` | Opt-in fail-fast breaker for backend operations. |
@@ -278,9 +273,9 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_ELASTICSEARCH_REQUEST_TIMEOUT` | `30.0` | Request timeout seconds (`0..86400`). |
 | `SCRAPY_ELASTICSEARCH_MAX_RETRIES` | `3` | Safe-read/control retry attempts. |
 | `SCRAPY_ELASTICSEARCH_RETRY_ON_TIMEOUT` | `true` | Safe-read/control retry on timeout. |
-| `SCRAPY_ELASTICSEARCH_QUEUE_INDEX` | `scrapy_queue` | Queue index name; lowercase start, 1–255 ASCII characters, distinct from the set/storage indices. |
-| `SCRAPY_ELASTICSEARCH_SET_INDEX` | `scrapy_set` | Set index name; lowercase start, 1–255 ASCII characters, distinct from the queue/storage indices. |
-| `SCRAPY_ELASTICSEARCH_STORAGE_INDEX` | `scrapy_storage` | Storage index name; lowercase start, 1–255 ASCII characters, distinct from the queue/set indices. |
+| `SCRAPY_ELASTICSEARCH_QUEUE_INDEX` | `scrapy_queue` | Queue index name; starts with a lowercase ASCII letter or digit, 1–255 ASCII characters, distinct from the set/storage indices. |
+| `SCRAPY_ELASTICSEARCH_SET_INDEX` | `scrapy_set` | Set index name; starts with a lowercase ASCII letter or digit, 1–255 ASCII characters, distinct from the queue/storage indices. |
+| `SCRAPY_ELASTICSEARCH_STORAGE_INDEX` | `scrapy_storage` | Storage index name; starts with a lowercase ASCII letter or digit, 1–255 ASCII characters, distinct from the queue/set indices. |
 
 #### RocketMQ (`SCRAPY_ROCKETMQ_`)
 

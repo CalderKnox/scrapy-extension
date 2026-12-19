@@ -21,12 +21,6 @@
   `ConfigurationError`; `clear_queue()` bounds and deferred-ack limitations are
   described below.
 
-## Summary
-
-Lookup table for the ten bundled backend implementations and the capabilities they expose.
-
-## Reference
-
 | Backend key | Class | Optional extra | Queue | Set / dedup | Storage | Modes | Delivery semantics |
 | --- | --- | --- |:---:|:---:|:---:| --- | --- |
 | `redis` | `RedisBackend` | `redis` | ✓ | ✓ | ✓ | `standalone`, `master_slave` (deprecated), `sentinel`, `cluster` | Atomic pop; priority supported |

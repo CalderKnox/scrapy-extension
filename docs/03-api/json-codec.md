@@ -11,10 +11,11 @@
   `Enum`, and `pathlib.Path` map through the documented wire forms. A `UUID`
   is encoded as a canonical hyphenated UUID string; `Decimal`, `set`, and
   `UUID` decode as `str`, `list`, and `str` rather than the original type.
-- **Error family:** duplicate JSON member names and non-finite numbers raise
-  `ValueError`; unsupported types and `SecretStr`/`SecretBytes` values or keys
-  raise terminal `TypeError`; queue-path serialization failures surface as
-  `SerializationError` whose `data` is `None` with fixed text.
+- **Error family:** duplicate JSON member names, non-finite numbers, and
+  payloads nested deeper than 900 containers raise `ValueError`; unsupported
+  types and `SecretStr`/`SecretBytes` values or keys raise terminal `TypeError`;
+  queue-path serialization failures surface as `SerializationError` whose
+  `data` is `None` with fixed text.
 - **Security boundary:** secrets never reach the wire; corrupt markers fall
   through to plain dictionaries rather than dropping a pop, and rejection
   diagnostics use fixed text.
@@ -104,6 +105,11 @@ are `bytes`, `dict`, `datetime`, and `date`.
 - Rejection diagnostics use fixed text: duplicate-member errors do not echo
   keys, non-finite numbers use a fixed `ValueError`, and `deserialize()`
   rejects non-`bytes`/`bytearray` input with a fixed `TypeError`.
+- Payloads nested more than 900 containers deep raise the fixed
+  `ValueError("JSON payload nesting is too deep")`. `deserialize()` checks the
+  ceiling with a linear scan before `json.loads`, and `serialize()` normalizes
+  a `RecursionError` to the same error, so the ceiling does not depend on the
+  interpreter's recursion limit.
 
 ## Secrets never reach the wire
 
