@@ -93,7 +93,7 @@ class Settings(RedactedBaseSettings):
                 registry-known string.
         """
         # (1) Already a BackendType member — bundled-backend fast path.
-        if isinstance(value, BackendType):
+        if type(value) is BackendType:
             return value
         # (2) Empty text is the same "unset" sentinel used by the Scrapy
         # resolver.  BaseSettings still invokes validators for an explicitly

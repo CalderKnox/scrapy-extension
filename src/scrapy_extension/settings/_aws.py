@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -159,8 +160,13 @@ def is_remote_http_endpoint(endpoint_url: object) -> bool:
     """
     if type(endpoint_url) is not str:
         return False
-    parsed = urlsplit(endpoint_url)
-    hostname = parsed.hostname
+    try:
+        parsed = urlsplit(endpoint_url)
+        hostname = parsed.hostname
+    except ValueError:
+        # Malformed bracket/authority syntax is not an endpoint; callers get
+        # the explicit validation error from validate_aws_endpoint instead.
+        return False
     return (
         parsed.scheme.lower() == "http"
         and hostname is not None
@@ -202,7 +208,10 @@ def validate_aws_endpoint(
             setting_name="endpoint_url",
         )
     if endpoint_url != endpoint_url.strip() or any(
-        ord(character) < 32 or ord(character) == 127 for character in endpoint_url
+        ord(character) < 32
+        or ord(character) == 127
+        or unicodedata.category(character).startswith("C")
+        for character in endpoint_url
     ):
         raise ConfigurationError(
             "endpoint_url must not contain surrounding whitespace or control characters.",
@@ -211,13 +220,18 @@ def validate_aws_endpoint(
     try:
         parsed = urlsplit(endpoint_url)
         # Accessing ``port`` validates malformed/non-numeric port text.
-        _ = parsed.port
+        port = parsed.port
         hostname = parsed.hostname
     except ValueError:
         raise ConfigurationError(
             "endpoint_url is not a valid HTTP(S) URL.",
             setting_name="endpoint_url",
         ) from None
+    if port == 0 or parsed.netloc.endswith(":"):
+        raise ConfigurationError(
+            "endpoint_url is not a valid HTTP(S) URL.",
+            setting_name="endpoint_url",
+        )
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or hostname is None:
         raise ConfigurationError(

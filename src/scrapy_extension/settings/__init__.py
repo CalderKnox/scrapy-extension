@@ -136,7 +136,31 @@ _SETTINGS_SUBMODULES: frozenset[str] = frozenset(
     }
 )
 
-__all__ = ["Settings", *_LAZY_EXPORTS]
+__all__ = [
+    "DynamoDBMode",
+    "DynamoDBSettings",
+    "ElasticSearchMode",
+    "ElasticSearchSettings",
+    "KafkaMode",
+    "KafkaSettings",
+    "KafkaTopicNameGeneration",
+    "MemcachedMode",
+    "MemcachedSettings",
+    "MongoDBMode",
+    "MongoDBSettings",
+    "PulsarMode",
+    "PulsarSettings",
+    "RabbitMQMode",
+    "RabbitMQSettings",
+    "RedisMode",
+    "RedisSettings",
+    "RocketMQMode",
+    "RocketMQSettings",
+    "Settings",
+    "SqsMode",
+    "SqsQueueNameGeneration",
+    "SqsSettings",
+]
 
 
 def __getattr__(name: str) -> object:

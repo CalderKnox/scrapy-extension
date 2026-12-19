@@ -223,11 +223,17 @@ class RocketMQSettings(RedactedBaseSettings):
         """R27-RMQ-2: reject whitespace ``consumer_group`` (``min_length=1`` on
         the field admits ``"   "``) — opaque SimpleConsumer error at connect.
         """
-        if not value.strip():
+        if (
+            type(value) is not str
+            or not value.strip()
+            or any(
+                character.isspace() or not character.isprintable()
+                for character in value
+            )
+        ):
             raise ConfigurationError(
                 "RocketMQ 'consumer_group' must be non-empty.",
                 setting_name="consumer_group",
-                setting_value=value,
             )
         return value
 

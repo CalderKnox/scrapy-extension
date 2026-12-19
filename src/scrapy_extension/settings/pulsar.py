@@ -133,12 +133,12 @@ def validate_pulsar_connection(
             "tls_trust_certs_file must be a non-empty path when configured.",
             setting_name="tls_trust_certs_file",
         )
-    if not isinstance(allow_insecure_connection, bool):
+    if type(allow_insecure_connection) is not bool:
         raise ConfigurationError(
             "allow_insecure_connection must be a boolean.",
             setting_name="allow_insecure_connection",
         )
-    if not isinstance(tls_validate_hostname, bool):
+    if type(tls_validate_hostname) is not bool:
         raise ConfigurationError(
             "tls_validate_hostname must be a boolean.",
             setting_name="tls_validate_hostname",

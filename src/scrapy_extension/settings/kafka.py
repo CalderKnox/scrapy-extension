@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from scrapy_extension.exceptions.base import ConfigurationError
@@ -280,7 +280,7 @@ def validate_kafka_confluent_client_contract(
                 ),
                 setting_name=setting_name,
             )
-    if security_protocol not in (
+    if type(security_protocol) is not str or security_protocol not in (
         _KAFKA_DEFAULT_SECURITY_PROTOCOL,
         _KAFKA_CONFLUENT_FIXED_SECURITY_PROTOCOL,
     ):
@@ -580,6 +580,29 @@ class KafkaSettings(RedactedBaseSettings):
         """Accept canonical environment booleans but reject truthy lookalikes."""
         return normalize_allow_remote_plaintext(value)
 
+    @field_validator("ssl_cafile", "ssl_certfile", "ssl_keyfile", mode="before")
+    @classmethod
+    def _reject_blank_tls_material(cls, value: object, info: ValidationInfo) -> object:
+        """Reject blank TLS paths before the client can silently drop them.
+
+        kafka-python applies TLS material by truthiness, so an empty templated
+        environment value (``SCRAPY_KAFKA_SSL_CAFILE=""``) would otherwise
+        vanish: private-CA pinning or client authentication silently not
+        configured.  Siblings (Redis, RabbitMQ, Elasticsearch, Pulsar) reject
+        blanks at configuration time.
+        """
+        if value is None:
+            return None
+        if type(value) is not str or not value.strip():
+            setting_name = info.field_name
+            if setting_name not in {"ssl_cafile", "ssl_certfile", "ssl_keyfile"}:
+                setting_name = "ssl_cafile"
+            raise ConfigurationError(
+                f"Kafka TLS setting '{setting_name}' cannot be blank.",
+                setting_name=setting_name,
+            )
+        return value
+
     @field_validator("bootstrap_servers", mode="after")
     @classmethod
     def _normalize_bootstrap_servers(cls, value: str) -> str:
@@ -615,7 +638,14 @@ class KafkaSettings(RedactedBaseSettings):
         ``group_id`` reaches KafkaConsumer verbatim and surfaces as an opaque
         broker error at first poll rather than here.
         """
-        if type(value) is not str or not value.strip():
+        if (
+            type(value) is not str
+            or not value.strip()
+            or any(
+                character.isspace() or not character.isprintable()
+                for character in value
+            )
+        ):
             raise ConfigurationError(
                 "Kafka group_id must be a non-empty string.",
                 setting_name="group_id",
@@ -626,9 +656,13 @@ class KafkaSettings(RedactedBaseSettings):
     @classmethod
     def _reject_boolean_acks(cls, value: object) -> object:
         """Normalize env text while preventing bool-to-int coercion."""
-        if isinstance(value, bool):
+        if type(value) is bool:
             raise ConfigurationError(
                 "Kafka acks must be 1 or 'all', not a boolean.", setting_name="acks"
+            )
+        if type(value) not in (int, str):
+            raise ConfigurationError(
+                "Kafka acks must be 1 or 'all'.", setting_name="acks"
             )
         if value == "1":
             return 1
@@ -692,7 +726,7 @@ class KafkaSettings(RedactedBaseSettings):
             self.security_protocol in {"SSL", "SASL_SSL"}
             or self.mode == KafkaMode.CONFLUENT
         )
-        if uses_tls and (self.ssl_certfile is None) != (self.ssl_keyfile is None):
+        if (self.ssl_certfile is None) != (self.ssl_keyfile is None):
             missing_name = (
                 "ssl_keyfile" if self.ssl_certfile is not None else "ssl_certfile"
             )
@@ -701,6 +735,27 @@ class KafkaSettings(RedactedBaseSettings):
                 "key files.",
                 setting_name=missing_name,
             )
+        if not uses_tls:
+            ignored_name = next(
+                (
+                    setting_name
+                    for setting_name, value in (
+                        ("ssl_cafile", self.ssl_cafile),
+                        ("ssl_certfile", self.ssl_certfile),
+                        ("ssl_keyfile", self.ssl_keyfile),
+                    )
+                    if value is not None
+                ),
+                None,
+            )
+            if ignored_name is not None:
+                raise ConfigurationError(
+                    (
+                        f"Kafka TLS setting '{ignored_name}' requires a TLS "
+                        "security_protocol (SSL or SASL_SSL)."
+                    ),
+                    setting_name=ignored_name,
+                )
         return self
 
     @model_validator(mode="after")
@@ -752,19 +807,29 @@ class KafkaSettings(RedactedBaseSettings):
         # whitespace ``bootstrap_servers`` / ``confluent_bootstrap_servers``
         # slipped through and surfaced at connect() as an opaque kafka-python
         # error.
-        if (
-            self.mode == KafkaMode.CONFLUENT
-            and not (self.confluent_bootstrap_servers or "").strip()
-        ):
-            if (self.bootstrap_servers or "").strip() in ("", "localhost:9092"):
+        if self.mode == KafkaMode.CONFLUENT:
+            endpoint_setting = (
+                "confluent_bootstrap_servers"
+                if (self.confluent_bootstrap_servers or "").strip()
+                else "bootstrap_servers"
+            )
+            endpoint_value = (
+                self.confluent_bootstrap_servers
+                if endpoint_setting == "confluent_bootstrap_servers"
+                else self.bootstrap_servers
+            )
+            endpoint_text = (endpoint_value or "").strip()
+            if not endpoint_text or _kafka_broker_endpoints_are_loopback(endpoint_text):
                 raise ConfigurationError(
-                    "Kafka CONFLUENT mode requires a real Confluent Cloud endpoint: set "
-                    "'confluent_bootstrap_servers' (e.g. "
-                    "pkc-xxx.us-east-1.aws.confluent.cloud:9092) or override "
-                    "'bootstrap_servers' with a real endpoint. An empty, whitespace, or "
-                    "localhost:9092 (the STANDALONE default) value cannot reach "
-                    "Confluent Cloud.",
-                    setting_name="bootstrap_servers",
+                    (
+                        "Kafka CONFLUENT mode requires a real Confluent Cloud endpoint: set "
+                        "'confluent_bootstrap_servers' (e.g. "
+                        "pkc-xxx.us-east-1.aws.confluent.cloud:9092) or override "
+                        "'bootstrap_servers' with a real endpoint. An empty, whitespace, or "
+                        "localhost:9092 (the STANDALONE default) value cannot reach "
+                        "Confluent Cloud."
+                    ),
+                    setting_name=endpoint_setting,
                 )
         return self
 

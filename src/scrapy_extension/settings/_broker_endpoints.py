@@ -79,10 +79,8 @@ def _is_numeric_ipv4_component(value: str) -> bool:
     if value.isdigit():
         return True
     lowered = value.lower()
-    return (
-        lowered.startswith("0x")
-        and len(lowered) > 2
-        and all(character in "0123456789abcdef" for character in lowered[2:])
+    return lowered.startswith("0x") and all(
+        character in "0123456789abcdef" for character in lowered[2:]
     )
 
 

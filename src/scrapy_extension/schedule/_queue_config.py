@@ -42,6 +42,15 @@ if TYPE_CHECKING:
     from scrapy.settings import Settings
 
 
+#: The chunk-count and per-chunk caps together bound the largest snapshot the
+#: queue/snapshot layers can represent. A larger total cap would require a
+#: chunk above ``MAX_SNAPSHOT_CHUNK_BYTES``; reject it at the source setting
+#: instead of surfacing a contradictory chunk bound.
+_MAX_SNAPSHOT_BYTES = MAX_SNAPSHOT_CHUNK_BYTES * MAX_SNAPSHOT_CHUNKS
+
+_RING_BUFFER_FULL_POLICIES = ("reject", "drop_oldest", "block")
+
+
 @dataclass(frozen=True, slots=True)
 class _QueueComponentConfig:
     """Validated immutable values passed to the queue and strategy seams."""
@@ -91,17 +100,23 @@ class _QueueComponentConfig:
             "SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY",
             "reject",
         )
-        if ring_buffer_full_policy not in ("reject", "drop_oldest", "block"):
+        if type(ring_buffer_full_policy) is not str or (
+            ring_buffer_full_policy not in _RING_BUFFER_FULL_POLICIES
+        ):
             raise ConfigurationError(
                 "SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY must be one of "
                 "'reject', 'drop_oldest', or 'block'.",
                 setting_name="SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY",
                 setting_value=ring_buffer_full_policy,
             )
-        if (
-            strategy_value == QueueStrategyType.RING_BUFFER.value
-            and ring_buffer_full_policy == "block"
-        ):
+        is_ring_buffer_strategy = (
+            type(strategy_value) is QueueStrategyType
+            and strategy_value is QueueStrategyType.RING_BUFFER
+        ) or (
+            type(strategy_value) is str
+            and strategy_value == QueueStrategyType.RING_BUFFER.value
+        )
+        if is_ring_buffer_strategy and ring_buffer_full_policy == "block":
             raise ConfigurationError(
                 "SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY='block' is unsafe with "
                 "BackendScheduler: enqueue_request runs on Scrapy's reactor thread, "
@@ -134,9 +149,9 @@ class _QueueComponentConfig:
             if queue_key_override is None
             else queue_key_override
         )
-        if not isinstance(queue_key, str):
+        if type(queue_key) is not str:
             raise ConfigurationError(
-                f"SCRAPY_QUEUE_KEY must be a string, got {queue_key!r}.",
+                "SCRAPY_QUEUE_KEY must be a string.",
                 setting_name="SCRAPY_QUEUE_KEY",
                 setting_value=queue_key,
             )
@@ -149,6 +164,12 @@ class _QueueComponentConfig:
                     setting_name="spider.name",
                     setting_value=spider_name,
                 ) from exc
+        if project_name is not None and type(project_name) is not str:
+            raise ConfigurationError(
+                "project_name must be a string.",
+                setting_name="project_name",
+                setting_value=project_name,
+            )
         resolved_project_name = project_name or project_name_from_settings(settings)
         try:
             resolved_queue_key = resolve_identity_template(
@@ -197,15 +218,21 @@ class _QueueComponentConfig:
         )
         from scrapy_extension.queue.strategies.time_wheel import MAX_WHEEL_SIZE
 
-        try:
-            strategy_type = QueueStrategyType(self.strategy_value)
-        except ValueError as exc:
-            valid = ", ".join(repr(member.value) for member in QueueStrategyType)
+        strategy_value = self.strategy_value
+        valid_strategy_values = tuple(member.value for member in QueueStrategyType)
+        if type(strategy_value) is QueueStrategyType:
+            strategy_type = strategy_value
+        elif type(strategy_value) is str and strategy_value in valid_strategy_values:
+            strategy_type = QueueStrategyType(strategy_value)
+        else:
+            valid = ", ".join(repr(value) for value in valid_strategy_values)
+            # Static message: invalid strategy input is never echoed or
+            # repr()'d, and no hostile comparison/hash hook is invoked.
             raise ConfigurationError(
-                f"Invalid SCRAPY_QUEUE_STRATEGY {self.strategy_value!r}. Valid: {valid}.",
+                f"Invalid SCRAPY_QUEUE_STRATEGY. Valid: {valid}.",
                 setting_name="SCRAPY_QUEUE_STRATEGY",
-                setting_value=str(self.strategy_value),
-            ) from exc
+                setting_value=strategy_value,
+            )
         default_delay = parse_float_setting(
             settings.get("SCRAPY_QUEUE_DELAY_DEFAULT", 0.0),
             "SCRAPY_QUEUE_DELAY_DEFAULT",
@@ -254,7 +281,7 @@ class _QueueComponentConfig:
         worker_id_raw = settings.get("SCRAPY_QUEUE_WORKER_ID")
         if worker_id_raw is None:
             worker_id = None
-        elif not isinstance(worker_id_raw, str) or not worker_id_raw.strip():
+        elif type(worker_id_raw) is not str or not worker_id_raw.strip():
             raise ConfigurationError(
                 "SCRAPY_QUEUE_WORKER_ID must be a non-empty string or unset.",
                 setting_name="SCRAPY_QUEUE_WORKER_ID",
@@ -263,28 +290,32 @@ class _QueueComponentConfig:
         else:
             worker_id = worker_id_raw.strip()
         peer_ids_raw = settings.get("SCRAPY_QUEUE_PEER_IDS")
-        peer_id_values: list[Any] | tuple[Any, ...]
+        peer_id_values: tuple[object, ...]
         if peer_ids_raw is None:
             peer_id_values = ()
-        elif isinstance(peer_ids_raw, str):
-            peer_id_values = peer_ids_raw.split(",")
-        elif isinstance(peer_ids_raw, (list, tuple)):
-            peer_id_values = peer_ids_raw
+        elif type(peer_ids_raw) is str:
+            peer_id_values = tuple(peer_ids_raw.split(","))
+        elif type(peer_ids_raw) is list or type(peer_ids_raw) is tuple:
+            peer_id_values = tuple(peer_ids_raw)
         else:
             raise ConfigurationError(
                 "SCRAPY_QUEUE_PEER_IDS must be a comma-separated string, list, or tuple.",
                 setting_name="SCRAPY_QUEUE_PEER_IDS",
                 setting_value=peer_ids_raw,
             )
-        if any(not isinstance(peer_id, str) for peer_id in peer_id_values):
+        if any(type(peer_id) is not str for peer_id in peer_id_values):
             raise ConfigurationError(
                 "SCRAPY_QUEUE_PEER_IDS entries must all be strings.",
                 setting_name="SCRAPY_QUEUE_PEER_IDS",
                 setting_value=peer_ids_raw,
             )
-        peer_ids = tuple(
-            peer_id.strip() for peer_id in peer_id_values if peer_id.strip()
-        )
+        normalized_peers: list[str] = []
+        for peer_id in peer_id_values:
+            assert type(peer_id) is str
+            normalized = peer_id.strip()
+            if normalized:
+                normalized_peers.append(normalized)
+        peer_ids = tuple(normalized_peers)
         # Fan-out strategies (priority/work_stealing) default to the versioned
         # v2 physical names. legacy_v1 (old colon-delimited names) is a
         # migration-only, quiescent drain mode and must be selected explicitly;
@@ -294,7 +325,7 @@ class _QueueComponentConfig:
             "SCRAPY_QUEUE_NAME_GENERATION",
             CURRENT_FANOUT_NAME_GENERATION,
         )
-        if not isinstance(name_generation, str) or name_generation not in {
+        if type(name_generation) is not str or name_generation not in {
             CURRENT_FANOUT_NAME_GENERATION,
             LEGACY_FANOUT_NAME_GENERATION,
         }:
@@ -370,11 +401,22 @@ class _QueueComponentConfig:
             minimum_exclusive=True,
             maximum=86400.0,
         )
+        snapshot_max_bytes_raw = settings.get(
+            "SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES",
+            DEFAULT_SNAPSHOT_MAX_BYTES,
+        )
         queue_snapshot_max_bytes = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES", DEFAULT_SNAPSHOT_MAX_BYTES),
+            snapshot_max_bytes_raw,
             "SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES",
             minimum=1,
         )
+        if queue_snapshot_max_bytes > _MAX_SNAPSHOT_BYTES:
+            raise ConfigurationError(
+                "SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES must be <= "
+                f"{_MAX_SNAPSHOT_BYTES} (the chunk-count times per-chunk limit).",
+                setting_name="SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES",
+                setting_value=snapshot_max_bytes_raw,
+            )
         queue_snapshot_chunk_bytes = parse_int_setting(
             settings.get(
                 "SCRAPY_QUEUE_SNAPSHOT_CHUNK_BYTES", DEFAULT_SNAPSHOT_CHUNK_BYTES
@@ -395,16 +437,17 @@ class _QueueComponentConfig:
             maximum=MAX_REACTOR_IO_TIMEOUT_S,
         )
         snapshot_owner_raw = settings.get("SCRAPY_QUEUE_SNAPSHOT_OWNER")
-        queue_snapshot_owner = (
-            snapshot_owner_raw if snapshot_owner_raw is not None else self.worker_id
-        )
+        if snapshot_owner_raw is None:
+            queue_snapshot_owner = self.worker_id
+        elif type(snapshot_owner_raw) is not str:
+            raise ConfigurationError(
+                "SCRAPY_QUEUE_SNAPSHOT_OWNER must be a non-empty string or unset.",
+                setting_name="SCRAPY_QUEUE_SNAPSHOT_OWNER",
+                setting_value=snapshot_owner_raw,
+            )
+        else:
+            queue_snapshot_owner = snapshot_owner_raw
         if queue_snapshot_owner is not None:
-            if not isinstance(queue_snapshot_owner, str):
-                raise ConfigurationError(
-                    "SCRAPY_QUEUE_SNAPSHOT_OWNER must be a non-empty string or unset.",
-                    setting_name="SCRAPY_QUEUE_SNAPSHOT_OWNER",
-                    setting_value=snapshot_owner_raw,
-                )
             # When SNAPSHOT_OWNER is unset and defaulted from worker_id, attribute a
             # key-name failure to SCRAPY_QUEUE_WORKER_ID (the setting the operator
             # configured), not the unset SCRAPY_QUEUE_SNAPSHOT_OWNER. worker_id is

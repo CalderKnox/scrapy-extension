@@ -178,6 +178,20 @@ def validate_rabbitmq_connection(
             "RabbitMQ TLS requires CERT_REQUIRED certificate and hostname verification.",
             setting_name="ssl_verify_mode",
         )
+    if not ssl_enabled:
+        ignored_name = next(
+            (
+                setting_name
+                for setting_name, value in tls_paths.items()
+                if value is not None
+            ),
+            None,
+        )
+        if ignored_name is not None:
+            raise ConfigurationError(
+                f"RabbitMQ TLS setting '{ignored_name}' requires ssl_enabled=True.",
+                setting_name=ignored_name,
+            )
 
     parsed_nodes = tuple(parse_rabbitmq_node(node, port) for node in cluster_nodes)
     endpoint_hosts = (normalized_host, *(node_host for node_host, _ in parsed_nodes))
@@ -410,7 +424,7 @@ class RabbitMQSettings(RedactedBaseSettings):
     @classmethod
     def _expand_connection_url(cls, data: Any) -> Any:
         """Validate an AMQP URL and fill missing discrete connection fields."""
-        if not isinstance(data, Mapping):
+        if not issubclass(type(data), Mapping):
             return data
         raw_url = data.get("url")
         if raw_url is None:
@@ -439,7 +453,20 @@ class RabbitMQSettings(RedactedBaseSettings):
                 setting_name="url",
             ) from None
 
-        if parsed.username is not None or parsed.password is not None:
+        # Inspect the raw authority as well: ``urlsplit``-based DSN parsing
+        # drops an empty ``@`` userinfo marker and empty trailing ``?``/``#``
+        # delimiters. Rejecting them keeps URL grammar aligned with the
+        # explicit credential and query/fragment policy.
+        scheme_marker = url_value.find("://")
+        authority = url_value[scheme_marker + 3 :] if scheme_marker != -1 else ""
+        for delimiter in "/?#":
+            authority = authority.split(delimiter, 1)[0]
+
+        if (
+            "@" in authority
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             raise ConfigurationError(
                 "RabbitMQ URL userinfo is not allowed; use explicit credential settings.",
                 setting_name="url",
@@ -449,12 +476,17 @@ class RabbitMQSettings(RedactedBaseSettings):
                 "RabbitMQ URL must include a host.",
                 setting_name="url",
             )
-        if parsed.query or parsed.fragment:
+        if parsed.query or parsed.fragment or "?" in url_value or "#" in url_value:
             raise ConfigurationError(
                 "RabbitMQ URL must not contain a query or fragment.",
                 setting_name="url",
             )
         if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ConfigurationError(
+                "RabbitMQ URL port must be between 1 and 65535.",
+                setting_name="url",
+            )
+        if authority.endswith(":"):
             raise ConfigurationError(
                 "RabbitMQ URL port must be between 1 and 65535.",
                 setting_name="url",
@@ -484,7 +516,12 @@ class RabbitMQSettings(RedactedBaseSettings):
                 "no",
                 "off",
             }
-            if explicit_ssl is False or explicit_ssl == 0 or false_text:
+            explicit_is_false = (
+                explicit_ssl is False
+                or (type(explicit_ssl) in (int, float) and explicit_ssl == 0)
+                or false_text
+            )
+            if explicit_is_false:
                 raise ConfigurationError(
                     "An amqps:// URL cannot be downgraded with ssl_enabled=False.",
                     setting_name="ssl_enabled",

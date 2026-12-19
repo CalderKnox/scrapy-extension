@@ -38,7 +38,6 @@ def _is_legacy_numeric_ipv4(value: str) -> bool:
         label.isdigit()
         or (
             label.lower().startswith("0x")
-            and len(label) > 2
             and all(character in "0123456789abcdef" for character in label[2:].lower())
         )
         for label in labels
