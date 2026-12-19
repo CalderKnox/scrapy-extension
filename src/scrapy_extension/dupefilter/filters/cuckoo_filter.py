@@ -20,6 +20,7 @@ from typing import NoReturn
 from scrapy_extension.dupefilter.filters.base import (
     FilterFull,
     MembershipFilter,
+    _format_int_value,
     _safe_type_name,
 )
 
@@ -44,13 +45,6 @@ class _CuckooFingerprintSizeError(ValueError):
 
 class _CuckooAllocationError(ValueError):
     """The requested Cuckoo sizing exceeds the process-safe allocation budget."""
-
-
-def _format_int_value(value: int) -> str:
-    """Render an integer for a validation error without huge conversions."""
-    if value.bit_length() > 128:
-        return "<large integer>"
-    return str(value)
 
 
 class CuckooMembershipFilter(MembershipFilter):

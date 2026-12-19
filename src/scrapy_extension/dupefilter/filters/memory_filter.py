@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from scrapy_extension.dupefilter.filters.base import (
     MembershipFilter,
+    _format_int_value,
     _safe_type_name,
 )
 
@@ -38,13 +39,6 @@ DEFAULT_MEMORY_MAXSIZE: int = 1_000_000
 _evicted_warned: bool = False
 # Serialize the warn-once test-and-set; never hold this lock while logging.
 _evicted_warned_lock = Lock()
-
-
-def _format_int_value(value: int) -> str:
-    """Render an integer for a validation error without huge conversions."""
-    if value.bit_length() > 128:
-        return "<large integer>"
-    return str(value)
 
 
 class MemoryMembershipFilter(MembershipFilter):

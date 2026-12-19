@@ -26,6 +26,7 @@ from threading import RLock
 
 from scrapy_extension.dupefilter.filters.base import (
     MembershipFilter,
+    _format_int_value,
     _safe_type_name,
 )
 
@@ -39,13 +40,6 @@ _MAX_FILTER_BYTES = 128 * 1024 * 1024
 
 class _BloomFilterAllocationError(ValueError):
     """The requested Bloom sizing exceeds the process-safe allocation budget."""
-
-
-def _format_int_value(value: int) -> str:
-    """Render an integer for a validation error without huge conversions."""
-    if value.bit_length() > 128:
-        return "<large integer>"
-    return str(value)
 
 
 class BloomMembershipFilter(MembershipFilter):

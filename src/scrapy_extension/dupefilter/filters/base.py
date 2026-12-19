@@ -10,6 +10,14 @@ from __future__ import annotations
 
 __all__ = ["FilterFull", "MembershipFilter"]
 
+
+def _format_int_value(value: int) -> str:
+    """Render an integer for a validation error without huge conversions."""
+    if value.bit_length() > 128:
+        return "<large integer>"
+    return str(value)
+
+
 from abc import ABC, abstractmethod
 
 from scrapy_extension.core.types import _safe_class_name as _safe_class_name
