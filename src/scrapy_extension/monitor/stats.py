@@ -296,7 +296,12 @@ class ScrapyStatsMonitor(Monitor):
 
     @property
     def backpressure_threshold(self) -> int:
-        """Depth above which ``queue/backpressure`` flips on."""
+        """Depth above which ``queue/backpressure`` flips on.
+
+        Assigning a value that fails integer validation records an invalid
+        threshold, causing subsequent ``on_queue_depth`` samples to skip both
+        gauge writes until a valid threshold is assigned.
+        """
         return self._threshold_state[0]
 
     @backpressure_threshold.setter
@@ -346,17 +351,17 @@ class ScrapyStatsMonitor(Monitor):
     def on_queue_depth(self, queue_name: str, depth: int) -> None:
         """Set the ``queue/depth`` gauge and update ``queue/backpressure``.
 
-        ``queue/depth`` is always set to the sampled depth (gauge semantics).
+        Valid samples set ``queue/depth`` to the sampled depth (gauge semantics).
+        If the depth is invalid or ``backpressure_threshold`` was assigned an
+        out-of-contract value, both gauges are left unchanged.
 
-        ``queue/backpressure`` follows the depth: when ``depth >
-        backpressure_threshold`` it's set to ``depth`` (the alert is on and
-        shows the worst observed depth since it last cleared); when depth
-        drops back to or below the threshold it's reset to ``0`` so the alert
-        clears cleanly for operators. Observability only — no throttling
-        action is taken here (a later tier may consume this stat to apply
-        backpressure). A same-thread collector callback that re-enters this
-        hook has its sample deferred until the in-flight pair completes, so
-        each pair remains contiguous.
+        ``queue/backpressure`` follows the current sampled depth: when ``depth >
+        backpressure_threshold`` it is set to ``depth``; when depth drops back to
+        or below the threshold it is reset to ``0`` so the alert clears cleanly
+        for operators. Observability only — no throttling action is taken here.
+        A same-thread collector callback that re-enters this hook has its sample
+        deferred until the in-flight pair completes, so each pair remains
+        contiguous.
         """
         validated_depth = _exact_non_negative_int(depth)
         _, validated_threshold = self._threshold_state

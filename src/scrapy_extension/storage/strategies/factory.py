@@ -93,13 +93,16 @@ def create_storage_strategy(name: str, **opts: Any) -> StorageStrategy:
     Args:
         name: Case-sensitive strategy name (``"passthrough"`` or ``"batched"``).
         **opts: Strategy-specific options. ``BatchedStorageStrategy`` accepts
-            ``threshold`` (int, default 100); passthrough accepts none.
+            ``threshold`` (int, default 100), ``max_pending`` (int default 200),
+            ``max_buffer_age_s`` (positive float or ``None``, default ``None``),
+            and ``monitor`` (``Monitor`` or ``None``); passthrough accepts none.
 
     Returns:
         A concrete StorageStrategy instance.
 
     Raises:
-        ConfigurationError: If ``name`` is not a known storage strategy.
+        ConfigurationError: If ``name`` is not a known storage strategy or a
+            supplied option has an invalid type or bound.
     """
     if type(name) is not str:
         raise ConfigurationError(

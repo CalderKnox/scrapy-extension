@@ -1655,9 +1655,9 @@ class ConfigurationError(BackendError):
     The ``setting_value`` attribute is automatically redacted when either:
     - The value is a pydantic ``SecretStr`` / ``SecretBytes`` (detected by type
       name, no pydantic import required)
-    - The ``setting_name`` contains a sensitive fragment (``password``,
-      ``secret``, ``api_key``, ``apikey``, ``api-key``, ``token``, ``credential``,
-      ``pass``, ``pwd``, ``private_key``)
+    - The ``setting_name`` contains a sensitive fragment registered in
+      ``SENSITIVE_NAME_FRAGMENTS`` (for example ``password``, ``secret``,
+      ``api_key``, ``token``, ``credential``)
 
     Redaction prevents accidental secret leaks via ``repr(exc)`` or
     debug-logging the exception. The raw value is never retained on the
