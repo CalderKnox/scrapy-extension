@@ -64,12 +64,36 @@ boundaries:
 |---|---|---|
 | Pydantic `SecretStr` / `SecretBytes` | Structured settings/model display and normal wrapper rendering. `JSONSerializer` rejects the wrappers themselves. | Explicit `get_secret_value()` returns an ordinary string/bytes value that a caller may then pass to JSON persistence. This package never unwraps a wrapper on the request/item JSON path. |
 | `_RedactedStr` | `repr(value)`, an `!r` f-string, `%r`, and repr-based container/config display (currently `<redacted>`; the marker is not public API). | `str(value)`, a default/`!s` f-string, `%s`, `format`, concatenation/indexing, and JSON/string serialization. |
-| Sensitive `ConfigurationError.setting_value` | The exception domain field is replaced with the stable `***REDACTED***` marker. | Original inputs can still remain in caller traceback frame locals outside the exception's domain fields. |
+| Sensitive `ConfigurationError.setting_value` | The exception domain field is replaced with the stable `***REDACTED***` marker. | Original inputs can still remain in caller traceback frame locals outside the exception's domain fields. Library-owned boundary and settings frames release their argument references on propagation and process-control exceptions. |
 
 `_RedactedStr` must remain string-equivalent so backend SDKs receive the real
 credential for authentication. It is not a log sanitizer: direct logging,
 formatting, or serialization can expose the value even though a repr-based
 configuration dump is masked.
+
+Exception message construction additionally redacts free-text credential
+shapes: quoted and unquoted `key=value`/`key: value` assignments for sensitive
+names, container-valued sensitive assignments, credential-shaped inline
+Basic/Bearer tokens anywhere in a message, AWS access-key IDs (`AKIA`/`ASIA`
+plus 16 characters), and JWT-shaped tokens. Package-authored fixed diagnostics
+are allowlisted by exact registered text; any interpolated or untrusted
+URL-bearing message is still redacted.
+
+Sensitive mapping keys supplied as `bytes` are recognized without invoking
+subclass hooks (exact bytes are decoded as Latin-1 for name classification).
+Only exact built-in `str`/`bytes`/numeric values and exact built-in
+`SecretStr`/`SecretBytes` wrappers are inspected; hostile subclasses or
+metadata probes fail closed to static redacted diagnostics rather than
+executing overridden methods. Configuration boundary rebuilds also accept only
+exact core Pydantic containers/locations and never introspect hostile
+`ValidationError` subclasses. Container-valued sensitive assignments
+(`password=[...]`, `token=(...)`, set/dict/list forms) are masked with balanced
+scanning, including quoted values and nested containers, while safe sibling
+entries in a quoted header/mapping wrapper remain visible. Embedded DSN
+credentials and `Authorization`/scheme credential forms are detected and
+redacted in free-text messages and exception metadata. Redaction uses the actual
+class MRO rather than `isinstance`, so an object with a hostile `__class__`
+property is never inspected.
 
 This is defense-in-depth, not a universal no-leak guarantee:
 
@@ -97,31 +121,63 @@ before any network call. Each guard raises `ConfigurationError` with
 | Guard | Where | What it catches |
 |---|---|---|
 | SEC-1 | `backends/_redaction.py` | accidental credential exposure in repr-based client-config displays |
-| SEC-2 | `settings/mongodb.py` `_validate_tls_insecure_not_in_production_mode` | `tls_allow_invalid_certificates=True` in production modes (disables cert verification) |
+| SEC-2 | `settings/mongodb.py` `validate_mongodb_transport_security` | `tls_allow_invalid_certificates=True` in production modes (disables cert verification) |
 | SEC-3 | `settings/elasticsearch.py` | credentials sent over cleartext `http://` |
 | SEC-4 | `settings/{sqs,dynamodb}.py` `_validate_endpoint_url_scheme` | `endpoint_url` without `http://` or `https://` scheme |
 | SV4 | `settings/{mongodb,pulsar,rocketmq,elasticsearch,sqs,dynamodb}.py` | malformed URLs / missing scheme on host fields |
 | SV3 | `settings/{kafka,pulsar,redis,mongodb,elasticsearch,sqs,dynamodb}.py` | cross-field auth/transport incoherence — e.g. SASL username without password, TLS cert without key, mismatched auth mode |
+| TLS intent | `settings/{redis,kafka,mongodb,rabbitmq,elasticsearch,pulsar}.py` | blank TLS CA/certificate/key paths, blank Elasticsearch `cloud_id`, and certificate material supplied while TLS is disabled; Redis credential checks inspect only exact built-in wrappers and fail closed for custom wrappers without invoking their methods |
 | Redis endpoint boundary | `settings/redis.py` | URI/userinfo, path/query/fragment, control/whitespace, malformed DNS/IP, or invalid port in a scalar/node address; raw address is omitted from the error |
-| Redis TLS intent | `settings/redis.py` | CA/client-certificate/key material supplied while TLS is disabled; the backend never silently chooses plaintext or auto-enables TLS |
+| Endpoint grammar | `settings/{_endpoint_validation,_broker_endpoints,redis,mongodb,memcached,rabbitmq,pulsar,sqs,dynamodb}.py` | legacy numeric IPv4 lookalikes including `127.1`, `0177.0.0.1`, `2130706433`, `0x7f.0.0.1`, and bare `0x` labels such as `0x.1`; MongoDB replica/mongos seeds and URI authorities use the same strict seed grammar; rejected addresses are not echoed |
 | trusted network | `settings/memcached.py` | non-loopback unauthenticated plaintext without explicit `allow_remote_plaintext=True` acknowledgement |
-| SEC-7 | `backends/connectors.py` connect path | AWS credential XOR — half-configured `aws_access_key_id` / `aws_secret_access_key` caught before connect |
+| SEC-7 | `backends/{sqs,dynamodb}.py` connect path | AWS credential XOR — half-configured `aws_access_key_id` / `aws_secret_access_key` caught before connect |
 | round-9 | `settings/{sqs,dynamodb}.py` `_validate_aws_credentials_both_or_neither` | both-or-neither AWS credential enforcement at config time (config-path sibling of SEC-7's connect-path check) |
 
 ### Input validation
 
 - Queue / set / index names validated against `^[a-zA-Z0-9._:-]+$`
-  (`backends/base.py:170`).
+  (`scrapy_extension.core.types.validate_key_name`; import it from that leaf
+  module — `backends/base.py` does not re-export it). Names must be exact
+  built-in `str` values; string subclasses are rejected without invoking their
+  protocol methods, and `max_length` uses the real string length.
+- Programmatic boolean fields, `Settings.backend_type`, and identity helpers
+  require exact built-in types (`bool`, exact `BackendType` or exact registered
+  `str`, and exact `str` fields/templates); spoofed `__class__` properties and
+  subclasses are rejected without dispatch. A subclass-valued `BOT_NAME` falls
+  back to `default`.
+- Alternate settings validation entry points (`model_validate()`,
+  `model_validate_json()`, and `model_validate_strings()`) use the same
+  redacted error boundary and retain no rejected input or raw JSON documents;
+  `_secrets_dir` secret-file values use the same canonical scalar grammar as
+  environment and dotenv sources.
 - Topic names (Kafka) validated against a stricter subset.
 - Injection-shaped names are rejected before use.
+- Queue `pop()` timeout validation and the Redis, MongoDB, and ElasticSearch
+  `push()` priority validators use static `ValueError` text
+  (`timeout must be a finite non-negative number` and
+  `priority must be a finite non-boolean number`) before I/O and never echo
+  rejected values or invoke hostile numeric subclass methods.
+- Request callbacks/errbacks whose names begin with `__` are rejected during
+  push serialization and pop reconstruction before any queue mutation.
+- Legacy numeric IPv4 lookalikes (including bare `0x` labels) are rejected by
+  endpoint validators before DNS or socket interpretation.
+
+`BackendQueue` deserialization removes any serialized
+`request.meta["_backend_ack_token"]` value and installs only the authoritative
+token returned by the backend pop; wire data cannot smuggle or settle an ack
+token.
 
 ### No code execution on the data path
 
-Serialization is JSON only via `JSONSerializer` (`backends/base.py:131`).
+Serialization is JSON only via `JSONSerializer` (`backends/_json_codec.py`,
+re-exported through `backends/base.py`).
 Unknown types raise `TypeError` with a clear message rather than being
 silently `str()`-ed. There is no `pickle`, `eval`, `exec`, or `marshal` on
 the request / item path. Callers who supply a custom `Serializer`
-implementation are responsible for its safety.
+implementation are responsible for its safety. JSON codec rejection diagnostics
+use fixed text: duplicate-member errors do not echo keys, non-finite numbers use
+a fixed `ValueError`, and `deserialize()` rejects non-`bytes`/`bytearray` input
+with a fixed `TypeError`.
 
 JSON serialization is not encryption and redaction wrappers are not a data
 classification boundary. `JSONSerializer` fails closed for Pydantic `SecretStr`
@@ -154,6 +210,12 @@ SQS and RocketMQ tokens are additionally bounded by visibility/invisibility
 leases; this package does not renew those leases, so size them above the maximum
 pop-to-downloader-response time.
 
+Replacement settlement groups and lifecycle observers retry one rejected
+provider Deferred registration. If both registrations are rejected, they fail
+closed: the public operation settles, or the source delivery is conservatively
+released for redelivery, and the group retires without issuing a second broker
+transition.
+
 ## Supply-chain notes
 
 Two bundled backends currently carry supply-chain caveats:
@@ -171,17 +233,18 @@ Two bundled backends currently carry supply-chain caveats:
 
 ### Dependency-audit waiver
 
-The core dependency floor requires `pyasn1>=0.6.4,<0.7`, excluding
-CVE-2026-59884/59885/59886 from Scrapy's service-identity TLS path. At the time
+The core dependency floor requires `pyasn1>=0.6.5,<0.7`, excluding
+CVE-2026-59884/59885/59886 and the later decoder advisories from Scrapy's
+service-identity TLS path. At the time
 of this update, OSV misspells the package name for CVE-2026-59884, so a clean
 scanner result for that one advisory is not sufficient without the explicit
 version floor.
 
-The locked dependency graph contains Scrapy 2.17.0 and setuptools 83.0.0.
+The locked dependency graph contains Scrapy 2.19.0 and setuptools 84.2.1.
 `uv audit --locked` reports `PYSEC-2017-83` for Scrapy because the PyPA record
 has no fixed-version event. The reviewed
 [GitHub advisory](https://github.com/advisories/GHSA-h7wm-ph43-c39p) limits the
-affected range to `>=0.7, <=2.15.2`; locked Scrapy 2.17.0 is outside that range.
+affected range to `>=0.7, <=2.15.2`; locked Scrapy 2.19.0 is outside that range.
 This is a record-specific false positive, not a blanket waiver.
 
 The temporary waiver is declared in [`audit-waivers.toml`](audit-waivers.toml):
@@ -193,7 +256,9 @@ The temporary waiver is declared in [`audit-waivers.toml`](audit-waivers.toml):
 
 Before applying the advisory ID, CI runs `tools/check_audit_waiver.py`. The
 checker rejects missing metadata, a lock version inside the affected range or
-outside the narrow waived range, fixture drift, and expiry. Unit tests inject
+outside the narrow waived range, multiple locked versions of the waived package,
+malformed waiver or fixture field types, evidence fixtures outside
+`.github/audit-fixtures/`, fixture drift, and expiry. Unit tests inject
 the evaluation date rather than depending on the wall clock. `uv audit` then
 ignores only the ID emitted by the successful checker, so all other findings
 remain fatal.

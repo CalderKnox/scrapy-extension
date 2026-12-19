@@ -96,7 +96,7 @@ class Backend:
 
 **Connection Management:**
 
-- `ConnectionManager` uses a class-level registry keyed by `backend_type:settings_hash`
+- `ConnectionManager` uses a class-level registry keyed by `backend_type:settings_digest`
 - Lazy initialization — connection established on first use, not at import
 - Exponential backoff retry configurable via `retry_attempts` and `retry_delay`
 - Capability mismatch is rejected during component setup, not at first operation

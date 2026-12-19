@@ -38,7 +38,7 @@ class Serializer(Protocol):
 | `datetime` | tagged ISO 8601 marker | `datetime` |
 | `date` | tagged ISO 8601 marker | `date` |
 | `Decimal` (finite) | string | `str` — no automatic re-typing |
-| `uuid.UUID` | canonical hex string | `str` |
+| `uuid.UUID` | canonical hyphenated UUID string | `str` |
 | `set` / `frozenset` | list | `list` (order undefined) |
 | `Enum` | its `.value` | the value's type |
 | `pathlib.Path` | string | `str` |
@@ -69,8 +69,10 @@ are `bytes`, `dict`, `datetime`, and `date`.
   restored exactly on decode. Marker-shaped user data is never re-typed.
 - The legacy `{"__b64__": "<base64>"}` bytes marker is still *read* for
   rolling upgrades from payloads written before the escaped codec, but is
-  never written. A dictionary legitimately shaped like it — or carrying
-  invalid base64 — decodes unchanged as a plain dictionary.
+  never written. A caller dictionary of that shape written by the current
+  serializer is escaped and round-trips as a plain dictionary; a raw legacy
+  `{"__b64__": "<base64>"}` payload is decoded to bytes, while invalid base64
+  falls through unchanged as a plain dictionary.
 
 ## Decode guarantees
 
@@ -80,6 +82,9 @@ are `bytes`, `dict`, `datetime`, and `date`.
   `allow_nan=False` encode guard).
 - Corrupt markers (bad base64, bad ISO string) fall through to the plain
   dictionary — corrupt-but-recoverable values never drop a whole pop.
+- Rejection diagnostics use fixed text: duplicate-member errors do not echo
+  keys, non-finite numbers use a fixed `ValueError`, and `deserialize()`
+  rejects non-`bytes`/`bytearray` input with a fixed `TypeError`.
 
 ## Secrets never reach the wire
 
@@ -91,9 +96,11 @@ SecretStr values cannot be JSON serialized; explicitly encrypt or
 unwrap only after accepting persistence risk.
 ```
 
-Persist secrets only through explicit caller unwrapping. `secret_value(s)` is
-the package helper: a `SecretStr` yields its raw string, a plain `str` (or
-`None`) passes through unchanged. It is a convenience accessor, not an
+Persist secrets only through explicit caller unwrapping. The internal
+`secret_value(s)` helper in `scrapy_extension.backends._json_codec` (not
+exported by the package root or `backends/base.py`) accepts a `SecretStr` or
+plain `str`: a `SecretStr` yields its raw string, a plain `str` (or `None`)
+passes through unchanged. It is a convenience accessor, not an
 assignment-validation or redaction boundary.
 
 Queue-path serialization failures surface as `SerializationError` whose

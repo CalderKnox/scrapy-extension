@@ -63,7 +63,7 @@ uv run pytest tests/test_backends.py                          # one file
 uv run pytest tests/test_backends.py::TestRedisBackend::test_connect_success -v
 uv run poe check                  # read-only: format-check + lint + type-check + security
 uv run poe full                   # the same checks plus deptry dependency hygiene
-uv run poe format-fix             # ruff format src tests conftest.py (the only rewriter)
+uv run poe format-fix             # ruff format src tests tools conftest.py (the only rewriter)
 uv run poe lint-fix               # ruff check --fix --unsafe-fixes
 uv run poe audit                  # deptry: dependency hygiene (missing/unused/transitive)
 uv run pyrefly check src
@@ -89,7 +89,7 @@ runs first and the other jobs wait for it. A locally green pytest is **not**
 a green CI. Inside the unit job the order is:
 
 1. `ruff check` (all lanes) — lint before anything else.
-2. `ruff format --check src tests conftest.py` (3.11 lane) — the repo is
+2. `ruff format --check src tests tools conftest.py` (3.11 lane) — the repo is
    **4-space indent, ruff-format-enforced**.
 3. `pyrefly check src` (3.11 lane) — the `py.typed` promise. The `legacy`
    preset (`replace-untyped-imports-with-any = ["*"]`) plus
@@ -108,8 +108,10 @@ a green CI. Inside the unit job the order is:
 6. `pytest -m "not integration" --cov` (3.11 lane) runs in branch mode with
    the fixed `--randomly-seed=1125147632` coverage order. Coverage.py
    intentionally has `fail_under = 0`; CI reads `coverage.json` and separately
-   enforces **95% statement coverage** and **91% branch coverage**. Reproduce the
-   complete JSON gate locally with:
+   enforces **95% statement coverage** and **91% branch coverage**. The gate
+   cross-multiplies integers (`covered * 100 >= total * floor`), matching
+   `tools/evaluate_ci_evidence.py`, so floating-point rounding cannot pass a
+   just-below ratio. Reproduce the complete JSON gate locally with:
 
    ```bash
    uv run --no-sync pytest -m "not integration" --tb=short -q \
@@ -120,10 +122,16 @@ a green CI. Inside the unit job the order is:
    from pathlib import Path
 
    totals = json.loads(Path("coverage.json").read_text())['totals']
-   statement = 100 * totals['covered_lines'] / totals['num_statements']
-   branch = 100 * totals['covered_branches'] / totals['num_branches']
-   assert statement >= 95.0 and branch >= 91.0
-   print(f"statement={statement:.2f}% branch={branch:.2f}%")
+   covered_lines = totals['covered_lines']
+   num_statements = totals['num_statements']
+   covered_branches = totals['covered_branches']
+   num_branches = totals['num_branches']
+   assert covered_lines * 100 >= num_statements * 95
+   assert covered_branches * 100 >= num_branches * 91
+   print(
+       f"statement={covered_lines}/{num_statements} "
+       f"branch={covered_branches}/{num_branches}"
+   )
    PY
 
    ```
@@ -134,9 +142,13 @@ a green CI. Inside the unit job the order is:
 Also: `--disable-socket` is in global pytest addopts (unit tests must not open
 sockets); `filterwarnings = ["error::UserWarning", ...]` makes warnings errors
 with only exact-message exemptions; `testpaths = ["tests", "src"]` (files
-under `src/` are collected too). CodeQL runs daily on schedule plus push/PR;
+under `src/` are collected too). Collection gates match explicit
+`@pytest.mark.integration` and `@pytest.mark.benchmark` markers rather than
+directory-name keywords, and test opt-in env flags require exactly `1`. CodeQL
+runs daily on schedule plus push/PR;
 Dependabot bumps daily (`rebase-strategy: disabled` — expect frequent
-`uv.lock`-only PRs; validate them through the same locked gates).
+`uv.lock`-only PRs; validate them through the same locked gates). Both artifact
+manifest guards and `source-exclude` reject nested `.venv*`/`venv` trees.
 
 ## Architecture map
 
@@ -169,7 +181,8 @@ Layer rules:
   never imports a backend module, preserving the zero-dep core.
 - Two different `_redaction.py` files exist and do different jobs:
   `exceptions/_redaction.py` (error-boundary decorators that scrub tracebacks)
-  vs `backends/_redaction.py` (connection-string redaction). Don't conflate.
+  vs `backends/_redaction.py` (`_RedactedStr` repr masking for SDK-bound
+  credentials). Don't conflate.
 
 ## Configuration system
 
@@ -197,10 +210,14 @@ waits. The setting cannot interrupt an arbitrary blocking third-party SDK call.
 
 **Per-backend models** (`settings/<name>.py`, each with
 `SCRAPY_<NAME>_` env prefix, `extra="forbid"`, `hide_input_in_errors=True`):
-direct construction may raise a redacted Pydantic `ValidationError` for
-field/type/range/enum constraints, and explicit policy validators may raise the
-project's `ConfigurationError`. All subclass `RedactedBaseSettings`, which
-rebuilds either failure so raw input and secrets do not survive in tracebacks.
+direct explicit-argument construction may raise a redacted Pydantic
+`ValidationError` for field/type/range/enum constraints and for scalar-grammar
+failures on float fields (other than Memcached timeouts) and base `Settings`
+integer fields, while boolean/backend-integer scalar-grammar checks and explicit
+policy validators raise the project's `ConfigurationError`. Malformed
+environment-sourced scalar text raises `ConfigurationError` with the model field
+preserved in `setting_name`. All subclass `RedactedBaseSettings`, which rebuilds
+either failure so raw input and secrets do not survive in tracebacks.
 At the runtime/connect boundary, `ConnectionManager` catches settings
 `ValidationError` and validator `ConfigurationError` (plus construction
 `TypeError`) and exposes `ConfigurationError`; configuration failures are
@@ -220,7 +237,7 @@ factories, not the Settings model: `SCRAPY_QUEUE_STRATEGY`,
 **Circuit-breaker policy** (`SCRAPY_CIRCUIT_BREAKER_{ENABLED,
 FAILURE_THRESHOLD, RESET_TIMEOUT}`) is resolved Scrapy-settings-first, env
 second, into private `__connection_manager_circuit_breaker_*` keys inside the
-manager settings hash — distinct credentials or policies mean distinct
+manager settings digest — distinct credentials or policies mean distinct
 managers.
 
 ## Backend matrix
@@ -229,13 +246,13 @@ managers.
 |---|---|---|---|---|---|---|
 | redis | ✔ | ✔ | ✔ | standalone, master_slave\*, sentinel, cluster | consume-in-pop | ZSET+hash+counter with hash-tagged keys `{ns:queue:name}:*` for cluster-slot Lua atomicity |
 | mongodb | ✔ | ✔ | ✔ | standalone, replica_set, sharded_cluster, atlas | consume-in-pop | priority negated, sort (priority, created_at); counts capped at 100k |
-| elasticsearch | ✔ | ✔ | ✔ | standalone, cloud | consume-in-pop | optimistic-lock delete (`if_seq_no`); primary-success mutation/refresh accepts yellow clusters; clear refreshes before and after delete-by-query |
+| elasticsearch | ✔ | ✔ | ✔ | standalone, cloud | consume-in-pop | optimistic-lock delete (`if_seq_no`); corrupt payload hits quarantined within 32 records per pop; primary-success mutation/refresh accepts yellow clusters; clear refreshes before and after delete-by-query |
 | kafka | ✔ | — | — | standalone, cluster, confluent | token (offset watermark) | commits contiguous low-watermark only; `enable_auto_commit` forbidden |
 | rabbitmq | ✔ | — | — | standalone, cluster, mirrored_queues | token (delivery_tag + channel generation) | durable push receipt; clear refuses with pending deliveries |
 | rocketmq | ✔ | — | — | standalone, cluster, cloud | token (message + consumer generation) | gRPC **proxy** endpoint `:8081` (not NameServer 9876); broker `--enable-proxy`; Set/Storage rejected at config time |
 | pulsar | ✔ | — | — | standalone, cluster | token (MessageId) | Shared subscription; `queue_len` raises `NotImplementedError` |
-| sqs | ✔ | — | — | standalone (LocalStack), cloud | token (receipt_handle); ack=delete, nack=visibility 0 | payload ceiling 786,432 raw bytes (base64 of 1 MiB); clear sleeps the 60s purge window |
-| memcached | — | — | ✔ | standalone | — | storage-only; relative TTL > 30 days converted to absolute exptime; `clear_storage(None)` needs `allow_flush_all=True` |
+| sqs | ✔ | — | — | standalone (LocalStack), cloud | token (receipt_handle); ack=delete, nack=visibility 0 | payload ceiling 786,432 raw bytes (three quarters of the 1 MiB MessageBody limit after base64); clear sleeps the 60s purge window |
+| memcached | — | — | ✔ | standalone | — | storage-only; relative TTL > 30 days converted to absolute exptime; values that would exceed `2**32 - 1` are rejected before I/O; `clear_storage(None)` needs `allow_flush_all=True` |
 | dynamodb | — | — | ✔ | standalone (LocalStack), cloud | — | storage-only; items ≤ 400 KiB; app-level TTL checked on read |
 
 \* deprecated alias.
@@ -244,12 +261,18 @@ Cross-backend rules that reviewers enforce:
 
 - **Priority is uniformly "smaller-sorted-first"** on sorted backends (redis
   `-priority`, mongodb `-priority`, ES `priority asc`); Kafka maps
-  `int(priority)` → partition instead; pulsar/sqs ignore priority.
+  `int(priority)` → partition instead; pulsar/sqs ignore priority; RocketMQ
+  stores it in message keys without reordering within a topic.
 - **`queue_len` must never swallow a failure to 0** — 0 means idle to the
   scheduler (premature `CloseSpider`). RocketMQ/Pulsar raise
   `NotImplementedError` rather than lie.
 - **`clear_queue` raises on kafka/rocketmq/pulsar** (no linearizable purge);
-  RabbitMQ/SQS implement fail-closed barriers instead.
+  RabbitMQ/SQS implement fail-closed barriers instead (RabbitMQ rejects pending
+  local deliveries, SQS enforces its 60-second window and refuses reactor-thread
+  calls).
+- **Deterministic poison is terminal** — malformed envelope identity stamps or
+  wire `priority` (including `null`) plus malformed payloads are acked/dropped
+  when a token exists; a valid foreign envelope is nacked/re-published instead.
 - **Storage TTL is checked on read with compare-and-swap cleanup**, never an
   unconditional delete (mongodb `expireAt`-matched delete, dynamodb
   `ConditionExpression`, ES seq_no/term reap).
@@ -275,7 +298,13 @@ Break any of these and the suite (rightly) falls over:
    isinstance; `BaseException` control flow is never converted;
    `ConfigurationError` redacts secret-named settings at construction.
    Messages meant to survive must be **static literals** in `safe_messages` —
-   never interpolated strings (the R74 lesson).
+   never interpolated strings (the R74 lesson). Only exact built-in
+   strings/bytes/numbers and exact secret wrappers are inspected; sensitive
+   bytes mapping keys are recognized, hostile subclasses/metadata probes fail
+   closed, and library-owned frames release argument references on propagation
+   and control-flow exceptions. All settings validation entry points (model,
+   JSON, and string validators) and `_secrets_dir` scalar sources share this
+   redaction and canonical scalar boundary.
 3. **Settings safe-list is contract-locked.** Every user-facing validator
    message in `settings/_redacted.py::_SAFE_SETTINGS_CONFIGURATION_MESSAGES`
    must match its validator verbatim; edit one, update the other, or the
@@ -291,28 +320,49 @@ Break any of these and the suite (rightly) falls over:
 6. **Telemetry can never alter the data path.** Monitor hooks and logger calls
    are guarded; diagnostics run after `except` suites unwind so custom
    handlers can't recover raw exceptions via `sys.exc_info()`; hook exceptions
-   are swallowed by contract.
+   are swallowed by contract. Monitor operation tags must match the safe tag
+   grammar; credential-shaped or other `on_error` operation tags are recorded
+   as `errors/redacted`.
 7. **Manager acquire/release pairing.** Every `get_manager()` pairs with
    exactly one `close()`; last holder tears down; every `from_settings`
    factory releases its manager under `except BaseException`. Registry key is
    `backend_type:sha256(normalized settings)` — secrets hash in but never
-   appear in the key.
+   appear in the key. Construction/publication claims, pending-release retries,
+   and backlogs reconcile in one lock section with bounded retry so a control
+   signal cannot strand a claim or retired manager; `clear_registry()` drains
+   captured pending releases.
 8. **Teardown order.** Scheduler closes the queue strategy **first** while
    the backend is still connected; pipeline closes strategy then manager in a
    `finally`; the spider mixin retains each component/lease/manager reference
    until that provider confirms cleanup, then releases the shared manager last.
    A failed direct mixin close is surfaced for a later retry; a
-   `BaseException` never causes a premature manager release.
+   `BaseException` never causes a premature manager release. Observer
+   attachment retries once; a second provider rejection fails closed (settles
+   the operation or conservatively releases the source) without a second
+   broker transition. A public timeout or cancellation of a diagnostic view
+   never erases a confirmed authoritative settlement. Bounded Deferred views
+   receive independent exception and Twisted `Failure` copies so one observer
+   mutating a failure cannot alter the authoritative or peer view. Partial
+   signal rollback retains exact leases for retry; orphan cleanup still reaches
+   the manager if a lease observer cannot attach.
 9. **Snapshot lifecycle.** `BackendQueue.close()` = stop admission →
    `begin_close` → drain → persist snapshot → `strategy.close()`. Unowned
    snapshot keys are length-prefixed v3; legacy fallback only for unscoped
    colon-free names; empty-state tombstone written before deleting the v3 key
-   (see `migration-guide.md`).
+   (see `migration-guide.md`). New writes use the v7 manifest-last repository:
+   immutable chunks under canonical generation/index keys first, then the
+   checksum/length/schema/state manifest at the logical key. Reads validate
+   chunk geometry, lengths, and assembled digest; unreadable, malformed, or
+   truncated manifest-shaped values fence persistence; retirement and quiescent
+   GC confirm deletes by read-back.
 10. **Lock discipline.** Kafka: connection lock before delivery lock
     (matching `disconnect()`). Registry: class `_registry_lock` before
     instance `_lock`; evictions disconnect outside the lock; the connect
     owner-gate runs retries without `_lock`. Circuit-breaker outcomes apply
-    only when epoch+state still match (admission fencing).
+    only when epoch+state still match (admission fencing); transition observers
+    emit outside the breaker lock under a separate reentrant emission lock so
+    concurrent transitions stay in state-machine order. Multi-step lease and
+    counter publication repairs inside its gate section with bounded retry.
 
 ## How-to recipes
 
@@ -395,7 +445,10 @@ The project is pre-release (`0.1.0`, `[Unreleased]` changelog only). The
 canonical procedure (from `runbook.md`): `uv version <bump>` → `uv lock` (+ `--check`)
 → gates → `uv build --clear` → SHA256SUMS → tag → push the tag. Pushing a `v*`
 tag runs `.github/workflows/release.yml`, which rebuilds the tagged archive
-twice, attests the wheel, sdist, and SHA256SUMS, verifies those attestations,
+twice, runs the same wheel/sdist manifest guard as CI before attestation,
+attests the wheel, sdist, and SHA256SUMS, verifies those attestations,
+requires a completed successful `push`-event CI run for the tagged commit (a PR
+or merge-ref run is not release evidence) with no completed non-successful run,
 and only then creates the GitHub Release that carries them. Nothing is
 published to a package index. Never rebuild artifacts after inspection. Pre-1.0
 breaks need a minor bump + changelog entry + migration guidance
@@ -461,8 +514,9 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
   loopback cache instead of widening socket allow-lists).
 - **ES image pinning**: client major must match server major (client 9 sends
   `compatible-with=9`, which ES 8 rejects with HTTP 400).
-- **SQS names with punctuation** are silently blake2s-hashed — don't expect
-  `<prefix><queue>` in the AWS console.
+- **SQS physical names are hashed under the default `v2` generation**
+  (`scrapyext-v2-*`) — don't expect `<prefix><queue>` in the AWS console.
+  Only `legacy_v1` preserves direct names for simple prefixed identifiers.
 - **`enqueue_request` returns False only for duplicates or deterministic
   serialization rejection.** A transient queue/backend push failure rolls back
   dedup state and raises a terminal `QueueError`; it must not become
@@ -474,7 +528,8 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
   `SCRAPY_QUEUE_KEY` / `SCRAPY_DUPEFILTER_KEY` values are the legacy/shared-key
   opt-in; add `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER=True` only for intentional
   cross-spider routing, otherwise mismatched envelopes are nacked or
-  re-published for their owning consumer.
+  re-published for their owning consumer while malformed stamps take the poison
+  path.
 - **work_stealing without a stable `SCRAPY_QUEUE_WORKER_ID`** strands the
   previous own-queue on restart (auto-UUID warns).
 - **Batched storage crash-before-flush loses the in-flight batch** —

@@ -72,7 +72,7 @@ class BackendDescriptor:
   below.
 - `capabilities` declares which interfaces the backend implements. Selecting a
   backend for a capability it does not declare raises a `ConfigurationError`
-  listing the capable backends.
+  listing the capable bundled backends.
 
 ### The Lazy-Import Rule (critical)
 
@@ -101,9 +101,10 @@ def register_mybackend():
 ```
 
 Note that the only import inside the callable is the `BackendDescriptor` dataclass
-itself (a tiny, dependency-free value object from core) — never the backend or
-settings class. The framework imports `backend_cls_path` / `settings_cls_path`
-lazily on first use of `mybackend`.
+itself (a tiny, dependency-free value object from
+`scrapy_extension.backends.registry`) — never the backend or settings class. The
+framework imports `backend_cls_path` / `settings_cls_path` lazily on first use
+of `mybackend`.
 
 ### Precedence — bundled wins
 
@@ -349,8 +350,10 @@ class MyBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         return entry
 
     def store(self, key: str, data: bytes, ttl: int | None = None) -> None:
-        if ttl is not None and ttl < 0:
-            raise ValueError("ttl must be non-negative or None")
+        if ttl is not None and (
+            isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0
+        ):
+            raise ValueError("ttl must be a positive integer or None")
         expires_at = None if ttl is None else self._clock() + ttl
         self._store[key] = (data, expires_at)
 
@@ -429,7 +432,7 @@ SCRAPY_QUEUE_BACKEND_SETTINGS = {"namespace": "crawl_queue"}
 Because the descriptor declares `{"queue", "set", "storage"}`, `mybackend` is
 eligible for any of the three roles. If it declared only `{"queue"}`, selecting
 it for dedup or storage would raise `ConfigurationError` with the list of
-backends that *do* support the requested capability.
+capable bundled backends that *do* support the requested capability.
 
 ## Compatibility Smoke Tests
 
@@ -488,8 +491,9 @@ Also verify the lazy-import rule manually: importing `scrapy_extension.backends.
 - [ ] Registration callable returns a `BackendDescriptor` (paths only).
 - [ ] `backend_cls_path` and `settings_cls_path` contain at least one dot and
       only valid Python identifier parts.
-- [ ] Callable imports **only** `BackendDescriptor` from core — never the backend
-      or settings module.
+- [ ] Callable imports **only** `BackendDescriptor` from
+      `scrapy_extension.backends.registry` — never the backend or settings
+      module.
 - [ ] `capabilities` is a subset of `{"queue", "set", "storage"}`.
 - [ ] Queue-capable plugins accept the conservative volatile-receipt behavior;
       they do not rely on `QueueStrategy.is_push_durable()` to publish a

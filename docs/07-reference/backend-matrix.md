@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-09-14
+- **Last reviewed:** 2026-12-19
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
 ## Summary
@@ -18,7 +18,7 @@ Lookup table for the ten bundled backend implementations and the capabilities th
 | `elasticsearch` | `ElasticSearchBackend` | `elasticsearch` | ✓ | ✓ | ✓ | `standalone`, `cloud` | Atomic pop; priority supported |
 | `kafka` | `KafkaBackend` | `kafka` | ✓ | — | — | `standalone`, `cluster`, `confluent` | Deferred ack; priority is partition-based |
 | `rabbitmq` | `RabbitMQBackend` | `rabbitmq` | ✓ | — | — | `standalone`, `cluster`, `mirrored_queues` | Deferred ack; priority supported |
-| `rocketmq` | `RocketMQBackend` | `rocketmq` | ✓ | — | — | `standalone` | Deferred ack; priority is not guaranteed |
+| `rocketmq` | `RocketMQBackend` | `rocketmq` | ✓ | — | — | `standalone`, `cluster`, `cloud` | Deferred ack; priority stored in message keys, not reordered |
 | `pulsar` | `PulsarBackend` | `pulsar` | ✓ | — | — | `standalone`, `cluster` | Deferred ack; priority ignored |
 | `sqs` | `SqsBackend` | `sqs` | ✓ | — | — | `standalone` (LocalStack), `cloud` | Deferred ack; priority ignored |
 | `memcached` | `MemcachedBackend` | `memcached` | — | — | ✓ | `standalone` | KV with TTL; no queue or set |
@@ -27,6 +27,8 @@ Lookup table for the ten bundled backend implementations and the capabilities th
 Install only what the deployment uses, for example `pip install 'scrapy-extension[redis]'`; `all` installs every optional adapter. Core imports do not load optional dependencies. Queue-only backends cannot be selected for set or storage components; bind them with `SCRAPY_QUEUE_BACKEND_TYPE`.
 
 All bundled queue backends declare concurrent-ack support. A third-party deferred-ack backend must explicitly declare this capability when `CONCURRENT_REQUESTS > 1`.
+
+`clear_queue()` is bounded by backend capabilities: Kafka, Pulsar, and RocketMQ reject it with `QueueError` (no safe bundled purge); RabbitMQ refuses while the target queue has local unsettled deliveries; SQS waits out the 60-second purge window and refuses reactor-thread calls; Memcached allows server-wide `clear_storage(None)` only with `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL`. Elasticsearch queue pops quarantine structurally identified corrupt payload hits within a bounded 32-record-per-pop budget.
 
 ## Examples
 

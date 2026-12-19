@@ -26,23 +26,23 @@ comes from this document; being exported does not automatically make it Stable.
 
 | Surface | Tier | Notes |
 |---|---|---|
-| `BackendScheduler` (`schedule/scheduler.py`) | Stable | Provides `from_settings` and `from_crawler`; backpressure gates (round-4) are separately flagged Experimental below. |
-| `BackendDupeFilter` (`dupefilter/dupefilter.py`) | Stable | Provides `from_settings` and `from_crawler`. Strategy selection via `SCRAPY_DEDUP_STRATEGY` is Stable; per-strategy tiers in the next table. |
-| `BackendPipeline` (`pipeline/pipeline.py`) | Stable | Provides `from_settings` and `from_crawler`. |
-| `BackendQueue` (`queue/queue.py`) | Stable | Direct construction only; `spider` is optional and keyword-only. `depth_sample_every` (round-9 U4) is Stable with a safe default. |
-| `BackendSpiderMixin` (`spider/spider_mixin.py`) | Stable | Provides `from_crawler`; direct construction requires explicit `setup_backend()` before backend access. `close_backend()` is idempotent and retryable: failed component/lease/manager cleanup is surfaced and ownership is retained; the mixin has no lossy abort. Getters reuse standard component-factory settings. |
+| `BackendScheduler` (`schedule/scheduler.py`) | Stable | Provides `from_settings` and `from_crawler`; backpressure gates (round-4) are separately flagged Experimental below. Settlement observers retry a rejected provider Deferred attachment once and fail closed on a second rejection; tracked settled operations whose observer was rejected are reclaimed on the next track or close barrier, and close re-drains settlements accepted during an off-reactor queue close. |
+| `BackendDupeFilter` (`dupefilter/dupefilter.py`) | Stable | Provides `from_settings` and `from_crawler`. Strategy selection via `SCRAPY_DEDUP_STRATEGY` is Stable; per-strategy tiers in the next table. A `forget()` racing `clear()` waits for that boundary; failed clears retain the marker for the delayed forget, successful clears make old-generation forgets stale no-ops. |
+| `BackendPipeline` (`pipeline/pipeline.py`) | Stable | Provides `from_settings` and `from_crawler`. Duplicate `open_spider()` for the same spider is idempotent and a different spider is rejected; close waits for active stores and pending async admissions, and an unobservable close-wait fence fails for retry rather than releasing ownership. |
+| `BackendQueue` (`queue/queue.py`) | Stable | Direct construction only; `spider` is optional and keyword-only. `depth_sample_every` (round-9 U4) is Stable with a safe default. `push()` accepts the public `item=` keyword and rejects dunder callback/errback names before enqueue; wire `_backend_ack_token` metadata is stripped on pop and only the backend-issued token is installed. A retried close reclaims an interrupted owner and publishes the abandoned attempt's outcome to waiters; a reentrant close from inside strategy cleanup cannot downgrade the outer result. |
+| `BackendSpiderMixin` (`spider/spider_mixin.py`) | Stable | Provides `from_crawler`; direct construction requires explicit `setup_backend()` before backend access. `close_backend()` is idempotent and retryable: failed component/lease/manager cleanup is surfaced and ownership is retained; the mixin has no lossy abort. Partial signal-registration rollback retains its exact lease so retry reconnects only missing handlers; orphan cleanup proceeds to the manager when a lease observer cannot attach. Getters reuse standard component-factory settings. |
 | `Backend` / `QueueBackend` / `SetBackend` / `StorageBackend` ABCs | Stable | The abstract contract 3rd-party backends implement. `QueueBackend.push()` retains its stable signature/`None` return; the `_`-prefixed operation-bound durability receipt is Internal and existing plugins inherit a source-compatible volatile default. |
-| `ConnectionManager` (`backends/connectors.py`) | Stable | Lazy shared registry keyed by `backend_type:settings_digest`. Each `get_manager()` acquisition requires exactly one `close()` release. |
+| `ConnectionManager` (`backends/connectors/`) | Stable | Lazy shared registry keyed by `backend_type:settings_digest`. Each `get_manager()` acquisition requires exactly one `close()` release. |
 | `scrapy_extension.backends.connectors.resolve_backend_config()` | Stable | Public fully qualified import used by all three component factories. |
 | `ConnectionManager.acquire_lease()` / `ConnectionManagerLease` / `release_manager_acquire()` (`scrapy_extension.backends.connectors`) | Experimental | Additive lease-scoped acquisition over the Stable `ConnectionManager` pool: each `acquire_lease()` call is released by exactly one idempotent `lease.release()`, and `release_manager_acquire(owner, exact=True)` rolls back one acquire with one safe retry while preserving the factory's primary failure (the default `exact=False` closes the shared manager). Signature and teardown semantics may evolve in a pre-1.0 minor release with changelog notice. |
 | `ConnectionManager.apply_scrapy_breaker_policy()` | Experimental | Applies an explicit Scrapy `SCRAPY_CIRCUIT_BREAKER_*` policy to an already-resolved shared manager without changing pool identity; a later differing already-explicit policy is dropped with a one-shot diagnostic. Shares the Experimental breaker-settings tier below. |
-| `scrapy_extension.monitor.Monitor` / `NullMonitor` / `ScrapyStatsMonitor` | Stable | Public subpackage exports. The hook set is additive; `on_error("pop", ...)` includes backend pop failures as well as pop deserialization failures. `ScrapyStatsMonitor` emits the rolling pop-rate gauge under `queue/pop_rate_1m` for the default 60-second window and `queue/pop_rate_{N}s` for an overridden window; fresh hooks are tiered below. |
+| `scrapy_extension.monitor.Monitor` / `NullMonitor` / `ScrapyStatsMonitor` | Stable | Public subpackage exports. The hook set is additive; `on_error("pop", ...)` includes backend pop failures as well as pop deserialization failures. `ScrapyStatsMonitor` emits the rolling pop-rate gauge under `queue/pop_rate_1m` for the default 60-second window and `queue/pop_rate_{N}s` for an overridden window; operation tags outside the safe tag grammar or credential-shaped are recorded as `errors/redacted`; fresh hooks are tiered below. |
 | `BackendType`, `Serializer`, `JSONSerializer`, and `Settings` | Stable | Root-package exports and core extension contracts. |
-| Root-exported exception classes | Stable | `BackendError`, `BackendConnectionError`, `BackendOperationTimeout`, `QueueError`, `StorageError`, `SerializationError`, and `ConfigurationError`; documented context attributes are part of each concrete exception's contract. The additive Elasticsearch outcome subclasses (`QueueOutcomeIndeterminateError`, `SetOutcomeIndeterminateError`, and `StorageOutcomeIndeterminateError`) remain catch-compatible with the established queue/set/storage contracts and expose only static redacted diagnostics. As a security boundary, terminal queue/pipeline `SerializationError` instances intentionally expose `data=None` and fixed text only; `serializer` remains available. |
+| Root-exported exception classes | Stable | `BackendError`, `BackendConnectionError`, `BackendOperationTimeout`, `QueueError`, `StorageError`, `StorageBackpressureError`, `SerializationError`, and `ConfigurationError`; documented context attributes are part of each concrete exception's contract. The additive Elasticsearch outcome subclasses (`QueueOutcomeIndeterminateError`, `SetOutcomeIndeterminateError`, and `StorageOutcomeIndeterminateError`) remain catch-compatible with the established queue/set/storage contracts and expose only static redacted diagnostics. As a security boundary, terminal queue/pipeline `SerializationError` instances intentionally expose `data=None` and fixed text only; `serializer` remains available. |
 | Root-exported concrete backend, mode, and backend-settings classes | Inherit backend tier | Stable except the Memcached classes, which are Experimental with that backend. |
 | Root-exported membership filters, `DedupeStrategy`, and `build_membership_filter()` | Inherit strategy tier | See the strategy table below. |
 | Established component/backend selection settings | Stable | Includes `SCRAPY_BACKEND_TYPE`, per-component backend type/settings pairs, and dedup/queue/storage strategy selectors. Fresh settings and hooks are listed separately below. |
-| `ConfigurationError.setting_name` / `.setting_value` attributes | Stable | Operators use these for structured config diagnostics; a rename would break downstream log handlers. The sensitive-name redaction heuristic (password/secret/api_key/apikey/token/credential → `***REDACTED***`) is part of the contract. |
+| `ConfigurationError.setting_name` / `.setting_value` attributes | Stable | Operators use these for structured config diagnostics; a rename would break downstream log handlers. The sensitive-name redaction heuristic (password/secret/api_key/apikey/token/credential → `***REDACTED***`) is part of the contract. All settings validation entry points (`model_validate`, `model_validate_json`, `model_validate_strings`) and `_secrets_dir` scalar sources share the redacted error boundary. |
 | `StorageError(BackendError)` exception | Stable | Round-14 R14-A. Storage ops raise this instead of returning a silent sentinel; `except BackendError` catches every storage-path failure uniformly. `operation` + `key` kwargs are part of the contract. |
 
 ### Strategy tiers
@@ -63,6 +63,37 @@ comes from this document; being exported does not automatically make it Stable.
 | Queue `ring_buffer` | Experimental | Bounded fully in-process storage; bypasses an MQ broker; snapshot uses queue or configured storage; hard crashes lose state since the last clean checkpoint. |
 | Storage `passthrough` | Stable | Default; writes directly to `StorageBackend`. |
 | Storage `batched` | Experimental | In-process buffer; hard crashes can lose an unflushed or detached in-flight batch. One strategy has one lifecycle owner: a same-owner attachment is idempotent, but a distinct second pipeline attachment is rejected. |
+
+### Validation and redaction boundaries
+
+These Stable contracts are security-relevant and fail closed:
+
+- Key/queue/set names require exact built-in `str` values; string subclasses are
+  rejected without invoking their protocol methods, and `max_length` measures
+  the real string length. Programmatic booleans, `backend_type`, and identity
+  helpers require exact built-in types (`bool`, `BackendType`/registered `str`,
+  exact `str`) and reject spoofed `__class__`/protocol subclasses; a
+  subclass-valued `BOT_NAME` falls back to `default`. A rejected `BackendType`
+  lookup renders only exact primitives and redacts arbitrary objects without
+  invoking their `repr`/`hash`/equality hooks; settings diagnostics accept only
+  exact core Pydantic location containers.
+- Redaction masks container-valued sensitive assignments (list/tuple/set/dict
+  and quoted forms) and embedded DSN/authorization credential shapes while
+  preserving safe siblings in wrapper mappings; it never inspects a hostile
+  `__class__` property.
+- Backend `push()` accepts the public `item=` keyword, and the Redis, MongoDB,
+  and ElasticSearch implementations validate finite non-boolean priority; queue
+  `pop()` validates finite non-negative timeout. Both use static `ValueError`
+  text before I/O and never echo rejected values.
+- Legacy numeric IPv4 lookalikes (including bare `0x` labels such as `0x.1`)
+  are rejected by endpoint validators; MongoDB seed endpoints and URI
+  authorities use the same strict seed grammar.
+- Redaction recognizes sensitive bytes mapping keys, inspects only exact
+  built-in strings/bytes/numbers and exact secret wrappers, and fails closed for
+  hostile subclasses or metadata probes. Library-owned boundary frames release
+  argument references on propagation and control-flow exceptions.
+- Circuit-breaker transition observers are emitted outside the breaker lock but
+  serialized in state-machine order; observer failures are swallowed.
 
 ### Fresh hooks / settings (may evolve in a minor bump)
 
@@ -96,16 +127,16 @@ release.
 
 | Backend | Queue | Set | Storage | Tier | Notes |
 |---|---|---|---|---|---|
-| Redis | Yes | Yes | Yes | Stable — full | Namespaced queue/set/storage domains; atomic Lua queue operations; leased immutable client/namespace generations with draining teardown; no automatic data-command transport replay. Three effective topologies: standalone, Sentinel, and Cluster; `master_slave` is a deprecated primary-only compatibility alias, while its replica-read inputs are deprecated and reject unsupported intent. Cluster is DB0-only and its bounded redirect continuation budget is distinct from transport retry. The Stable `retry_on_timeout` compatibility input is deprecated and does not enable data replay. The raw `client` property is a point-in-time SDK escape hatch. Legacy unnamespaced keys require explicit migration. |
-| MongoDB | Yes | Yes | Yes | Stable — full | Acknowledged writes (`w>=1`/`majority`); TLS/auth; 4 modes (standalone, replica_set, sharded_cluster, atlas). |
-| ElasticSearch | Yes | Yes | Yes | Stable — full | 2 modes (standalone, cloud); immutable leased generations; configured retry policy retained for safe reads/control setup, while all data mutations use a shared-transport no-replay view. Mutation response loss is surfaced as a typed indeterminate outcome and must be reconciled by callers: no automatic replay is not exactly-once. Partial, timed-out, failed-shard, and malformed responses fail closed. |
-| Kafka | Yes | No | No | Stable — queue-only | Mechanism-aware SASL/SSL (PLAIN, SCRAM, ambient GSSAPI; OAUTH provider unsupported); broker-confirmed sends (`acks=1/all`), configured topic durability, conservative committed-offset group lag, and concurrent-safe per-message tokens. `priority`/`work_stealing` strategies are rejected. |
+| Redis | Yes | Yes | Yes | Stable — full | Namespaced queue/set/storage domains; atomic Lua queue operations; leased immutable client/namespace generations with draining teardown and exact operation lease tokens released with bounded retries; no automatic data-command transport replay. Three effective topologies: standalone, Sentinel, and Cluster; `master_slave` is a deprecated primary-only compatibility alias, while its replica-read inputs are deprecated and reject unsupported intent. Cluster is DB0-only and its bounded redirect continuation budget is distinct from transport retry. The Stable `retry_on_timeout` compatibility input is deprecated and does not enable data replay. Hosts and endpoint lists reject legacy numeric IPv4 lookalikes including bare `0x` labels. The raw `client` property is a point-in-time SDK escape hatch. Legacy unnamespaced keys require explicit migration. |
+| MongoDB | Yes | Yes | Yes | Stable — full | Acknowledged writes (`w>=1`/`majority`); TLS/auth; 4 modes (standalone, replica_set, sharded_cluster, atlas). Replica/mongos seed endpoints and URI authorities reject legacy numeric IPv4 lookalikes. BSON set-add encoding failures (including `DocumentTooLarge`) are wrapped as `BackendConnectionError`; corrupt storage expiry/data documents raise typed `StorageError`. |
+| ElasticSearch | Yes | Yes | Yes | Stable — full | 2 modes (standalone, cloud); immutable leased generations; configured retry policy retained for safe reads/control setup, while all data mutations use a shared-transport no-replay view. Mutation response loss is surfaced as a typed indeterminate outcome and must be reconciled by callers: no automatic replay is not exactly-once. Partial, timed-out, failed-shard, and malformed responses fail closed. Logical names and clear prefixes are capped at 256 UTF-8 bytes; index setup creates explicit mappings (`priority` as `double`, keyword subfields `ignore_above: 256`, date fields) and integer priorities serialize as floats. Existing indices are not rewritten, but setup probes their mappings best-effort and warns on drift. Structurally identified corrupt payload hits are conditionally quarantined within a bounded per-pop budget; malformed hit identities fail closed without deleting. |
+| Kafka | Yes | No | No | Stable — queue-only | Mechanism-aware SASL/SSL (PLAIN, SCRAM, ambient GSSAPI; OAUTH provider unsupported); broker-confirmed sends (`acks=1/all`), configured topic durability, conservative committed-offset group lag, and concurrent-safe per-message tokens. `priority`/`work_stealing` strategies are rejected; `clear_queue()` raises `QueueError`. |
 | RabbitMQ | Yes | No | No | Stable — queue-only | Priority queues; per-message channel-generation tokens; mandatory synchronous publisher confirms. A worker-crash durable push receipt additionally requires the connected snapshot to be durable, non-auto-delete, non-exclusive, and delivery mode 2. HA policy remains operator-managed. |
-| Pulsar | Yes | No | No | Stable — queue-only | Topic-bound concurrent ack tokens; per-topic background receive pumps make the first zero-time poll non-blocking, bound local prefetch to 100, recycle failed pumps only after serialized consumer retirement, and use bounded close/worker teardown waits. Unreturned buffered deliveries remain unsettled for redelivery. Queue depth and purge require an admin API and are unsupported here. |
+| Pulsar | Yes | No | No | Stable — queue-only | Topic-bound concurrent ack tokens; per-topic background receive pumps make the first zero-time poll non-blocking, bound local prefetch to 100, recycle failed pumps only after serialized consumer retirement, and use bounded close/worker teardown waits. Large finite pop timeouts are sliced across condition waits; fallback-started retirements own their consumer close without pump shutdown re-closing it. Unreturned buffered deliveries remain unsettled for redelivery. Queue depth and purge require an admin API and are unsupported here. |
 | SQS | Yes | No | No | Stable — queue-only | Standard queues; LocalStack + AWS; per-message receipt tokens; approximate depth; finite visibility lease without auto-renewal. |
-| RocketMQ | Yes | Guard | Guard | Stable — queue-only | gRPC proxy (`--enable-proxy`, port 8081); single-outcome per-message deferred ack; finite invisibility lease; queue depth unsupported; `priority`/`work_stealing` rejected. |
+| RocketMQ | Yes | Guard | Guard | Stable — queue-only | gRPC proxy (`--enable-proxy`, port 8081); single-outcome per-message deferred ack; finite invisibility lease; connect revalidates mutable consumer group, message-size, and invisibility settings before SDK construction; large finite pop timeouts are sliced across condition waits; queue depth and purge unsupported; `priority`/`work_stealing` rejected. |
 | DynamoDB | No | No | Yes | Stable — storage-only | KV+TTL; LocalStack + AWS. |
-| Memcached | No | No | Yes | **Experimental** | KV+TTL (storage-only); single-socket operations are serialized and mutations await server replies; TTL introspection and prefix clear unsupported; server-wide clear requires generation-scoped `allow_flush_all`; remote plaintext requires explicit `allow_remote_plaintext`. **Supply-chain caveat:** the supported `pymemcache>=4,<5` range currently resolves to the unmaintained 4.0.0 release. |
+| Memcached | No | No | Yes | **Experimental** | KV+TTL (storage-only); each operating thread owns a separate pymemcache client built from the validated generation snapshot so transactions run concurrently, mutations await server replies, and disconnect drains in-flight work before closing every distinct client; a control-flow interruption during drain is re-raised after clients close. Relative TTLs above 30 days convert to absolute Unix expiry and values beyond the unsigned 32-bit ceiling (`2**32 - 1`) fail before I/O as a redacted `StorageError`. TTL introspection and prefix clear unsupported; server-wide clear requires generation-scoped `allow_flush_all`; remote plaintext requires explicit `allow_remote_plaintext`. **Supply-chain caveat:** the supported `pymemcache>=4,<5` range currently resolves to the unmaintained 4.0.0 release. |
 
 A "Guard" Set/Storage column means configuring that backend for the set/storage
 component is rejected at config time (`ConfigurationError`) — the backend has
@@ -118,12 +149,17 @@ The round-9 arc tightened the contract in three places that operators should
 know about:
 
 - **SV1–SV5 — config-time validation.** ~32 settings footguns closed across
-  `settings/*.py`: `Literal` enum types (SV1), mode-conditional
+  `settings/*.py`: mode enum types (SV1), mode-conditional
   `model_validator`s (SV2), cross-field auth/transport coherence (SV3 —
   security cluster, 3 high-severity credential bugs), URL/scheme format
   guards (SV4), and empty-string + unbounded-int gaps (SV5). Project
-  cross-field/capability/unknown-name checks raise `ConfigurationError`;
-  Pydantic field type/range/enum failures raise `ValidationError`. See the
+  cross-field/capability/unknown-name checks, boolean/backend-integer
+  bundled scalar-grammar errors, and malformed environment-sourced scalar text
+  raise `ConfigurationError`; direct explicit-argument Pydantic field
+  bounds/enums, float-field (other than Memcached timeouts) and base `Settings`
+  integer scalar-grammar failures raise `ValidationError`, while
+  component/manager startup rebuilds both families as redacted
+  `ConfigurationError`. See the
   [settings-validation spec](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/SPEC-round8-settings-validation.md).
 - **U4 — `queue_len` depth sampling.** `BackendQueue(depth_sample_every=100)`
   bounds real backend depth probes while a non-zero cached depth is in its

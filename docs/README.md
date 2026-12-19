@@ -10,7 +10,7 @@ documents in that section.
 | If you are... | Start with |
 | --- | --- |
 | New to the project | [Guides](06-guides/) and the [runnable examples](../examples/README.md) |
-| Integrating a backend | [Backend interfaces](03-api/backend-interfaces.md) and [backend configuration](../README.md#backend-configuration) |
+| Integrating a backend | [Backend interfaces](03-api/backend-interfaces.md), [configuration reference](07-reference/configuration.md), and [backend matrix](07-reference/backend-matrix.md) |
 | Operating a deployment | [Runbook](05-runbooks/runbook.md) |
 | Upgrading an existing deployment | [Migration guide](06-guides/user-guides/migration-guide.md) |
 | Writing a backend plugin | [Plugin guide](06-guides/developer-guides/backend-plugins.md) |

@@ -31,8 +31,8 @@ Every backend inherits `Backend` and implements all of:
 
 | Member | Signature | Contract |
 | ------ | --------- | -------- |
-| `connect` | `() -> None` | Establish connections and prepare the backend; raise `ConnectionError` when the backend is unreachable. |
-| `disconnect` | `() -> None` | Cleanly close all connections and release resources. |
+| `connect` | `() -> None` | Establish connections and prepare the backend; raise `BackendConnectionError` when the backend is unreachable. |
+| `disconnect` | `() -> None` | Cleanly close all connections and release resources. Bundled backends fence new admission, drain admitted SDK operations and any in-progress deferred handle finalization, and report bounded-drain timeouts rather than silently abandoning ownership. A control-flow interruption is re-raised only after admitted work drains and every distinct handle is attempted. |
 | `is_connected` | `() -> bool` | `True` while connected. |
 | `ping` | `() -> bool` | `True` when the backend is healthy and responsive. |
 | `backend_type` | property `-> BackendType \| str` | Bundled backends return their `BackendType` member; third-party backends may return their registry-key string. |
@@ -41,16 +41,28 @@ Every backend inherits `Backend` and implements all of:
 
 | Member | Signature | Contract |
 | ------ | --------- | -------- |
-| `push` *(abstract)* | `(queue_name: str, item: bytes, priority: float = 0.0) -> None` | Enqueue serialized bytes; higher priority = more urgent. Raises `QueueError` on failure. |
-| `pop` *(abstract)* | `(queue_name: str, timeout: float = 0.0) -> bytes \| None` | Dequeue one item; `timeout` is seconds to wait, `0` = non-blocking. `None` when the queue is empty. Raises `QueueError` on failure. |
+| `push` *(abstract)* | `(queue_name: str, item: bytes, priority: float = 0.0) -> None` | Enqueue serialized bytes; higher priority = more urgent. Raises `QueueError` on failure. Bundled implementations accept the public `item=` keyword; Redis, MongoDB, and ElasticSearch validate `priority` as a finite non-boolean number before I/O, raising `ValueError` for invalid values. |
+| `pop` *(abstract)* | `(queue_name: str, timeout: float = 0.0) -> bytes \| None` | Dequeue one item; `timeout` is seconds to wait, `0` = non-blocking. Non-finite, negative, boolean, or overflowing timeouts raise `ValueError` with fixed text before I/O. Large finite timeouts are sliced across platform condition waits by the bundled Pulsar and RocketMQ receive pumps. `None` when the queue is empty. Raises `QueueError` on failure. |
 | `queue_len` *(abstract)* | `(queue_name: str) -> int` | Number of items in the queue. Pulsar and RocketMQ raise `NotImplementedError` instead of reporting a false zero depth. |
-| `clear_queue` *(abstract)* | `(queue_name: str) -> None` | Remove all items from the queue. |
+| `clear_queue` *(abstract)* | `(queue_name: str) -> None` | Remove all items from the queue. Kafka, Pulsar, and RocketMQ raise `QueueError` because their bundled clients expose no safe broker-side purge. RabbitMQ refuses while the target queue has local unsettled deliveries, SQS enforces its 60-second post-purge window and refuses reactor-thread calls, and Elasticsearch reports ambiguous transport/response loss as `QueueOutcomeIndeterminateError`. |
 | `pop_with_ack` | `(queue_name: str, timeout: float = 0.0) -> tuple[bytes \| None, Any \| None]` | Pop plus an opaque ack token. Default returns `(self.pop(...), None)`. |
 | `ack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Acknowledge a popped message. Default is a no-op. |
 | `nack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Negatively acknowledge (requeue/re-deliver). Default is a no-op. |
 
 Third-party implementations must provide only the four abstract methods; the
 ack methods above are inherited concrete defaults.
+
+`BackendQueue` rejects request callbacks and errbacks whose serialized names
+begin with `__` during request serialization and pop reconstruction, before any
+queue mutation. Deserialization removes any serialized
+`_backend_ack_token` metadata key and the queue installs only the authoritative
+token returned by `pop_with_ack()`; wire payloads cannot smuggle or settle an
+ack token.
+
+Logical queue, set, storage, and clear-prefix names must be exact built-in
+strings within each backend's grammar. Elasticsearch additionally caps every
+logical name at 256 UTF-8 bytes before I/O; oversized names raise a static
+`ValueError`.
 
 ### Ack capability contract
 
@@ -59,7 +71,7 @@ Two class attributes declare how a backend acknowledges deliveries:
 | Attribute | Default | Meaning |
 | --------- | ------- | ------- |
 | `requires_ack` | `False` | `pop` yields a message the caller MUST `ack` (or it is redelivered). `False` for atomic-pop backends. |
-| `supports_concurrent_ack` | `False` | Ack state is tracked per message, so overlapping deliveries are safe under `CONCURRENT_REQUESTS > 1`. Every bundled backend sets this `True`. |
+| `supports_concurrent_ack` | `False` | Ack state is tracked per message, so overlapping deliveries are safe under `CONCURRENT_REQUESTS > 1`. Every bundled queue backend sets this `True`. |
 
 Bundled backends split into two families:
 
@@ -86,6 +98,10 @@ hit this gate — it is a defensive backstop for third-party implementations.
 | `set_len` | `(set_name: str) -> int` | Number of items in the set. |
 | `clear_set` | `(set_name: str) -> None` | Remove all items from the set. |
 
+MongoDB set-add encoding failures from the BSON layer (including
+`DocumentTooLarge`) surface as `BackendConnectionError`, which
+`BackendDupeFilter` treats as a bounded degradation rather than a crawl crash.
+
 ## `StorageBackend` — key/value operations
 
 | Member | Signature | Contract |
@@ -99,7 +115,10 @@ hit this gate — it is a defensive backstop for third-party implementations.
 | `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. |
 
 Storage failures raise `StorageError` — never a silent sentinel; see the error
-hierarchy in [Package Surface](package-surface.md).
+hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
+mutations that may have committed before a transport or response failure raise
+the corresponding `*OutcomeIndeterminateError`; callers must reconcile by
+stable domain identity rather than blindly retrying.
 
 ### TTL contract
 
@@ -109,7 +128,12 @@ hierarchy in [Package Surface](package-surface.md).
 - `ttl(key)` returns non-negative seconds remaining, or `None` when the key is
   missing, has no TTL, or has already expired. A backend that cannot inspect
   remaining TTL (Memcached) may also return `None` for a live expiring key —
-  callers must treat `None` as "no observable live TTL".
+  callers must treat `None` as "no observable live TTL". Corrupt persisted
+  storage metadata or data documents raise typed `StorageError`, as do TTL
+  values that overflow the backend's time representation. Memcached converts
+  relative TTLs above 30 days to an absolute Unix `exptime`; values beyond its
+  unsigned 32-bit ceiling (`2**32 - 1`) are rejected before I/O as a redacted
+  `StorageError(operation="store")`.
 - `list_storage_keys()` is deliberately separate from `clear_storage`. Backends
   that cannot safely enumerate their owned namespace keep the default
   `NotImplementedError`; callers must never emulate listing by clearing or
@@ -140,5 +164,8 @@ The `QUEUE_CAPABLE_BACKENDS` / `SET_CAPABLE_BACKENDS` /
 `STORAGE_CAPABLE_BACKENDS` constants in `scrapy_extension.backends.connectors`
 are bundled-only snapshots (importing them never triggers plugin discovery).
 Installed third-party capabilities are visible only through
-`capable_backends(capability)` or `get_registry()`. Per-backend maturity and
-mode details: [STABILITY.md](../../.github/STABILITY.md).
+`scrapy_extension.backends.connectors.capable_backends(capability)` or
+`scrapy_extension.backends.registry.get_registry()`. Both `capable_backends()`
+and `has_capability()` treat a non-string or string-subclass capability as
+absent (empty set / `False`) without invoking subclass methods. Per-backend
+maturity and mode details: [STABILITY.md](../../.github/STABILITY.md).

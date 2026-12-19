@@ -74,7 +74,8 @@ entry-point discovery for third-party backends:
   whose message lists bundled keys only (installed plugin metadata is not
   disclosed on the error path). Accepts a `BackendType` member.
 - `has_capability(backend_type, capability)` — predicate returning `False`
-  (never raising) for unknown backends.
+  (never raising) for unknown backends; a non-string or string-subclass
+  capability also returns `False` without invoking subclass methods.
 
 Descriptor validation is intentionally strict: entry-point names must match
 `^[a-z][a-z0-9_]*$`; the registration callable must return a
@@ -91,7 +92,7 @@ Entry-point registration (group `scrapy_extension.backends`, name pattern
 ## Connection management
 
 `scrapy_extension.backends.connectors` — constructed as
-`ConnectionManager(backend_type, backend_settings)`:
+`ConnectionManager(backend_type, settings=None)`:
 
 - `ConnectionManager` — **Stable** shared pool keyed by
   `backend_type:settings_digest`; every `get_manager()` acquisition requires
@@ -110,8 +111,10 @@ Entry-point registration (group `scrapy_extension.backends`, name pattern
 
 ## Error hierarchy
 
-Every package exception derives from `BackendError`, so
-`except BackendError` catches all backend-path failures uniformly.
+Every backend-path exception in this hierarchy derives from `BackendError`, so
+`except BackendError` catches all backend-path failures uniformly. (`FilterFull`,
+exported for membership-filter capacity, derives from `RuntimeError` and is not
+a `BackendError`.)
 
 ```text
 BackendError
@@ -133,11 +136,27 @@ BackendError
   before its response was lost — callers must reconcile, not retry blindly.
 - `ConfigurationError.setting_value` is automatically redacted to
   `***REDACTED***` when the value is a `SecretStr`/`SecretBytes` or the
-  setting name contains a sensitive fragment.
-- Configuration failures split by source: pydantic `ValidationError` for field
-  type/range/enum violations; `ConfigurationError` for cross-field,
-  capability, and unknown-name failures (including an unknown
-  `SCRAPY_BACKEND_TYPE`).
+  setting name contains a sensitive fragment. Only exact built-in strings,
+  bytes, numbers, and exact secret wrappers are inspected; sensitive mapping
+  keys supplied as bytes are recognized, while hostile subclasses, metadata
+  probes, and boundary frames fail closed and release their argument references
+  on propagation and control-flow exceptions.
+- Configuration failures split by source: direct explicit-argument
+  settings-model construction raises pydantic `ValidationError` for field
+  bounds/enum violations, and scalar-grammar failures on float fields (other
+  than Memcached timeouts) and base `Settings` integer fields also surface as
+  redacted `ValidationError`; `ConfigurationError` covers cross-field,
+  capability, unknown-name, boolean/backend-integer scalar-grammar, and
+  malformed environment-scalar failures (including an unknown
+  `SCRAPY_BACKEND_TYPE`). Environment-scalar failures carry
+  `setting_name=<model field>` and `setting_value=None`. Component and
+  connection-manager startup rebuild both families as `ConfigurationError` with
+  redacted diagnostics. `model_validate()`, `model_validate_json()`, and
+  `model_validate_strings()` share this redacted error boundary; rejected input
+  and raw JSON documents do not survive on the error object or package frames.
+- Terminal backend operation boundaries scrub driver/input text and the
+  original exception chain (`__cause__`/`__context__` are unset); use protected
+  telemetry when provider diagnostics are required.
 
 ### Compatibility rule
 

@@ -46,16 +46,51 @@ unions such as MongoDB `w: int | str`, enums, and literals retain their dedicate
 parsers and meaning.
 
 Float/duration fields continue to accept finite programmatic numeric values and
-canonical unsigned decimal text from environment-variable and dotenv sources.
+canonical unsigned decimal text from environment-variable, dotenv, and
+`_secrets_dir` secret-file sources.
 Programmatic strings, booleans, non-finite values, whitespace, signs, leading
 zero variants, and exponent notation are rejected; this includes Memcached
 `connect_timeout` and `socket_timeout`. Existing canonical environment
 configurations therefore need no change. Audit configuration assembled by
 Python, YAML, or generic JSON adapters for implicit scalar conversions before
 upgrading. Failures use static redacted messages and do not retain the rejected
-value.
+value. Malformed environment-sourced scalar text raises `ConfigurationError`
+with `setting_name` set to the model field and `setting_value=None`; direct
+explicit-argument construction keeps Pydantic `ValidationError` for numeric
+field bounds, and scalar-grammar failures on float fields (other than the
+Memcached timeouts) and base `Settings` integer fields also surface as redacted
+`ValidationError`, while boolean and backend-model integer scalar-grammar
+failures raise `ConfigurationError`. Component and connection-manager startup
+rebuild both families as redacted `ConfigurationError`. Alternate validation
+entry points (`model_validate_json()` and `model_validate_strings()`) use the
+same redacted error boundary and do not retain rejected input or raw JSON
+documents in error payloads or package traceback frames.
 
 No persisted backend data or wire-format migration is required for this change.
+The same strict numeric grammar applies to component and strategy settings
+parsed by the factories (`SCRAPY_QUEUE_*`, `SCRAPY_DEDUP_*`, and
+`SCRAPY_STORAGE_*` knobs): non-canonical text (leading zeroes, surrounding
+whitespace, underscores, or exponent notation), numeric subclasses, and
+booleans where a number is required raise `ConfigurationError` naming the
+setting; canonical negative text remains accepted where a setting's bounds
+allow it. MongoDB `w` and `w_timeout_ms` likewise accept only canonical unsigned decimal
+text: `w` trims surrounding whitespace (and also accepts `majority`), while
+`w_timeout_ms` rejects surrounding whitespace when supplied as environment
+text; `+1`, `01`, underscores, and exponent forms are rejected by both. Programmatic boolean fields,
+backend-type settings, and required scalar/model keys accept only exact built-in
+values (`bool`, `BackendType` or exact registered `str`, and exact built-in
+strings); lookalike classes are rejected without class or protocol dispatch.
+A rejected `BackendType` lookup renders only exact primitives and redacts
+arbitrary objects without invoking their `repr`/`hash`/equality hooks; Redis
+ghost-master detection likewise inspects only exact strings.
+Programmatic values whose float
+conversion overflows (for example a 400-digit integer supplied to a float field
+or Memcached timeout) fail closed as the field's typed redacted error without
+retaining or echoing the integer. Queue/set/key names must be exact built-in
+`str` values: string subclasses are rejected without invoking overridden
+protocol methods, and `max_length` measures the real string length. Identity
+helpers likewise accept only exact built-in strings; a subclass-valued project
+name falls back to `default` and template/field subclasses raise `ValueError`.
 
 ## Pipeline failure policy and key isolation
 
@@ -70,7 +105,15 @@ Default scheduler and dupefilter keys are now
 `project` is Scrapy `BOT_NAME` (or `default`). Current queue envelopes include
 project and spider identity; foreign stamped envelopes are nacked or
 re-published, while identity-free legacy envelopes remain readable during a
-rolling migration.
+rolling migration. A malformed identity stamp (non-string project or spider)
+or malformed wire `priority` is deterministic poison: with an ack token the
+delivery is terminally acked/dropped, `pop()` raises `SerializationError`, and
+`scheduler/queue/poison_dropped` increments only if that terminal transition succeeded.
+
+Identity-template substitution is single-pass: placeholder-looking text inside a
+project or spider name is inserted literally and not expanded again. A colon in
+a substituted project or spider value is still rejected because it would make
+distinct identity pairs collide.
 
 For a legacy deployment, explicitly retain its literal
 `SCRAPY_QUEUE_KEY`/`SCRAPY_DUPEFILTER_KEY` while draining. Do not enable
@@ -119,6 +162,13 @@ is process-local. Stop old workers normally; their tables disappear with the
 process. Successful inserts, the no-false-negative guarantee for those inserts,
 and `FilterFull` behavior are unchanged.
 
+`MemoryMembershipFilter(maxsize=...)` and
+`CuckooMembershipFilter(capacity=..., error_rate=...)` now validate exact
+Python types and raise `TypeError` for booleans or non-matching types
+(`maxsize`: exact `int` or `None`; `capacity`: exact `int`; `error_rate`: exact
+`float`) instead of coercing or accepting bools. Existing valid positional
+calls keep working.
+
 ## Cuckoo Sizing and Saturation Metrics
 
 Cuckoo fingerprint sizing now rejects non-finite rates and rates that would need
@@ -146,12 +196,27 @@ Account for that bounded local ownership when sizing worker concurrency and when
 observing broker backlog.
 
 A transient subscription or receive failure is surfaced once and the failed
-pump is recycled on a later poll. For Exclusive and Failover subscriptions, a
-replacement is not published until the old consumer's close has actually
-finished, including across disconnect/reconnect. Close and worker joins have
-bounded caller waits, so a defective SDK handle can leave a daemon cleanup task
-running after `disconnect()` returns. Unreturned buffered messages are dropped
-locally without ACK/NACK and remain eligible for broker redelivery.
+pump is recycled on a later poll. A poll already waiting on that terminal pump
+also observes the terminated failure rather than a misleading empty result.
+For Exclusive and Failover subscriptions, a replacement is not published until
+the old consumer's close has actually finished, including across
+disconnect/reconnect. Disconnect waits admitted SDK leases and pending
+consumer-close retirements—including a terminal failed pump already detached
+from the pump map—before closing the client so the client cannot close beneath
+a still-running consumer close. Failed-connect rollback follows the same
+ordering; a stale rollback closes only its private candidate or the client its
+own generation still owns, never a replacement generation's client. Close and
+worker joins have bounded caller
+waits, so a defective SDK handle can leave a daemon cleanup task running after
+`disconnect()` returns; the shutdown-timeout diagnostic is logged once per
+teardown. Retiring a pump clears its legacy tokenless delivery slot, and an
+in-flight legacy settlement clears only its own slot, never a replacement
+generation's; a legacy settlement also clears that slot only when the message
+it settled still owns it. Unreturned buffered messages are dropped locally
+without ACK/NACK and remain eligible for broker redelivery. When a stuck consumer
+close outlives the bounded teardown wait, client close is deferred until that
+consumer retirement exits rather than overlapping it, and a stale waiter woken
+from a retired pump cannot remove a replacement pump.
 
 No setting or persisted-data migration is required. During a rolling upgrade,
 expect temporary redistribution as old foreground receivers and new bounded
@@ -182,9 +247,10 @@ certificate verification are mandatory; `ALLOW_INSECURE_CONNECTION=True` and
 userinfo are also rejected without retaining their values. Plain `pulsar://`
 deployments do not forward any TLS keyword and are otherwise unchanged.
 
-The Pulsar SDK treats URL schemes as case-sensitive. Settings now trim outer
-whitespace, lowercase only the scheme, and trim comma-separated endpoints
-before client construction. Cluster discovery uses one prefix:
+The Pulsar SDK treats URL schemes as case-sensitive. Settings now lowercase
+only the scheme before client construction and reject surrounding whitespace
+in `service_url` and its comma-separated endpoints. Cluster discovery uses one
+prefix:
 `pulsar://broker-one:6650,broker-two:6650`. A repeated form such as
 `pulsar://broker-one:6650,pulsar://broker-two:6650` is rejected at startup
 because the SDK interprets the second prefix as an invalid hostname.
@@ -193,7 +259,10 @@ userinfo, paths, queries, and fragments now fail at startup; correct the
 service URL before upgrading.
 Connection setup revalidates one captured settings snapshot and uses it for
 both client and later subscription construction. Public startup errors no
-longer include raw driver text or the service URL.
+longer include raw driver text or the service URL. Large finite `pop()` timeouts
+are accepted and sliced across platform condition waits so an otherwise valid
+timeout cannot overflow `Condition.wait`; a consumer retirement started through
+a low-level fallback thread owns its close and is not re-closed by pump shutdown.
 
 ## RocketMQ Authenticated TLS
 
@@ -215,7 +284,12 @@ to both SDK client constructors; it is not a `ClientConfiguration` option. The
 supported RocketMQ SDK exposes only this TLS on/off switch, not a CA bundle or
 hostname-verification control. This backend therefore cannot offer a custom CA
 setting; configure proxy trust outside the SDK and do not assume certificate
-pinning controls that the client does not implement.
+pinning controls that the client does not implement. `connect()` revalidates
+the mutable `consumer_group`, `max_message_size`, and `invisible_duration`
+fields from the captured generation settings and raises `ConfigurationError`
+with `setting_name` before constructing SDK clients. Large finite `pop()`
+timeouts are sliced across receive-condition waits instead of overflowing the
+platform wait primitive.
 
 ## Remote Plaintext Opt-in
 
@@ -250,7 +324,12 @@ requires certificate verification, and Pulsar requires both certificate and
 hostname verification. Explicit insecure TLS compatibility remains only for
 literal-loopback development. TLS CA/certificate/key settings that a selected
 MongoDB, Elasticsearch, or Pulsar mode/scheme would ignore now fail validation
-instead of silently discarding operator intent.
+instead of silently discarding operator intent. Blank TLS file paths (Kafka
+`ssl_*`, Elasticsearch `ca_certs`, Redis and RabbitMQ TLS paths, MongoDB
+certificate paths) and blank Elasticsearch `cloud_id` are rejected before any
+client can silently drop them. Redis credential validators inspect only exact
+built-in `SecretStr`/`str` values and treat custom wrappers as authentication
+intent fail-closed without invoking overridden methods.
 
 ## Standalone SQS/DynamoDB Remote HTTP Opt-in
 
@@ -367,7 +446,7 @@ compatibility. An operation that overlapped teardown is fenced and cannot
 resurrect itself on the replacement. Direct `RedisBackend.pop()` timeout values
 must now be finite, non-negative numbers; booleans, negative/non-finite values,
 wrong types, and values that overflow a float raise `ValueError` before any
-lazy connection attempt.
+lazy connection attempt, with fixed text that does not echo the input.
 
 Direct callers may still use `RedisBackend.client`, which lazily returns the
 current raw redis-py object. That return value is only a point-in-time escape
@@ -433,7 +512,7 @@ deprecated `master_slave` compatibility alias:
 | topology nodes or non-default controls for a different selected mode | rejected instead of ignored | Remove them or select the matching `sentinel` / `cluster` mode. |
 | `cluster_max_redirects > 100` | rejected | Reduce it to 100 or less and diagnose persistent redirection/topology churn instead of masking it with an unbounded loop. |
 | scalar port as bool/float/bytes/signed/whitespace text | rejected | Use an integer or unsigned ASCII decimal text from 1 through 65535. |
-| legacy numeric IPv4 such as `127.1`, `2130706433`, or `0x7f000001` | rejected | Write the canonical dotted quad, for example `127.0.0.1`. |
+| legacy numeric IPv4 such as `127.1`, `0177.0.0.1`, `2130706433`, `0x7f.0.0.1`, or bare `0x` labels such as `0x.1` | rejected | Write the canonical dotted quad, for example `127.0.0.1`. |
 
 Active endpoint lists (`sentinels` and `cluster_startup_nodes`) accept ASCII
 DNS/IPv4 `host:port` or `[IPv6]:port`, with a port from 1 through 65535. The
@@ -444,14 +523,25 @@ whitespace/control characters, raw Unicode hostnames, and non-ASCII port
 digits fail during model construction and are rechecked before SDK I/O after
 mutation.
 
+The same endpoint grammar applies to Kafka/RocketMQ broker lists, RabbitMQ
+nodes, Memcached hosts, Pulsar service URLs, and SQS/DynamoDB endpoints: legacy
+numeric IPv4 lookalikes—including shorter forms, octal/decimal forms, hex
+forms, and bare `0x` labels such as `0x.1`—are rejected before any DNS or
+socket interpretation. MongoDB `replica_set_members`, `mongos_routers`, and URI
+authorities use the strict MongoDB seed grammar and reject the same numeric
+lookalikes; canonical dotted-quad IPv4, DNS names, and bracketed IPv6 remain
+valid.
+
 `cluster_max_redirects` remains active: 0 means no protocol follow-up after the
 initial command, and N permits at most N MOVED/ASK/TRYAGAIN continuations. It
 does not alter the zero-replay transport Retry object. Cluster and Sentinel
 SDK failures now surface through the existing package exception types; callers
 that caught raw `RedisClusterException` should catch `BackendError` (or the
 specific `QueueError`, `BackendConnectionError`, or `StorageError`) instead.
-The original data-plane SDK error is retained only as `__cause__`, so treat a
-full chained traceback as sensitive diagnostics.
+Public terminal operation errors rebuild the exception without its original
+chain (`__cause__`/`__context__` are unset), so use protected diagnostics if
+you need the underlying driver detail; treat a full protected traceback as
+sensitive.
 
 Sentinel control credentials (`sentinel_username` / `sentinel_password`) never
 fall back to data-plane `username` / `password`; configure both pairs when the
@@ -487,11 +577,44 @@ carry an epoch fence. A receipt from a retired epoch is a no-op, so a late
 `commit_reservation()` or `forget()` cannot add or remove a marker belonging to
 a replacement generation. Direct pre-open `request_seen()` remains compatible;
 call `consume_reservation()` after handing a successful decision to the queue,
-or call `forget()` after a failed push. A failed `clear()` does not advance the
-epoch and remains retryable. In a running reactor, scheduler-owned dupefilter
-open/release and direct mixin dupefilter close use authoritative worker Deferreds;
-use `BackendSpiderMixin.get_queue_async()` rather than constructing a queue on
-the reactor thread. Non-reactor direct callers retain synchronous compatibility.
+or call `forget()` after a failed push. If `consume_reservation()` raises a
+queue/backend error, the scheduler compensates the already-recorded fingerprint
+with `forget()` before its fallback enqueue so a transient failure does not
+leave a permanent ghost marker. Retry-allowance slots are owned by exact
+invocation/receipt identity, so an interruption during a legacy marker write
+restores only that invocation's slot and cannot consume a sibling's allowance.
+A failed `clear()` does not advance the epoch and remains retryable. An
+interruption during `open()` rolls back the `OPENING` state so opening can be
+retried, and key-template configuration rejection surfaces as a redacted
+`ConfigurationError`. In a
+running reactor, scheduler-owned dupefilter open/release and direct mixin
+dupefilter close use authoritative worker Deferreds; use
+`BackendSpiderMixin.get_queue_async()` rather than constructing a queue on the
+reactor thread. Non-reactor direct callers retain synchronous compatibility.
+
+A `forget()` that arrives while a `clear()` is in progress waits for the clear
+boundary instead of dropping its recovery receipt. If the clear fails, the
+delayed forget removes the retained marker; if the clear succeeds, the
+old-generation forget becomes a stale no-op and cannot delete a marker written
+in the new generation. An interruption while admitting `forget()` releases its
+settling receipt so the same request can be retried, and an interruption during
+clear cleanup restores the `open` lifecycle so `clear()` can be retried. A
+close waiting behind an active clear stays in `closing` if the clear wait fails
+or a retried close overlaps that clear; ending the clear never reopens admission
+while close is pending. Retry-allowance slots are owned in a ledger keyed by
+exact operation/receipt object identity rather than a mutable counter flag.
+Consuming an allowance installs its owner slot before removing the allowance
+and restores it on interruption, while a duplicate admission releases its
+pre-admission slot before telemetry and an interrupted `forget()` settlement
+clears its settling flag.
+
+`BackendDupeFilter.from_settings()` always owns and releases a manager lease it
+acquires internally, including on factory rollback, even when called with
+`owns_connection_manager=False`; that flag governs only a caller-supplied
+manager. `BackendSpiderMixin` close waits that fail validation surface the
+failure instead of releasing the manager under an active construction, and a
+failed queue/scheduler construction restores its consumer-queue claim so a retry
+may use a different literal name.
 
 ## Queued-Request Wire Format
 
@@ -514,6 +637,34 @@ dropped to avoid a permanent poison loop; monitor
 `scheduler/queue/poison_dropped`,
 `scheduler/queue/empty_payload_dropped`, and
 `scheduler/queue/replacement_poison_dropped` during migration.
+
+Legacy unmarked body migration emits its `DeprecationWarning` best-effort: a
+warnings-as-errors policy no longer rejects a valid legacy body or turns it into
+a poison deserialization failure. Unsupported wire codec values, non-string
+body values, and malformed priority remain deterministic poison. Request
+callbacks or errbacks whose names begin with `__` are rejected during push
+serialization and pop reconstruction before any queue mutation. Deserialized
+request meta cannot smuggle `_backend_ack_token`: any serialized copy is removed
+and only the authoritative token returned by `pop_with_ack()` is installed.
+
+The Redis, MongoDB, and ElasticSearch `push()` methods validate `priority` as a
+finite non-boolean number before I/O (`ValueError`) and accept the public
+`item=` keyword. Queue request validation classifies numeric-subclass conversion
+hook failures as invalid delay/priority and terminates an inherited source
+replacement rather than leaking the hook exception; serialized priority
+conversion failures take the deterministic poison path.
+
+Elasticsearch logical names (queue, set, storage key, and clear prefix) are
+capped at 256 UTF-8 bytes before I/O; shorten longer names or migrate them to a
+new namespace before upgrading. New index creation supplies explicit mappings
+(`queue_name`/`set_name`/`key` as `text` with `keyword` subfields at
+`ignore_above: 256`, `priority` as `double`, and date fields), and an integer
+queue priority is serialized as a float. Existing indices are not rewritten by
+index setup, so an older dynamically mapped index keeps its prior field types
+until migrated; setup probes existing mappings best-effort and logs a warning
+when logical-name, priority, or date mappings drift. MongoDB set adds now also wrap BSON encoding failures
+(including `DocumentTooLarge`) as `BackendConnectionError`, so the dupefilter
+takes its normal degradation path instead of crashing.
 
 Retry, redirect, and user-errback replacement requests retain the source
 delivery until the replacement queue commit. An errback iterable is one commit
@@ -568,11 +719,15 @@ or application-layer encryption before copying a backlog or snapshot.
 ## Queue Strategy Fan-out Names
 
 `priority` and `work_stealing` now default to versioned `v2` physical names:
-`<scrapyext-v2-strategy-digest>`. The digest is derived from the complete
+`scrapyext-v2-<namespace>-<digest>`. The digest is derived from the complete
 strategy namespace, logical queue name, and bucket or worker discriminator, so a
 fan-out destination cannot alias another fan-out strategy or a literal
 `passthrough` queue using a name such as `jobs:p0`. The old colon-delimited
-names are migration-only and are not dual-read.
+names are migration-only and are not dual-read. Physical-name digests encode
+parts with UTF-8 `surrogatepass`, so arbitrary Python string identities
+(including lone surrogates) map deterministically to v2 names instead of raising
+`UnicodeEncodeError`; the legacy Kafka direct-topic mapping rejects identities
+it cannot directly represent.
 
 To migrate an existing priority/work-stealing backlog, stop every producer and
 consumer that can touch it. Set `SCRAPY_QUEUE_NAME_GENERATION="legacy_v1"` in
@@ -632,16 +787,19 @@ manifest at that key and immutable generation chunks under the bounded
 `queue:snapshot-chunk:v2:<logical-sha256>:<generation>:<index>` namespace. The
 logical-key digest prevents v2/v3 identities from aliasing; explicit generation
 and index fields make offline orphan inspection possible without exposing the
-logical identity. The manifest is written last and includes schema version,
-logical length, chunk geometry, SHA-256, and a strict `state` discriminator.
-`state="none"` is an authoritative clean checkpoint, while `state="bytes"`
-means a bytes payload is present and may have zero length. Legacy v6 manifests
-retain that discriminator; v5 and v4 retain their historical zero-length
-meaning (`None`), and raw payloads already stored at either logical key remain
-readable. No offline rewrite is required: the next successful clean close
-rewrites any recovered old format as v7. Stop old writers before upgrading so a
-v5 writer cannot erase the distinction after a v7 writer has committed empty
-bytes.
+logical identity. Chunk keys require a canonical 32-hex generation and a decimal
+index without leading zeroes. The manifest is written last and includes schema
+version, logical length, chunk geometry, SHA-256, and a strict `state`
+discriminator. `state="none"` is an authoritative clean checkpoint, while
+`state="bytes"` means a bytes payload is present and may have zero length.
+Legacy v6 manifests retain that discriminator; v5 and v4 retain their historical
+zero-length meaning (`None`), and raw payloads already stored at either logical
+key remain readable. No offline rewrite is required: the next successful clean
+close rewrites any recovered old format as v7. Stop old writers before upgrading
+so a v5 writer cannot erase the distinction after a v7 writer has committed
+empty bytes. Manifest-marker classification handles leading whitespace and
+escaped strings; an oversized schema-only object is rejected as an invalid
+manifest rather than restored.
 
 The package automatically checks the old `queue:snapshot:<queue>` raw form only
 when there is no named spider and the queue name contains no `:`. After a legacy
@@ -675,7 +833,16 @@ the prior checkpoint: completed work can repeat, but pending work is not lost.
 Keep callbacks idempotent and alert on checkpoint failures, which extend the
 duplicate-replay window. A failed close is retryable: no destructive strategy
 cleanup or scheduler manager release occurs, and concurrent close callers receive
-a failure for that attempt. If a current-format manifest or chunk read fails,
+a failure for that attempt. Snapshot retirement is delete-confirmed: every
+snapshot, legacy, and tombstone delete is verified by one read-back confirming
+the key is absent, even when the driver reports a truthy delete, and an
+unconfirmed or unreadable deletion keeps the legacy key/tombstone fence and
+close retryable. Oversized or truncated manifest-shaped values (including a
+truncated `"schema` key) are fenced as invalid manifests rather than
+restored as legacy raw state. If startup could not read an eligible legacy
+checkpoint and no replacement state exists, close removes only the empty-state
+tombstone so the legacy value remains reachable; an unconfirmed tombstone delete
+or unavailable storage leaves close retryable. If a current-format manifest or chunk read fails,
 persistence is fenced and normal close cannot overwrite the authoritative
 checkpoint. Repair storage and invoke close again; to explicitly replace the
 unreadable checkpoint, call `BackendQueue.reset_snapshot()` first. Use lossy abort
@@ -685,7 +852,9 @@ stopped. `SnapshotRepository.gc(..., quiescent=True)` requires that explicit
 operator attestation and a storage backend/plugin that implements bounded
 `list_storage_keys`; unsupported backends surface a maintenance-unavailable
 error. It never falls back to broad clear or key guessing, never touches legacy
-v6/v5/v4 chunk namespaces, and leaves malformed listing entries alone.
+v6/v5/v4 chunk namespaces, and leaves malformed listing entries alone. Each GC
+delete is confirmed by one read-back; an existing value or unreadable read-back
+is reported as indeterminate rather than counted as deleted.
 The in-process lease cannot fence another repository instance or worker, so
 `quiescent=True` is not a lock. Verify the currently referenced generation and
 never delete the logical manifest first.
@@ -707,7 +876,13 @@ Direct `StorageBackend.store(key, data, ttl=...)` calls now accept only:
 - `None` for no expiry;
 - a positive integer number of seconds.
 
-Zero, negative values, floats, and booleans raise `ValueError`. `ttl()` returns
+Zero, negative values, floats, and booleans raise `ValueError`. TTL values too
+large for the driver/time representation become redacted
+`StorageError(operation="store", key=...)` failures rather than leaking
+`OverflowError`/`ValueError`. For Memcached, a relative TTL above 30 days is
+converted to an absolute Unix expiry and that value must fit the unsigned
+32-bit `exptime` field (`2**32 - 1`); larger values are rejected before I/O as
+a redacted `StorageError(operation="store")`. `ttl()` returns
 a non-negative integer or `None`; backend-specific missing/no-expiry sentinels
 are no longer exposed. At the Scrapy pipeline boundary only,
 `SCRAPY_PIPELINE_TTL=0` remains a permanent-value shorthand and is normalized
@@ -730,29 +905,43 @@ under the selected bundled backend prefix. Correct common legacy spellings:
 | AWS standalone mode without an endpoint | LocalStack-compatible `endpoint_url`; use cloud mode for the AWS endpoint/credential chain |
 | comma-separated environment value for a list | JSON array, for example `'["https://es1:9200"]'` |
 
-Field type, range, enum, and Pydantic extra-field failures raise
-`pydantic.ValidationError`. Unknown adapter settings, unsupported capabilities,
+Direct explicit-argument settings-model construction raises
+`pydantic.ValidationError` for Pydantic schema/bound/enum failures (such as a
+negative bound), and scalar-grammar failures on float fields (other than the
+Memcached timeouts) and base `Settings` integer fields also surface as redacted
+`ValidationError`; unknown adapter settings, unsupported capabilities, boolean
+and backend-integer scalar-grammar failures, malformed environment scalar text,
 and project cross-field constraints raise `ConfigurationError`.
+Environment-scalar failures name the model field in
+`setting_name` with `setting_value=None`. Component and connection-manager
+startup rebuilds both families as `ConfigurationError` with redacted diagnostics.
 
 Removed RabbitMQ/MongoDB settings such as `cluster_node_type` and
-`atlas_cluster_name` (R141-F16 dead-config cleanup) highlight one asymmetry of
-that rejection: pydantic-settings silently ignores unknown prefixed environment
-variables such as `SCRAPY_RABBITMQ_CLUSTER_NODE_TYPE` or
-`SCRAPY_MONGO_ATLAS_CLUSTER_NAME` — only the constructor path rejects the
-removed fields. Clean up those environment variables during the upgrade so the
+`atlas_cluster_name` (R141-F16 dead-config cleanup) are rejected on the
+component/connection-manager path: unknown nested entries and unknown prefixed
+environment variables such as `SCRAPY_RABBITMQ_CLUSTER_NODE_TYPE` or
+`SCRAPY_MONGO_ATLAS_CLUSTER_NAME` raise `ConfigurationError`. A bare direct
+`RabbitMQSettings()`/`MongoDBSettings()` call still ignores unmatched prefixed
+environment variables (pydantic-settings behavior) while rejecting unknown
+constructor fields. Clean up those environment variables during the upgrade so
 stale values cannot mislead operators.
 
 Several timeout settings now reject non-finite values and are capped at 86400 s
 (24 h), so a deployment carrying `SCRAPY_REDIS_SOCKET_TIMEOUT=inf`,
 `SCRAPY_REDIS_SOCKET_CONNECT_TIMEOUT=inf`, or `SCRAPY_ELASTICSEARCH_REQUEST_TIMEOUT=inf`
-(or any huge finite value above 86400 s) now fails at config load with a
-`pydantic.ValidationError`. Previously `Field(ge=0)` accepted `inf`, which made
+(or any huge finite value above 86400 s) now fails at config load: malformed
+environment scalar text raises `ConfigurationError` with `setting_name`
+preserved as the model field, while direct explicit-argument validation still
+raises `pydantic.ValidationError` for resulting field bounds. Component
+startup reports a redacted `ConfigurationError`. Previously `Field(ge=0)`
+accepted `inf`, which made
 the underlying driver call `socket.settimeout(inf)` and raise an `OverflowError`
 (an `ArithmeticError`, not an `OSError`) that escaped the driver's `OSError`
 trap and wedged connect retries. Pick a finite value ≤ 86400 s (the defaults —
 Redis 30 s / 5 s, ElasticSearch 30 s — are unaffected). The RabbitMQ
 `SCRAPY_RABBITMQ_HEARTBEAT` cap (≤ 65535, the AMQP `Tune-Ok` unsigned-short
-bound) is enforced the same way and surfaces in the `ValidationError`.
+bound) is enforced the same way; malformed environment text is attributed to
+`heartbeat`, and direct value bounds surface as `ValidationError`.
 
 For Redis Sentinel, `ssl_enabled=True` now applies to Sentinel discovery as
 well as the discovered master. Verify every Sentinel endpoint presents a
@@ -786,9 +975,19 @@ Kafka tokens now include the consumer generation, partition-assignment epoch,
 and a unique delivery attempt. Nacking an assigned record seeks it for retry
 and permanently retires that attempt; a subsequent delivery of the same offset
 gets a distinct token. Rebalance callbacks and subscription changes fence all
-prior tokens before the new assignment can be settled. Code that directly
-calls `pop_with_ack()` must retain and return the exact token, rather than
-reconstructing one from topic/partition/offset.
+prior tokens before the new assignment can be settled. An ack commit failure
+(ordinary exception or process-control interruption) restores the uncommitted
+offset for the exact owning generation/assignment/attempt cohort, so the same
+token can be retried; reconnect/rebalance still retires old tokens. A lazy
+consumer-only graph left by pop-before-connect is detached before `connect()`
+publishes a producer/admin generation; admin/topic metadata calls are
+serialized per generation because `KafkaAdminClient` wraps a non-thread-safe
+client. Code that directly calls
+`pop_with_ack()` must retain and return the exact token, rather than
+reconstructing one from topic/partition/offset. Pop-timeout validation,
+including direct poll helpers, now reports the fixed message
+`timeout must be a finite non-negative number` without echoing the rejected
+value or invoking hostile numeric subclass methods.
 
 Pulsar tokens now allow exactly one successful terminal action across ACK and
 NACK, including concurrent calls. A client exception leaves the same token
@@ -796,11 +995,20 @@ retryable. `pop_with_ack()` no longer also populates the legacy tokenless slot,
 so direct integrations must retain and settle the returned token; code that
 intentionally uses tokenless settlement must continue to call `pop()`.
 
+RocketMQ receive pumps that exit before disconnect joins them clear their own
+captured stop reference; if thread start raises ambiguously after launch, the
+pump remains owned so disconnect can still join it. A stale pump shutdown
+clears the stop event only when it still matches that pump's captured event, so
+a replacement generation's stop event is preserved.
+
 Kafka physical topic naming is now explicit. The default
 `SCRAPY_KAFKA_TOPIC_NAME_GENERATION=auto` preserves the historical
 `scrapy-<queue>` topic only when that complete name is a valid Kafka topic;
-logical names containing `:`, Unicode, or exceeding the Kafka byte limit resolve
-to a deterministic `scrapyext-v2-<digest>` topic. `v2` opts every queue into the
+logical names containing `:`, Unicode or lone-surrogate text, or exceeding the
+Kafka byte limit resolve to a deterministic `scrapyext-v2-<digest>` topic.
+Digests use UTF-8 `surrogatepass`, so lone-surrogate Python strings hash
+deterministically instead of raising; the legacy mapping rejects identities it
+cannot directly represent. `v2` opts every queue into the
 hashed mapping and `legacy` is retained only while draining representable old
 topics. There is no automatic dual-read or migration: stop producers, drain the
 old physical topic, then switch the setting and verify the new destination.
@@ -826,10 +1034,14 @@ PLAIN fields, and blank Confluent keys/secrets all fail before SDK I/O.
 GSSAPI continues to use the ambient Kerberos context. OAUTHBEARER configurations
 must migrate to a supported mechanism or a separately managed client because
 this backend does not expose kafka-python's required token-provider object.
+Confluent mode also rejects an empty, whitespace-only, or case-insensitive
+`localhost:9092` `bootstrap_servers` value when `confluent_bootstrap_servers`
+is unset.
 
 Kafka `acks=0` is no longer accepted: it completes after a socket-buffer write
 and cannot satisfy the queue commit boundary. Select `acks=1` or preferably
-`"all"`. `num_partitions` and `max_priority_partitions` must now be equal, and
+`"all"`; booleans and non-integer numeric values are rejected rather than
+coerced. `num_partitions` and `max_priority_partitions` must now be equal, and
 `min_insync_replicas` cannot exceed `replication_factor`. These retention and
 minimum-ISR values are applied when the extension creates a topic; it does not
 alter an existing topic. Existing partition, replication, retention, and
@@ -857,10 +1069,17 @@ MongoDB `w=0` and negative write concerns are no longer accepted because an
 unacknowledged PyMongo result cannot satisfy queue, set, or storage mutation
 success. Use a positive integer or `"majority"`; custom replica-set tag names
 are outside this backend's supported settings surface. Boolean values are not
-treated as integers. `w_timeout_ms` must be a non-negative integer when set.
+treated as integers. `w_timeout_ms` must be a non-negative integer when set;
+`w` accepts canonical unsigned decimal text (trimming surrounding whitespace)
+or `"majority"`, while `w_timeout_ms` takes an integer or canonical unsigned
+environment text without surrounding whitespace; both reject `+1`, `01`,
+underscores, and exponent forms.
 These rules are rechecked immediately before client construction, so code that
 mutates a settings model after construction must update it to a supported value
-before reconnecting.
+before reconnecting. Direct callers of the public `validate_mongodb_*` helpers
+receive a fixed redacted `ConfigurationError` message (`MongoDB configuration
+is invalid.`) instead of validator detail; component/manager startup reports
+the fixed manager configuration boundary.
 
 MongoDB queue, set, and storage collection names must now be pairwise distinct.
 Before upgrading a deployment that reused one collection, stop every writer,
@@ -886,7 +1105,10 @@ allowing a later nack would otherwise resurrect work from before the clear.
 Direct callers must retain and settle every token before clearing. To abandon a
 worker's deliveries, disconnect, wait for the broker to requeue them, reconnect,
 and then retry clear. A pending delivery on another queue does not block the
-target queue.
+target queue. Push failures from both `push()` and the scheduler's direct
+durability-receipt path now use a fixed redacted `QueueError` (no driver or
+input text, no chained cause); only the internal durability-policy rejection is
+passed through as a non-failure that leaves the source token replayable.
 
 RabbitMQ no longer treats repeated `connect()` as an implicit session
 replacement. A healthy call is idempotent, and queue durability, auto-delete,
@@ -916,13 +1138,16 @@ the old client, while operations arriving after teardown begins raise
 `QueueError`. A receipt token from the retired client becomes stale and is never
 acknowledged through the replacement; SQS visibility timeout/redrive provides
 its at-least-once retry. Allow shutdown enough time for an admitted long poll,
-SDK retry, or 60-second purge barrier.
+SDK retry, or 60-second purge barrier. `clear_queue()` itself is refused on the
+reactor thread and retires local delivery tokens for that queue before purging.
 
 ### SQS physical queue-name v2 migration
 
 `SCRAPY_SQS_QUEUE_NAME_GENERATION` now defaults to `v2`. V2 hashes every
 length-prefixed `(queue_name_prefix, logical_queue_name)` tuple into the single
-`scrapyext-v2-*` namespace. This removes prefix-boundary aliases within v2. The
+`scrapyext-v2-*` namespace. The digest encodes parts with UTF-8 `surrogatepass`,
+so lone-surrogate identities map deterministically instead of raising. This
+removes prefix-boundary aliases within v2. The
 output is always a valid 53-character SQS Standard queue name. Because a legacy
 direct queue can still deliberately have that same name, each v2 queue is also
 bound to the full tuple with the package tag
@@ -1002,13 +1227,20 @@ read to `store`, `delete`, and `clear_storage`, but prevents pymemcache's defaul
 latency budgets rather than restoring noreply: the StorageBackend contract uses
 the return boundary as the write result.
 
-Shared Memcached backend instances now serialize all operations on their single
-pymemcache protocol socket, including health checks and disconnect. Applications
-that previously relied on concurrent calls over one client should budget for a
-single in-flight operation per generation. `allow_flush_all` now accepts only a
-real boolean (or canonical `true`/`false` environment text), is captured at
-connect, and cannot be enabled by mutating settings afterward. A false flush
-reply is an error rather than successful completion.
+Memcached transactions no longer serialize on one shared socket. Each
+operating thread owns a pymemcache client built lazily from the validated
+connection snapshot, so transactions run concurrently on their own sockets.
+Re-entrancy and while-disconnecting guards are unchanged, and disconnect still
+drains in-flight transactions before closing every distinct client exactly
+once. During that drain the generation snapshot and per-thread client map stay
+readable, so an admitted `clear_storage()` completes against its captured
+generation; clients are deduplicated by identity rather than driver equality,
+and a process-control interruption during the drain is re-raised after every
+distinct client closes. Thread clients are held until disconnect, bounded by
+the crawl's thread count. `allow_flush_all` now accepts only a real boolean (or
+canonical `true`/`false` environment text), is captured at connect, and cannot
+be enabled by mutating settings afterward. A false flush reply is an error
+rather than successful completion.
 
 DynamoDB no longer treats repeated `connect()` as an implicit table/client
 replacement. A live call is idempotent, and endpoint, region, table name, and
@@ -1082,9 +1314,9 @@ raise `StorageError(operation="delete", key=...)` instead of producing a bare
 shape error or an unreliable boolean. Update test doubles to reproduce the AWS
 envelope (`{"Attributes": {"pk": requested_key, ...}}`).
 SDK-call failures also stop copying driver diagnostics into
-`str(StorageError)`; inspect the original `__cause__` only in a protected error
-channel. Code that parsed provider text from the public message must switch to
-typed operation/key handling.
+`str(StorageError)` and discard the original exception chain; use protected
+telemetry if provider diagnostics are required. Code that parsed provider text
+from the public message must switch to typed operation/key handling.
 
 ## Batched Storage Close Retry
 
@@ -1098,17 +1330,88 @@ of work.
 A normal `BackendPipeline.close_spider()` failure now leaves the pipeline in a
 distinct retry-only closing state. New `process_item()` and `open_spider()`
 calls are rejected rather than returning success-shaped items while the failed
-batch remains volatile. The manager acquire is intentionally retained. Shutdown
-integrations must keep that pipeline instance and retry `close_spider()` until
-it returns normally; only that successful durability barrier releases the
-manager. Do not manually close the manager between attempts. If manager release
-itself raises after the batch drained, its outcome is ambiguous and the
-pipeline is terminal, so retrying would risk a duplicate release.
+batch remains volatile. Items admitted before close are allowed to finish their
+ordered stores; close waits for active stores and any pending async item
+admissions before draining the tail. The manager acquire is intentionally
+retained. Shutdown integrations must keep that pipeline instance and retry
+`close_spider()` until it returns normally; only that successful durability
+barrier releases the manager. Do not manually close the manager between
+attempts. If manager release itself raises after the batch drained, its outcome
+is ambiguous and the pipeline is terminal, so retrying would risk a duplicate
+release.
 
 Before upgrading, audit custom Scrapy shutdown wrappers and tests for
 best-effort one-shot close behavior. During rollback, drain all retained batches
 with the version that created them before replacing workers; the retry buffer is
 in-process and cannot be migrated across a restart.
+
+## Pipeline and Spider Lifecycle Cleanup
+
+Duplicate `BackendPipeline.open_spider()` calls are now explicit: opening the
+same already-open spider is idempotent, a different spider raises
+`RuntimeError`, and a duplicate concurrent async open returns a settled Deferred
+without starting a second lifecycle attempt. A concurrent synchronous open while
+another open is still in progress is rejected, and `spider_opened` does not
+connect while a close owns the manager. In synchronous mode a close waiting
+on an in-progress open receives the single teardown transaction; if that open
+fails, rollback keeps the opening fence until its close completes before waking
+the close waiter. A close waiting on an async operation that cannot be observed
+(or whose fence cannot be established) fails the close and releases close
+ownership for retry instead of tearing down beneath an active construction.
+
+`BackendSpiderMixin.setup_backend()` retains its exact signal lease when
+registration fails partway; a retry reconnects only the missing handler rather
+than assuming a surviving sibling lease covers the pair. Connecting exact
+signal leases disconnects a stale aggregate manager, and close disconnects both
+exact leases and any legacy aggregate manager. Orphan cleanup that cannot attach
+an observer to a lease-release operation still attempts the manager candidate
+and retains the failed lease for a later retry; an immediate candidate success
+releases its captured lease. A factory cleanup attachment failure releases the
+construction reservation or keeps the unpublished scheduler candidate reachable
+for retry.
+
+## Scheduler Settlement and Provider Deferreds
+
+Provider Deferreds may reject callback registration. Lifecycle chains,
+download-failure errbacks, and replacement-settlement groups retry one rejected
+attachment. If both observer registrations fail, the public operation or close
+fails, or the source delivery is conservatively nacked for redelivery, and the
+settlement group retires without issuing a second broker transition. A
+synchronous or asynchronous settlement-admission failure before broker
+acceptance keeps the group retryable. Settled tracked
+workers whose completion observer was rejected are reclaimed on the next
+tracking call or close barrier, and the barrier harvests workers that settle
+while it waits; a paused operation remains retained until resumed. After an
+off-reactor queue close, close re-drains any authoritative settlement accepted
+while that queue close was in flight before releasing the dupefilter or
+managers. A public
+timeout, timer-submission failure, cancellation, or other public-view failure
+(including a backend error) of an acknowledgement's diagnostic view never erases
+a confirmed authoritative settlement; the claim and token are released only
+when the worker actually settles or fails. A rejected
+fallback errback consumer on queue close or warm-up keeps the lifecycle
+retryable. The MQ ack-bypass warning resolves `pop_with_ack` through the method
+resolution order, so a strategy inheriting a backend-threading override is not
+misdiagnosed. A scheduler adopting a bundled dupefilter in `from_crawler()`
+authorizes its stable release-owner token, and a failing post-commit marker hook
+during exception unwinding is treated as uncommitted so the reservation is
+rolled back rather than becoming a ghost duplicate.
+
+## Connection Manager Retirement
+
+Manager construction and publication claims, pending-release retries, and
+pending-release backlog clear/recovery reconcile inside one lock section with
+bounded retry: a control-flow interruption must not leave a single-flight gate
+owned, a retired manager unrepairable, or a release-retry thread id claimed.
+`clear_registry()` also drains captured pending release records and clears the
+one-shot warnings. Generation drains wait for another thread's in-progress
+deferred handle finalizer. Like the dupefilter, a queue-manager lease acquired
+by `BackendScheduler.from_settings()` is always owned and released by the
+scheduler, even when `owns_connection_manager=False`; that flag applies only to
+a caller-supplied manager. The deferred-ack plugin adapter retries settlement
+cleanup lock acquisition once, so an interruption after a broker hook returns
+cannot leave an acknowledgement token permanently reserved; a failed body still
+re-raises its original error and keeps the token retryable.
 
 ## Validation and Rollback
 

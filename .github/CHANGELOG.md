@@ -7,25 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed — recovery and shutdown
+This release hardens the crawl lifecycle without changing the public backend
+selection model. Start with the [migration guide](../docs/06-guides/user-guides/migration-guide.md)
+for upgrade actions, then use the [runbook](../docs/05-runbooks/runbook.md) for
+operations and the [backend matrix](../docs/07-reference/backend-matrix.md) for
+capability selection.
 
-- Synchronous pipeline shutdown can be retried after an interrupted wait for in-flight
-  stores. New stores remain blocked.
-- Ring buffer restores now log success after releasing the queue lock.
-- The scheduler still fetches ready requests without changing its pause state
-  when a connection failure or open circuit breaker prevents a queue depth check.
-- Spiders can retry queue creation with an explicit name after resolving the
-  default queue key fails.
+### Fixed
 
-### Changed — design documentation and regression coverage
+- Queue, snapshot, dupefilter, pipeline, scheduler, and spider teardown now
+  recover from interrupted waits without leaking reservations, leases, handles,
+  or close ownership. A retry remains possible when cleanup is not confirmed.
+- Broker and datastore generations fence stale receipts and replacement clients;
+  admitted work drains before client close, and ambiguous acknowledgements fail
+  closed instead of silently duplicating or losing a delivery.
+- Malformed queue envelopes, snapshot manifests, backend replies, priorities,
+  TTLs, and serialized requests take deterministic poison/error paths rather
+  than retrying indefinitely or deleting unverified state.
+- Backend names, queue keys, payload diagnostics, and monitor tags are bounded
+  and redacted at public boundaries. Hostile subclasses and unrepresentable
+  values cannot trigger protocol hooks during validation or error handling.
 
-- The [design index](../docs/02-design/README.md) links architecture checks
-  and delivery decisions to their tests. The September architecture review
-  and November codebase map are in the [archive](../docs/08-archive/README.md).
-- Regression tests cover concurrent acknowledgement attempts, strict
-  durability receipts, adapter import boundaries, and design record links.
-- Reusable AI-DLC template space is tracked while transient local runtime
-  state and project-local MCP configuration remain outside Git.
+### Changed
+
+- Configuration and component settings share one canonical scalar grammar and
+  consistently validate transport, TLS, timeout, and backend-specific policies.
+- Elasticsearch mappings, queue-name limits, quarantine behavior, and delete
+  read-backs are explicit; existing indices are inspected for drift without an
+  implicit rewrite.
+- CI now validates evidence with integer coverage arithmetic, credentialless
+  checkouts, pinned interpreter versions, strict artifact manifests, and
+  release evidence from successful `push` runs only.
+- The architecture index and [Decision 0002](../docs/02-design/01-decisions/0002-fail-closed-lifecycle-boundaries.md)
+  define fail-closed ownership, settlement, redaction, and snapshot invariants;
+  regression tests are linked from the decision.
+
+### Security
+
+- Error and telemetry paths use static, redacted diagnostics for credential-
+  shaped input, unsafe metadata, and rejected configuration. Supply-chain and
+  reporting guidance remains in [SECURITY.md](SECURITY.md).
+
+### Compatibility and upgrade
+
+- Existing persisted state remains readable where its format is valid. Invalid
+  or ambiguous state is fenced and requires the documented recovery procedure;
+  no migration silently deletes data.
+- Public backend interfaces remain the compatibility boundary. Backend-specific
+  capabilities and operational limits are maintained in the [reference matrix](../docs/07-reference/backend-matrix.md).
 
 ### Removed — Cursor Cloud Agent bootstrap
 
@@ -39,7 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sdist, and `SHA256SUMS` with `actions/attest-build-provenance@v4.2.2` (the
   exact tag, not a floating major) after re-checking the reproducible
   `sha256sum` manifest and asserting that `dist/*` is exactly those three
-  files. A new `Verify · artifact provenance` job downloads the lifecycle
+  files. Both CI and the release build run the same wheel/sdist manifest guard
+  (forbidden workstation/secret/cache paths and required sdist contents) before
+  attestation, so a release never trusts an earlier CI run for its artifact
+  contents. A new `Verify · artifact provenance` job downloads the lifecycle
   evidence, runs `gh attestation verify` for all three artifacts with
   `--signer-workflow` pinned to `ci.yml` and `--source-digest` pinned to the
   run's own commit, and cross-checks every attested `sha256` digest against
@@ -62,6 +94,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **TLS intent, credential wrappers, and exception redaction fail closed.**
+  Blank TLS file paths (Elasticsearch `ca_certs`, Kafka `ssl_cafile`/
+  `ssl_certfile`/`ssl_keyfile`, RabbitMQ/Redis TLS paths, MongoDB certificate
+  paths) and blank Elasticsearch `cloud_id` are rejected at startup instead of
+  being dropped by truthiness. Redis credential validators inspect only exact
+  built-in `SecretStr`/`str` values and treat custom wrappers as authentication
+  intent fail-closed without invoking overridden methods. Exception messages now
+  redact quoted/inline `key=value` secrets, inline credential-shaped
+  Basic/Bearer tokens, AWS access-key IDs, and JWT-shaped tokens, while exact
+  package-authored static diagnostics cross the boundary intact.
+  Quoted/prefixed assignment redaction is idempotent, and credential-shaped
+  auth-scheme matching is linear-time so long tokens cannot backtrack
+  quadratically. Public MongoDB settings validator helpers sanitize direct-call
+  failures to a fixed configuration message.
+- **Endpoint and MongoDB seed grammar reject numeric IPv4 lookalikes.** The
+  shared endpoint validator, Redis hosts/seeds, Kafka/RocketMQ broker lists,
+  RabbitMQ/Memcached/Pulsar endpoint fields, and SQS/DynamoDB endpoints reject
+  shortened, octal, decimal, and hexadecimal numeric IPv4 forms—including bare
+  `0x` labels such as `0x.1`—before DNS or socket interpretation. MongoDB
+  `replica_set_members`, `mongos_routers`, and URI authorities use the same
+  strict seed grammar and reject those lookalikes without echoing the address.
+- **Redaction and input validation inspect only exact built-ins.** Sensitive
+  mapping keys supplied as `bytes` are recognized without invoking subclass
+  hooks; exact built-in strings/bytes/numbers and exact secret wrappers are
+  inspected, hostile subclasses and metadata probes fail closed, and
+  library-owned wrapper/settings frames release argument references on
+  propagation and control-flow exceptions. `validate_key_name` requires exact
+  built-in `str` and measures `max_length` against real length. Rejected
+  `BackendType` lookups inspect only exact primitives and redact arbitrary
+  objects without invoking `repr`/`hash`/equality hooks; settings diagnostics
+  accept only exact core Pydantic location containers. Programmatic
+  huge-integer float conversion overflow fails as the field's typed redacted
+  error without echoing digits (including Memcached timeouts), and push/pop
+  validation rejects hostile numeric subclasses with static messages.
+- **Deterministic physical naming for arbitrary Python strings and
+  deterministic poison hygiene.** Kafka topic, SQS queue, and strategy fan-out
+  digests encode parts with UTF-8 `surrogatepass`, so lone-surrogate identities
+  map deterministically while legacy Kafka mapping rejects unrepresentable
+  identities. Queue push rejects dunder callback/errback names before enqueue,
+  and deserialized wire meta cannot smuggle `_backend_ack_token`.
+- **Environment scalar errors preserve field attribution.** Malformed canonical
+  scalar text from the environment (for example non-finite timeouts or leading
+  zeroes) raises `ConfigurationError` with `setting_name` set to the model field
+  and `setting_value=None`, not an unattributed failure; direct explicit-argument
+  construction keeps Pydantic `ValidationError` for field bounds/enums. Kafka
+  Confluent mode also rejects `localhost:9092` case-insensitively.
 - **The locked dependency graph is advisory-free, and Python 3.10 support is
   retired.** `uv audit --locked` reported findings across aiohttp, brotli,
   brotlicffi, certifi, dnspython, filelock, multidict, opentelemetry-api,
@@ -185,7 +263,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The pydantic-settings private delegation surface is fenced.** The
   settings source wrapper is the single facade over the two private
   pydantic-settings delegation methods it needs; the dependency is pinned
-  to `<2.16`, an import-time smoke test fails loudly if the pinned version
+  to `<2.17`, an import-time smoke test fails loudly if the pinned version
   stops exposing them, and a missing surface raises a named contract
   error instead of an opaque `AttributeError` during settings loading.
 
@@ -429,16 +507,20 @@ upgrading.
   Prefix clearing remains unsupported. Enabling the flag issues server-wide
   `flush_all` and is intended only for dedicated instances.
 - **Memcached client operations are now single-socket safe.** Storage calls,
-  health probes, and disconnect are serialized around pymemcache's ordinary
-  client so concurrent callers cannot consume each other's responses. A
-  disconnect fences an in-progress private connection probe, preventing later
-  resurrection. `allow_flush_all` is an exact, connection-generation-scoped
-  capability, and a non-successful flush reply raises `StorageError`.
+  health probes, and disconnect were initially serialized around pymemcache's
+  ordinary client so concurrent callers could not consume each other's
+  responses. A disconnect fences an in-progress private connection probe,
+  preventing later resurrection. `allow_flush_all` is an exact,
+  connection-generation-scoped capability, and a non-successful flush reply
+  raises `StorageError`. The serialization was later replaced by per-thread
+  clients (see the Memcached transactions entry above).
 - **Unknown bundled-backend settings now fail fast.** Nested extras and typoed
   flat/environment names under a selected backend prefix raise
-  `ConfigurationError` (with a nearest-name suggestion) instead of silently
-  falling back to defaults. Pydantic type/range/enum failures continue to use
-  `ValidationError`.
+  `ConfigurationError` (a nearest-name suggestion is included only for
+  allowlisted non-sensitive names) instead of silently falling back to
+  defaults. Direct settings-model construction keeps Pydantic type/range/enum
+  `ValidationError`; component and connection-manager startup rebuilds
+  configuration failures as `ConfigurationError`.
 - **Pulsar and RocketMQ queue depth is explicitly unsupported.** Their
   `queue_len()` methods raise `NotImplementedError` instead of returning false
   zero, so scheduler idle detection remains conservative. Callers that treated
@@ -726,10 +808,10 @@ upgrading.
   `SCRAPY_CIRCUIT_BREAKER_*` policy to an already-resolved shared manager
   without changing pool identity. Experimental means signatures or semantics
   may evolve in a pre-1.0 minor release with changelog notice.
-- Locked Scrapy 2.17.0 and setuptools 83.0.0. The dependency audit documents
+- Locked Scrapy 2.19.0 and setuptools 84.2.1. The dependency audit documents
   one exact exception, `PYSEC-2017-83`: the reviewed
   [GHSA-h7wm-ph43-c39p](https://github.com/advisories/GHSA-h7wm-ph43-c39p)
-  affected range ends at Scrapy 2.15.2, so locked 2.17.0 is outside it even
+  affected range ends at Scrapy 2.15.2, so locked 2.19.0 is outside it even
   though the PyPA record lacks a fixed-version event. CI suppresses only that
   advisory ID and continues auditing the rest of the locked graph.
 - `QueueBackend.ack()` / `nack()` API and concurrent-safe per-message tokens for
@@ -1072,8 +1154,9 @@ upgrading.
 - Redis Cluster now maps the redis-py `RedisClusterException` hierarchy (which
   is separate from `RedisError`) into the existing health/queue/set/storage
   contracts. Public operation messages no longer copy driver, command,
-  response, or payload text; protected diagnostics can inspect the original
-  data-plane exception through `__cause__`.
+  response, or payload text, and terminal errors rebuild without the original
+  exception chain (`__cause__`/`__context__` unset); use protected telemetry
+  when driver diagnostics are required.
 - `cluster_max_redirects` now controls the instance-local redis-py protocol
   continuation budget (initial attempt plus the configured MOVED/ASK/TRYAGAIN
   follow-ups) without changing the zero-replay transport policy. Opt-in
@@ -1097,8 +1180,9 @@ upgrading.
   `DeleteItem(ALL_OLD)` response. Only a complete old item carrying the
   requested table partition key reports `True`; malformed service/emulator
   responses raise `StorageError(operation="delete", key=...)`. SDK diagnostic
-  text remains available through `__cause__` without being copied into the
-  public error message.
+  text is not copied into the public error message, and SDK-call failures
+  discard the original exception chain (`__cause__`/`__context__` unset);
+  inspect protected telemetry when provider diagnostics are required.
 - Third-party backend discovery now validates that entry-point names equal
   descriptor `backend_type` values, validates both dotted class paths, and
   rejects all duplicate third-party names. Broken/conflicting plugins are

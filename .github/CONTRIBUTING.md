@@ -32,6 +32,12 @@ CI sets `SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP=1`. In that mode, unmarked unit
 skips and integration runtime/setup skips fail the run. Only benchmark opt-in
 skips and explicit missing-service/configuration skips remain allowed. Use the
 same variable locally when adding tests that must not silently disappear.
+Collection gates match explicit `@pytest.mark.integration` and
+`@pytest.mark.benchmark` markers only: a parent directory named `integration`
+or `benchmark` is not a keyword gate, so unmarked pure helpers under
+`tests/integration` run as unit tests. `SCRAPY_TEST_INTEGRATION` and
+`SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP` must be exactly `1`; any other value
+leaves the gate off, and skip evidence resets at each pytest session.
 
 ### Integration tests (require live backends)
 
@@ -116,7 +122,7 @@ uv run poe test-py311    # one version
 ```bash
 uv run poe check         # read-only Ruff format/lint, strict Pyrefly, and Bandit checks
 uv run poe full          # the same checks plus deptry dependency hygiene
-uv run poe format-fix    # explicitly rewrite src/, tests/, and conftest.py
+uv run poe format-fix    # explicitly rewrite src/, tests/, tools/, and conftest.py
 uv run poe lint-fix      # explicitly apply Ruff lint fixes
 uv run pyrefly check src # verify the typed public package
 uv run bandit -r src -c pyproject.toml # security scan first-party code
@@ -135,7 +141,10 @@ uv run pytest --cov=scrapy_extension --cov-report=term-missing
 CI independently enforces **≥95% statement coverage** and **≥91% branch
 coverage** on the Python 3.11 lane. The local command reports both metrics;
 `tool.coverage.report.fail_under` stays disabled because its combined percentage
-would not enforce those two contracts separately.
+would not enforce those two contracts separately. The CI JSON gate and
+`tools/evaluate_ci_evidence.py` compare counts by integer cross-multiplication
+(`covered * 100 >= total * floor`) so binary floating-point rounding cannot
+promote a ratio just below a floor.
 
 ## Build
 
@@ -158,7 +167,13 @@ legacy NameServer-only port.
 
 The documentation job runs first; the unit matrix, live integration job, and
 dependency security scan run in parallel after it. The security scan is skipped
-for fork PRs. The serial determinism job runs only on the nightly schedule.
+for fork and Dependabot PRs by a full repository-identity check (owner and name);
+its retained audit report applies the same machine-checked waiver and is kept
+for 14 days.
+The serial determinism job runs only on the nightly schedule. Both CI and release
+manifest guards (and `pyproject.toml` source exclusions) reject nested virtual
+environments (`.venv*`, `venv`) so a local environment inside an included tree
+cannot ship in an artifact.
 
 ### CI lifecycle
 
@@ -172,8 +187,8 @@ Five sequential gates evaluate the results of those checks:
 
 Coverage JSON, benchmark JSON, packages, and build hashes are retained as an
 artifact between gates. A failed required check or gate prevents acceptance.
-The security-scan skip on fork PRs and the nightly job's absence on
-non-scheduled runs are reported as skips. Acceptance is automated; it does not
+The security-scan skip on fork and Dependabot PRs and the nightly job's absence
+on non-scheduled runs are reported as skips. Acceptance is automated; it does not
 require human approval or deploy anything. Benchmark evidence verifies that
 measurements ran; it does not impose a performance regression threshold.
 

@@ -6,11 +6,16 @@ on `localhost:6379`, and a project created with `scrapy startproject demo .`.
 
 ## Install and start Redis
 
+From a source checkout, inside this repository:
+
 ```bash
-python -m pip install "scrapy-extension[redis]"
+pip install -e ".[redis]"
 docker run --rm --name scrapy-extension-redis \
   -p 127.0.0.1:6379:6379 -d redis:7-alpine
 ```
+
+Once a tagged release is published, `python -m pip install
+"scrapy-extension[redis]"` installs the same extra.
 
 The loopback bind is for development only; configure TLS and authentication for
 shared or production networks.
@@ -55,7 +60,9 @@ Run `scrapy crawl quotes`. Requests, fingerprints, and yielded items now use
 Redis. Re-running with the same namespace demonstrates cross-process dedup;
 choose a unique namespace per application and deployment.
 
-To start over, use a new namespace or remove only `demo-dev:*` keys. Never
-flush a shared Redis database. For direct backend access, use
+To start over, use a new namespace or remove only the keys belonging to that
+namespace (`{demo-dev:queue:*}:*`, `demo-dev:set:*`, and
+`demo-dev:storage:*`).
+Never flush a shared Redis database. For direct backend access, use
 `BackendSpiderMixin`; it does not configure Scrapy's scheduler, dupefilter, or
 pipeline. See the [runnable examples](../../../examples/README.md).
