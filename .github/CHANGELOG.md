@@ -209,7 +209,7 @@ upgrading.
     connection cap, and the cluster coverage setting is mapped to redis-py's
     supported `require_full_coverage` parameter.
   - **Redis data commands no longer receive automatic SDK transport retries.**
-    Across the supported redis-py 7.3–8.x range, the deprecated
+    Across the supported redis-py 8.x range, the deprecated
     `retry_on_timeout=False` flag does not reliably remove `TimeoutError` from
     the default retry policy; a lost response could therefore replay an already
     committed Lua push or pop. Standalone, master-slave, Sentinel-master, and
@@ -907,14 +907,30 @@ upgrading.
     redundant Summary/Reference layers were removed from reference documents,
     and stale type-checker, Python-matrix, release-evidence, security-guard,
     and Elasticsearch/batched-storage claims were aligned with runtime.
+  - **Operator-facing headings and shipped links are cleaner.** Runbook,
+    SECURITY, and STABILITY headings no longer carry internal round tokens
+    (with TOC anchors updated); Redis docs distinguish anonymous `master_slave`
+    loopback from verified-TLS authenticated connections and document the
+    Sentinel/Cluster discovery opt-in; examples link to the canonical backend
+    matrix instead of duplicating it; shipped references to excluded archive
+    files use absolute GitHub URLs; audit-waiver docs include the grammar and
+    single-waiver invariants; and template metadata uses `Last reviewed`.
+  - **Core defaults and helpers are consolidated.** Scheduler, queue-config,
+    and spider-mixin defaults now derive from canonical constants
+    (`DEFAULT_DEPTH_SAMPLE_EVERY`, `DEFAULT_QUEUE_MAX_ITEM_BYTES`,
+    `DEFAULT_BACKPRESSURE_THRESHOLD`, `DEFAULT_POP_RATE_WINDOW_S`); safe
+    class/type-name helpers live in `core.types`; `_submit_thread` wrappers
+    share `_submit_thread_with`; and snapshot chunk-key formatting routes
+    through `_chunk_key` with a reusable logical digest.
   - The architecture index and [Decision 0002](../docs/02-design/01-decisions/0002-fail-closed-lifecycle-boundaries.md)
     define fail-closed ownership, settlement, redaction, and snapshot invariants;
     regression tests are linked from the decision.
   - **The `dev` dependency group is minimal, and deptry gates dependency
     hygiene.** `dev` no longer includes the test or audit groups: it contains
-    only lint/type-check tooling, `packaging`, and the task runner, so a default
-    sync stays free of backend SDKs, pytest, and deptry (deptry has no
-    free-threaded wheel). A new `audit` group carries deptry; `poe full`
+    only lint/type-check tooling, `packaging`, and the task runner (the default
+    `dev,test` sync still includes the test group, which carries pytest and the
+    backend SDKs; deptry has no free-threaded wheel, so `audit` stays opt-in). A
+    new `audit` group carries deptry; `poe full`
     includes `poe audit`, and the 3.11 unit lane runs `deptry .` so fork PRs are
     covered too. The test group remains self-contained (PyYAML is
     now declared explicitly). A new `[tool.deptry]` configuration (module-name
@@ -937,7 +953,7 @@ upgrading.
     identity checks for `SecretStr`/`SecretBytes` and returns the concrete
     classes, removing a redundant cast warning.
   - **CI runs the per-PR unit lanes under xdist and gates serial order
-    nightly.** The coverage lane and the non-3.10 matrix lanes now run with
+    nightly.** The coverage lane and all 3.11–3.14 matrix lanes now run with
     `-n auto` (verified against the serial gate: identical pass counts and
     the same 95.46/91.65 coverage against the 95.0/91.0 floors, roughly a
     3-6x wall-clock drop), a workflow-level concurrency group cancels
@@ -953,8 +969,8 @@ upgrading.
   - License metadata migrated to PEP 639: `license = "MIT"` SPDX expression
     - `license-files = ["LICENSE"]` (deprecated `License ::` classifier
     removed). Distributions now bundle the license text.
-  - `uv_build` build-system pin widened to `<0.12` (was `<0.11.0`, which
-    excluded uv 0.11 and could break builds in uv-0.11-only environments).
+  - `uv_build` build backend is pinned exactly (`uv_build==0.13.15`) so
+    isolated builds are reproducible and cannot float onto a newer backend.
 
 ### Fixed
 
@@ -1179,6 +1195,12 @@ upgrading.
     logging, and serialization can expose the underlying SDK credential by
     design; this is a documentation correction with no runtime behavior change.
 - **Broker and datastore correctness.**
+  - **RabbitMQ backend revalidation matches settings and validates priority
+    strictly.** Direct snapshot validation rejects nonzero byte-based
+    `prefetch_size` and `STANDALONE` + `cluster_nodes` through the same shared
+    predicates as settings construction; public push validates exact non-bool
+    finite priority before locks/driver I/O, while the direct durable-push
+    boundary keeps its redacted `QueueError` contract.
   - **Elasticsearch delete-by-query response validation accepts huge integers.**
     `requests_per_second` now checks `math.isfinite` only for floats, so a
     huge JSON integer can no longer raise a raw `OverflowError` past the
@@ -1188,7 +1210,7 @@ upgrading.
     hit; three losses still return `None` instead of a hard `QueueError`.
   - Redis Sentinel no longer forwards TLS-only keywords into a plaintext
     discovered-master pool. Non-TLS Sentinel generations can now construct their
-    real redis-py managed data connection across the supported 7.3–8.x range;
+    real redis-py managed data connection across the supported 8.x range;
     TLS still selects the managed SSL connection and forwards the complete trust
     bundle to both control and data planes.
   - Redis Cluster now maps the redis-py `RedisClusterException` hierarchy (which
@@ -1197,7 +1219,7 @@ upgrading.
     response, or payload text, and terminal errors rebuild without the original
     exception chain (`__cause__`/`__context__` unset); use protected telemetry
     when driver diagnostics are required.
-  - An unset Redis per-pool connection limit now maps to the stable redis-py 7.3
+  - An unset Redis per-pool connection limit now maps to the stable redis-py 8.x
     effectively-unbounded value instead of inheriting redis-py 8's new default
     cap of 100.
   - Pulsar `consumer_type="Key_Shared"` now maps to the real Python SDK member
@@ -1272,6 +1294,11 @@ upgrading.
   - **The artifact floor test isolates uv's cache and bounds its runtime.**
     `tests/test_scrapy_version_safety.py` gives `uv build` a temporary
     `UV_CACHE_DIR` and a timeout instead of depending on a writable home cache.
+  - **Loopback-only probes and subprocess tests are hermetic.** The Scrapy
+    engine probe and Memcached timeout probe skip with the classified
+    `loopback bind unavailable` reason when local bind is restricted; trace
+    probe children disable pytest-cache/bytecode writes; and the pyrefly
+    public-API subprocess check has a timeout.
   - **P1-5: `JSONSerializer.deserialize` decodes in a single pass.** The
     marker decode (bytes/datetime/date tags, escaped dicts, legacy
     `__b64__`) previously re-walked the fully-built value tree after
@@ -1346,6 +1373,7 @@ upgrading.
 ### Removed
 
 - **Dead code, configuration, and unsafe APIs.**
+  - Unused `_legacy_request_is` helper removed from `dupefilter/dupefilter.py`.
   - **RocketMQ dead config: `producer_group`, `set_topic_prefix`,
     `storage_topic_prefix`** settings (R25-G/H). The apache rocketmq-python-client
     5.1.1 gRPC `Producer` is group-less (group is consumer-side only), and
