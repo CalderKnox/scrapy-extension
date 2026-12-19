@@ -862,6 +862,10 @@ jobs:
       # Read-only: this job verifies attestations, it never mints them.
       attestations: read
     steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
       - uses: actions/download-artifact@v8
         with:
           name: ci-lifecycle-evidence
@@ -892,7 +896,7 @@ jobs:
               --source-digest "$GITHUB_SHA" \
               --format json > "attestation-${artifact}.json"
           done
-          python3 - <<'PY'
+          python - <<'PY'
           import json
           import sys
           from pathlib import Path
@@ -1001,6 +1005,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
       - uses: actions/download-artifact@v8
         with:
           name: ci-lifecycle-evidence
@@ -1010,7 +1018,7 @@ jobs:
         run: |
           set -euo pipefail
           echo '### Evaluate' >> "$GITHUB_STEP_SUMMARY"
-          python3 tools/evaluate_ci_evidence.py \
+          python tools/evaluate_ci_evidence.py \
             --coverage evidence/coverage.json --benchmark evidence/benchmark-smoke.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
 

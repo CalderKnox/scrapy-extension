@@ -83,7 +83,7 @@ jobs:
           sdists=(dist/*.tar.gz)
           test "${#wheels[@]}" -eq 1
           test "${#sdists[@]}" -eq 1
-          declared=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          declared=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           wheel_name=$(basename "${wheels[0]}")
           sdist_name=$(basename "${sdists[0]}")
           # Wheel filenames escape `-` inside the version, so the first field
@@ -190,6 +190,10 @@ jobs:
       # Read-only: this job verifies attestations, it never mints them.
       attestations: read
     steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
       - uses: actions/download-artifact@v8
         with:
           name: release-artifacts
@@ -221,7 +225,7 @@ jobs:
               --source-ref "$GITHUB_REF" \
               --format json > "attestation-${artifact}.json"
           done
-          python3 - <<'PY'
+          python - <<'PY'
           import json
           import sys
           from pathlib import Path

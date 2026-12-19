@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,28 @@ def test_every_ci_synced_python_job_verifies_its_interpreter() -> None:
         "nightly-serial-determinism",
         "security-scan",
     }
+
+
+def test_every_workflow_job_using_python_pins_its_interpreter() -> None:
+    for name in ("ci.yml", "release.yml"):
+        for job_name, job in _workflow(name)["jobs"].items():
+            steps = _steps(job)
+            python_steps = [
+                index
+                for index, step in enumerate(steps)
+                if re.search(r"(?<![\w/.-])python3?\s", _run(step))
+            ]
+            if not python_steps:
+                continue
+            setup_steps = [
+                index
+                for index, step in enumerate(steps)
+                if str(step.get("uses", "")).startswith("actions/setup-python")
+            ]
+            assert setup_steps, f"{name}:{job_name} runs python without setup-python"
+            assert setup_steps[0] < python_steps[0], (
+                f"{name}:{job_name} runs python before setup-python"
+            )
 
 
 def _required_sdist_entries(workflow_name: str, job_name: str) -> list[str]:
