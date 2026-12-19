@@ -260,14 +260,6 @@ class _SliceBomb(bytes):
         raise self.failure
 
 
-class _AssemblyBomb(bytearray):
-    failure: BaseException = MemoryError(_SECRET_MARKER)
-
-    def extend(self, value: object) -> None:
-        super().extend(value)  # type: ignore[arg-type]
-        raise self.failure
-
-
 def test_slice_failure_is_static_and_clears_adversarial_payload(
     mocker: Any,
 ) -> None:
@@ -283,26 +275,23 @@ def test_slice_failure_is_static_and_clears_adversarial_payload(
     _assert_static_repository_error(exc_info.value)
 
 
-def test_buffer_assembly_failure_is_static_after_clearing_partial_state() -> None:
-    payload = _SECRET_MARKER.encode()
-    storage, values = _storage()
+def test_single_chunk_read_does_not_allocate_assembly_bytearray() -> None:
+    payload = b"single-chunk-snapshot"
+    storage, _ = _storage()
     repository = SnapshotRepository(storage, max_bytes=64, chunk_bytes=64)
     repository.commit(_KEY, payload)
-    assembly = _AssemblyBomb()
-    assembly.failure = MemoryError(_SECRET_MARKER)
 
-    with patch("builtins.bytearray", return_value=assembly):
-        with pytest.raises(SnapshotRepositoryError, match="assembly") as exc_info:
-            repository.read(_KEY)
+    with patch(
+        "builtins.bytearray",
+        side_effect=AssertionError("unexpected assembly copy"),
+    ):
+        snapshot = repository.read(_KEY)
 
-    assert assembly == b""
-    _assert_static_repository_error(exc_info.value)
-    assert values
+    assert snapshot.state == payload
 
 
-@pytest.mark.parametrize("failure_point", ["slice", "assembly"])
 def test_construction_control_errors_propagate_only_after_payload_cleanup(
-    failure_point: str, mocker: Any
+    mocker: Any,
 ) -> None:
     class _ControlFlow(BaseException):
         pass
@@ -311,23 +300,12 @@ def test_construction_control_errors_propagate_only_after_payload_cleanup(
     control_error = _ControlFlow("stop")
     storage, _ = _storage()
     repository = SnapshotRepository(storage, max_bytes=64, chunk_bytes=64)
-
-    if failure_point == "slice":
-        hostile = _SliceBomb(payload)
-        hostile.failure = control_error
-        mocker.patch.object(repository, "_copy_buffer", return_value=(hostile, None))
-        operation = lambda: repository.commit(_KEY, payload)
-    else:
-        repository.commit(_KEY, payload)
-        assembly = _AssemblyBomb()
-        assembly.failure = control_error
-
-        def operation() -> None:
-            with patch("builtins.bytearray", return_value=assembly):
-                repository.read(_KEY)
+    hostile = _SliceBomb(payload)
+    hostile.failure = control_error
+    mocker.patch.object(repository, "_copy_buffer", return_value=(hostile, None))
 
     with pytest.raises(_ControlFlow) as exc_info:
-        operation()
+        repository.commit(_KEY, payload)
 
     assert exc_info.value is control_error
     _assert_package_frames_cleared(exc_info.value)

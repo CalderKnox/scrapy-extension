@@ -761,7 +761,6 @@ class SnapshotRepository:
         value: object = None
         raw: bytes | None = None
         manifest: _Manifest | None = None
-        assembled: bytearray | None = None
         copied_chunks: list[bytes] = []
         chunk: object = None
         copied_chunk: bytes | None = None
@@ -809,8 +808,6 @@ class SnapshotRepository:
                     return None, "Snapshot checksum validation failed."
                 empty_state = b"" if manifest.state_present else None
                 return SnapshotRead(True, empty_state, True, manifest.generation), None
-            if manifest.chunks == 1:
-                assembled = bytearray()
             if manifest.version in {5, 6}:
                 # Cache the JSON-encoded [key, generation] prefix across chunks;
                 # only the integer index varies between legacy chunk identities.
@@ -861,18 +858,14 @@ class SnapshotRepository:
                     return None, "Snapshot chunk conversion failed."
                 if len(copied_chunk) != expected:
                     return None, "Snapshot chunk length validation failed."
-                if assembled is not None:
-                    # Keep the bounded bytearray assembly failure boundary, but
-                    # the validated immutable chunk already is the final state;
-                    # avoid a second full-size bytes conversion.
-                    assembled.extend(copied_chunk)
+                if manifest.chunks == 1:
+                    # The validated immutable chunk already is the final state;
+                    # do not copy it into an unnecessary bytearray.
                     state = copied_chunk
                 else:
                     copied_chunks.append(copied_chunk)
                 copied_chunk = None
-            if assembled is not None:
-                assembled.clear()
-            else:
+            if manifest.chunks != 1:
                 # One exact-sized join per multi-chunk snapshot avoids copying
                 # every validated chunk into a growing bytearray and then
                 # converting the complete bytearray into bytes.
@@ -899,9 +892,6 @@ class SnapshotRepository:
             logical_digest = ""
             legacy_prefix = b""
             identity = b""
-            if assembled is not None:
-                assembled.clear()
-            assembled = None
             copied_chunks.clear()
 
     def _release_counted_lease(
