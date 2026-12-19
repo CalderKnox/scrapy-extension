@@ -310,10 +310,10 @@ def test_examples_mongodb_mode_snippets_validate() -> None:
         (_EXAMPLES_ROOT / "README.md").read_text(encoding="utf-8"),
         flags=re.DOTALL,
     )
-    readme_mongo = next(
-        block for block in readme_blocks if "SCRAPY_MONGO_MODE" in block
-    )
-    readme_configs = _mongo_segments_from_assignments(readme_mongo)
+    readme_configs = []
+    for block in readme_blocks:
+        if "SCRAPY_MONGO_MODE" in block:
+            readme_configs.extend(_mongo_segments_from_assignments(block))
     assert {config.get("mode") for config in readme_configs} >= {
         "standalone",
         "replica_set",

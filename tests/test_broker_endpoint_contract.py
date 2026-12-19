@@ -28,10 +28,12 @@ def _authorize_legacy_remote_broker_fixtures(monkeypatch) -> None:
 def test_kafka_normalizes_supported_endpoint_kinds() -> None:
     """Kafka accepts each SDK-supported host form and canonicalizes delimiters."""
     settings = KafkaSettings(
+        mode="cluster",
         bootstrap_servers=(
             " broker.example:9092, 192.0.2.10:9093, [2001:0db8::1]:9094, ::1 "
         ),
         cluster_brokers=[" cluster.example:9092 ", "2001:db8::2"],
+        allow_remote_plaintext=True,
     )
 
     assert settings.bootstrap_servers == (
