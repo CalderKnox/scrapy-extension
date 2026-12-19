@@ -17,7 +17,7 @@ import re
 import threading
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
@@ -1548,7 +1548,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             "queue_name": queue_name,
             "item": item,
             "priority": -priority,  # Negated for DESC sort
-            "created_at": datetime.now(tz=timezone.utc),
+            "created_at": datetime.now(tz=UTC),
         }
         try:
             with self._lease_generation("push") as generation:
@@ -1703,7 +1703,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             "set_name": set_name,
             "item_hash": _hash_item(item),
             "item": item,
-            "created_at": datetime.now(tz=timezone.utc),
+            "created_at": datetime.now(tz=UTC),
         }
         try:
             with self._lease_generation("add to set") as generation:
@@ -1903,7 +1903,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         try:
             if ttl is not None:
-                doc["expireAt"] = datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
+                doc["expireAt"] = datetime.now(tz=UTC) + timedelta(seconds=ttl)
             with self._lease_generation("store") as generation:
                 generation.storage_collection.replace_one(
                     {"key": key},
@@ -1939,8 +1939,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
             # the client opts into tz-aware decoding.
             if expire_at.tzinfo is None:
-                expire_at = expire_at.replace(tzinfo=timezone.utc)
-            return (expire_at - datetime.now(tz=timezone.utc)).total_seconds()
+                expire_at = expire_at.replace(tzinfo=UTC)
+            return (expire_at - datetime.now(tz=UTC)).total_seconds()
         except Exception:
             raise StorageError(
                 f"Corrupt MongoDB storage expiry for key {key!r}",

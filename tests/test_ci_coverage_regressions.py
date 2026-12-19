@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import tomllib
 from datetime import date, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -15,7 +16,6 @@ from uuid import UUID
 from weakref import ref
 
 import pytest
-import tomllib
 import yaml
 from pydantic import SecretStr, ValidationError
 from scrapy import Request

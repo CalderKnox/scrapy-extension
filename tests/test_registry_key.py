@@ -8,7 +8,7 @@ registry key.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import SecretBytes, SecretStr
@@ -36,10 +36,10 @@ def test_datetime_vs_string_do_not_collide():
     Pre-#14 both collapsed via ``default=str`` → silent wrong-manager sharing
     in multi-backend deployments."""
     key_dt = ConnectionManager._registry_key(
-        BackendType.REDIS, {"expire_at": datetime(2024, 1, 1, tzinfo=timezone.utc)}
+        BackendType.REDIS, {"expire_at": datetime(2024, 1, 1, tzinfo=UTC)}
     )
     key_str = ConnectionManager._registry_key(
-        BackendType.REDIS, {"expire_at": str(datetime(2024, 1, 1, tzinfo=timezone.utc))}
+        BackendType.REDIS, {"expire_at": str(datetime(2024, 1, 1, tzinfo=UTC))}
     )
     assert key_dt != key_str
 

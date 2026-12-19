@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import Mock
 
 import pytest
 from pydantic import SecretStr, ValidationError, model_validator
 from pytest_mock import MockerFixture
 from scrapy.settings import Settings as ScrapySettings
-from typing_extensions import Self
 
 from scrapy_extension.backends.connectors import ConnectionManager
 from scrapy_extension.backends.connectors._capabilities import capable_backends

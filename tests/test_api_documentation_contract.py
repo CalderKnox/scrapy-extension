@@ -6,11 +6,11 @@ import base64
 import inspect
 import json
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
-import tomllib
 import yaml
 from pydantic import ValidationError
 

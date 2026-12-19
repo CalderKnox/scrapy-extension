@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Mapping
 from importlib import import_module
-from typing import Annotated, Any, NoReturn, cast, get_args, get_origin
+from typing import Annotated, Any, NoReturn, Self, cast, get_args, get_origin
 
 from pydantic import SecretBytes, SecretStr, ValidationError, model_validator
 from pydantic.config import ExtraValues
@@ -16,7 +16,6 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsError,
 )
-from typing_extensions import Self
 
 from scrapy_extension.exceptions import sanitize_configuration_error
 from scrapy_extension.exceptions.base import (

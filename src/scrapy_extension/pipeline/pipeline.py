@@ -9,7 +9,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cached_property, wraps
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
@@ -1898,7 +1898,7 @@ class BackendPipeline:
         Returns:
             A unique storage key.
         """
-        timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         unique_id = uuid.uuid4().hex[:8]
         return f"{self.key_prefix}:{spider.name}:{timestamp}:{unique_id}"
 

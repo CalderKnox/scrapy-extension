@@ -1,7 +1,7 @@
 import logging
 import sys
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import PropertyMock
 
 import pytest
@@ -1106,7 +1106,7 @@ def test_mongodb_backend_push_pop(mocker):
         "queue_name": "test_queue",
         "item": b"test_item",
         "priority": -1.0,
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     result = backend.pop("test_queue")
     assert result == b"test_item"
@@ -1410,7 +1410,7 @@ def test_mongodb_backend_storage_ttl(mocker):
     backend._storage_collection = mock_collection
 
     # Test with TTL
-    future_time = datetime.now(tz=timezone.utc) + timedelta(seconds=3600)
+    future_time = datetime.now(tz=UTC) + timedelta(seconds=3600)
     mock_collection.find_one.return_value = {"key": "test_key", "expireAt": future_time}
 
     result = backend.ttl("test_key")
@@ -1451,7 +1451,7 @@ def test_mongodb_backend_storage_ttl_expired_returns_none_and_reaps(mocker):
     mock_collection = mocker.MagicMock()
     backend._storage_collection = mock_collection
 
-    past_time = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
+    past_time = datetime.now(tz=UTC) - timedelta(seconds=60)
     mock_collection.find_one.return_value = {"key": "k", "expireAt": past_time}
 
     assert backend.ttl("k") is None
@@ -1470,7 +1470,7 @@ def test_mongodb_backend_storage_ttl_reap_failure_still_returns_none(mocker):
     backend.connect()
     mock_collection = mocker.MagicMock()
     backend._storage_collection = mock_collection
-    past_time = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
+    past_time = datetime.now(tz=UTC) - timedelta(seconds=60)
     mock_collection.find_one.return_value = {"key": "k", "expireAt": past_time}
     mock_collection.delete_one.side_effect = PyMongoError("cleanup unavailable")
 
@@ -2063,9 +2063,7 @@ def test_mongodb_backend_retrieve_returns_none_when_not_found(mocker):
 def test_mongodb_backend_retrieve_treats_expired_document_as_missing(mocker):
     """A delayed MongoDB TTL sweep must not expose expired storage data."""
     backend, mock_collection = _storage_backend(mocker)
-    expired_at = datetime.now(tz=timezone.utc).replace(tzinfo=None) - timedelta(
-        seconds=60
-    )
+    expired_at = datetime.now(tz=UTC).replace(tzinfo=None) - timedelta(seconds=60)
     mock_collection.find_one.return_value = {
         "key": "expired_key",
         "data": b"stale",
@@ -2078,7 +2076,7 @@ def test_mongodb_backend_retrieve_treats_expired_document_as_missing(mocker):
 def test_mongodb_backend_exists_treats_expired_document_as_missing(mocker):
     """Existence follows the Storage contract, not TTL monitor timing."""
     backend, mock_collection = _storage_backend(mocker)
-    expired_at = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
+    expired_at = datetime.now(tz=UTC) - timedelta(seconds=60)
     mock_collection.find_one.return_value = {
         "_id": "expired-id",
         "expireAt": expired_at,
@@ -2090,8 +2088,8 @@ def test_mongodb_backend_exists_treats_expired_document_as_missing(mocker):
 def test_mongodb_expired_reap_does_not_delete_a_concurrent_fresh_write(mocker):
     """Lazy cleanup must compare the stale snapshot's expiry before deleting."""
     backend, mock_collection = _storage_backend(mocker)
-    expired_at = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
-    fresh_expire_at = datetime.now(tz=timezone.utc) + timedelta(hours=1)
+    expired_at = datetime.now(tz=UTC) - timedelta(seconds=60)
+    fresh_expire_at = datetime.now(tz=UTC) + timedelta(hours=1)
     current_document = {
         "key": "race_key",
         "data": b"stale",
@@ -2293,7 +2291,7 @@ class TestMongoDBExpiredReapDiagnostics:
         from pymongo.errors import PyMongoError
 
         backend, collection = _storage_backend(mocker)
-        expired_at = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
+        expired_at = datetime.now(tz=UTC) - timedelta(seconds=60)
         collection.find_one.return_value = {
             "key": "expired-key",
             "data": b"stale",
@@ -2321,7 +2319,7 @@ class TestMongoDBExpiredReapDiagnostics:
     ):
         """Only the caught PyMongo failure is best-effort; SDK controls propagate."""
         backend, collection = _storage_backend(mocker)
-        expired_at = datetime.now(tz=timezone.utc) - timedelta(seconds=60)
+        expired_at = datetime.now(tz=UTC) - timedelta(seconds=60)
         collection.find_one.return_value = {
             "key": "expired-key",
             "data": b"stale",

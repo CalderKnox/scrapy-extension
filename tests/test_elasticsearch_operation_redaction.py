@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -535,9 +535,7 @@ def test_elasticsearch_expired_document_missing_version_fails_redacted(
     client.get.return_value = {
         "_source": {
             "data": "ZGF0YQ==",
-            "expireAt": (
-                datetime.now(tz=timezone.utc) - timedelta(seconds=1)
-            ).isoformat(),
+            "expireAt": (datetime.now(tz=UTC) - timedelta(seconds=1)).isoformat(),
         }
     }
 

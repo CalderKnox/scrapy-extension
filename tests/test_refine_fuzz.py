@@ -20,7 +20,7 @@ import json
 import math
 import re
 import traceback
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1499,9 +1499,7 @@ _SERIAL_SCALARS = st.one_of(
         st.datetimes(
             min_value=datetime(2000, 1, 1),
             max_value=datetime(2099, 12, 31),
-            timezones=st.sampled_from(
-                (timezone.utc, timezone(timedelta(hours=5, minutes=30)))
-            ),
+            timezones=st.sampled_from((UTC, timezone(timedelta(hours=5, minutes=30)))),
         ),
     ),
 )

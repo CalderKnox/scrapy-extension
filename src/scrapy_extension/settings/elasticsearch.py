@@ -10,11 +10,11 @@ import re
 import unicodedata
 from enum import Enum
 from ipaddress import IPv6Address
+from typing import Self
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from typing_extensions import Self
 
 from scrapy_extension.exceptions.base import ConfigurationError
 from scrapy_extension.settings._endpoint_validation import (

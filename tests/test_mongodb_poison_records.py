@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 from typing import Any
 
@@ -22,7 +22,7 @@ from scrapy_extension.settings import MongoDBSettings
 
 _QUEUE = "jobs"
 _MARKER = "mongodb-private-poison-marker"
-_BASE_TIME = datetime(2026, 8, 18, tzinfo=timezone.utc)
+_BASE_TIME = datetime(2026, 8, 18, tzinfo=UTC)
 
 
 def _valid_document(

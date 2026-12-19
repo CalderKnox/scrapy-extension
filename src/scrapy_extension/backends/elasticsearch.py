@@ -12,7 +12,7 @@ import threading
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
@@ -1670,7 +1670,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             # an int or float so a dynamically mapped index maps ``priority`` as
             # double rather than long and never truncates fractional values.
             "priority": -float(priority),
-            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+            "created_at": datetime.now(tz=UTC).isoformat(),
         }
         try:
             # No ``refresh`` on write — read-your-writes is enforced at the READ
@@ -2018,7 +2018,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             "set_name": set_name,
             "item_hash": hashlib.sha256(item).hexdigest(),
             "item": _b64encode(item),
-            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+            "created_at": datetime.now(tz=UTC).isoformat(),
         }
         try:
             # No ``refresh`` on write — ``contains`` is by-id (immediately
@@ -2249,7 +2249,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             if ttl is not None:
                 doc["expireAt"] = (
-                    datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
+                    datetime.now(tz=UTC) + timedelta(seconds=ttl)
                 ).isoformat()
             with self._lease_generation("store") as generation:
                 response = generation.mutation_client.index(
@@ -2332,7 +2332,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key=key,
             ) from e
         if expiry.tzinfo is None:
-            expiry = expiry.replace(tzinfo=timezone.utc)
+            expiry = expiry.replace(tzinfo=UTC)
         return expiry
 
     @staticmethod
@@ -2369,7 +2369,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """
         source = self._storage_source(response, key, operation)
         expiry = self._storage_expiry(source, key, operation)
-        if expiry is None or expiry > datetime.now(tz=timezone.utc):
+        if expiry is None or expiry > datetime.now(tz=UTC):
             return False
         try:
             response_body = _response_mapping(response)
@@ -2558,7 +2558,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     return None
                 if self._lazy_reap_if_expired(generation, resp, key, "ttl"):
                     return None
-                remaining = (expiry - datetime.now(tz=timezone.utc)).total_seconds()
+                remaining = (expiry - datetime.now(tz=UTC)).total_seconds()
                 return max(0, int(remaining))
         except (ApiError, TransportError) as e:
             msg = f"Failed to read TTL of key {key!r} in ElasticSearch: {e}"

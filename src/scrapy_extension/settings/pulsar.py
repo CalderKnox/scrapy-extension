@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import re
 from enum import Enum
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from typing_extensions import Self
 
 from scrapy_extension.exceptions.base import ConfigurationError
 from scrapy_extension.settings._endpoint_validation import parse_host_port_authority

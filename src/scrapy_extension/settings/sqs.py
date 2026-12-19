@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from typing_extensions import Self
 
 from scrapy_extension.settings._aws import (
     normalize_allow_remote_http,

@@ -1,7 +1,6 @@
-from typing import Literal
+from typing import Literal, assert_type
 
 from twisted.internet.defer import Deferred
-from typing_extensions import assert_type
 
 from scrapy_extension import (
     BackendDupeFilter,

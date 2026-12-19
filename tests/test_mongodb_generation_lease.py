@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -69,7 +69,7 @@ def test_pop_delete_lease_keeps_pool_open_until_delete_finishes(mocker: Any) -> 
             "queue_name": "jobs",
             "item": b"payload",
             "priority": 0.0,
-            "created_at": datetime.now(tz=timezone.utc),
+            "created_at": datetime.now(tz=UTC),
         }
 
     queue_collection.find_one_and_delete.side_effect = find_one_and_delete

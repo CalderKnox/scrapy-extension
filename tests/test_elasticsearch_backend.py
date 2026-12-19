@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from elasticsearch import ApiError, NotFoundError, RequestError, TransportError
@@ -859,7 +859,7 @@ class TestStorage:
         does not accumulate dead docs (ES has no native TTL; expiry is app-level
         via expireAt). Pre-fix retrieve returned the expired doc's data verbatim."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"data": "ZGF0YQ==", "expireAt": past},
             "_seq_no": 4,
@@ -873,7 +873,7 @@ class TestStorage:
     def test_retrieve_expired_reap_cannot_delete_concurrent_fresh_write(self, mocker):
         """Lazy expiry cleanup is conditional on the exact GET document version."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"data": "ZGF0YQ==", "expireAt": past},
             "_seq_no": 7,
@@ -891,7 +891,7 @@ class TestStorage:
     def test_retrieve_expired_without_version_metadata_fails_closed(self, mocker):
         """Missing concurrency metadata is a malformed response, not absence."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {"_source": {"data": "ZGF0YQ==", "expireAt": past}}
 
         with pytest.raises(StorageError):
@@ -911,7 +911,7 @@ class TestStorage:
     ):
         """Malformed version metadata fails closed before cleanup diagnostics."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {"_source": {"data": "ZGF0YQ==", "expireAt": past}}
         warning = mocker.patch(
             "scrapy_extension.backends.elasticsearch.logger.warning",
@@ -937,7 +937,7 @@ class TestStorage:
     ):
         """A lost reap response is surfaced instead of becoming absent success."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"data": "ZGF0YQ==", "expireAt": past},
             "_seq_no": 4,
@@ -967,7 +967,7 @@ class TestStorage:
     ):
         """Only diagnostic controls are isolated; SDK controls remain observable."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"data": "ZGF0YQ==", "expireAt": past},
             "_seq_no": 4,
@@ -1026,7 +1026,7 @@ class TestStorage:
         """R-esttl: exists() respects TTL — an expired doc returns False (matches
         DynamoDB exists contract: 'present AND not expired') AND is reaped."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"data": "ZGF0YQ==", "expireAt": past},
             "_seq_no": 4,
@@ -1046,14 +1046,14 @@ class TestStorage:
 
     def test_ttl_with_expire(self, mocker):
         b = _mock_backend(mocker)
-        future = (datetime.now(tz=timezone.utc) + timedelta(seconds=3600)).isoformat()
+        future = (datetime.now(tz=UTC) + timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {"_source": {"expireAt": future}}
         assert 3500 < b.ttl("k") <= 3600
 
     def test_ttl_expired_returns_none_and_reaps(self, mocker):
         """Expired storage is absent after optimistic lazy cleanup."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {
             "_source": {"expireAt": past},
             "_seq_no": 4,
@@ -1067,7 +1067,7 @@ class TestStorage:
     def test_ttl_expired_without_version_metadata_fails_closed(self, mocker):
         """Logical expiry with malformed metadata is not an absent success."""
         b = _mock_backend(mocker)
-        past = (datetime.now(tz=timezone.utc) - timedelta(seconds=3600)).isoformat()
+        past = (datetime.now(tz=UTC) - timedelta(seconds=3600)).isoformat()
         b._client.get.return_value = {"_source": {"expireAt": past}}
 
         with pytest.raises(StorageError):

@@ -7,10 +7,10 @@ class or imports an optional SDK.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
-import tomllib
 
 import scrapy_extension
 import scrapy_extension.backends as public_backends

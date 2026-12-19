@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -107,7 +107,7 @@ def _mixed_payload(item_count: int) -> dict[str, Any]:
                 "tags": ["a", "b"],
                 "raw": b"x",
                 "day": date(2026, 1, 2),
-                "when": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+                "when": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
             }
             for index in range(item_count)
         ]

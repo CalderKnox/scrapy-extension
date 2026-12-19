@@ -16,10 +16,10 @@ from __future__ import annotations
 import ast
 import importlib
 from pathlib import Path
+from typing import Self
 
 import pytest
 from pydantic import model_validator
-from typing_extensions import Self
 
 from scrapy_extension.exceptions.base import ConfigurationError
 from scrapy_extension.settings._redacted import (

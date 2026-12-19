@@ -10,12 +10,11 @@ from __future__ import annotations
 import unicodedata
 from enum import Enum
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Literal, NoReturn, cast
+from typing import Literal, NoReturn, Self, cast
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from typing_extensions import Self
 
 from scrapy_extension.exceptions import configuration_error_boundary
 from scrapy_extension.exceptions.base import ConfigurationError

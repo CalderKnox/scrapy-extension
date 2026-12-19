@@ -6,11 +6,10 @@ backend types with environment variable support.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from typing_extensions import Self
 
 # P3-1: type identity and the breaker ceiling come from the dependency-free
 # core leaf — settings no longer executes the backend graph at import time.

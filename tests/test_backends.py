@@ -1,5 +1,6 @@
 """Tests for backend implementations."""
 
+from datetime import UTC
 from decimal import Decimal
 
 import pytest
@@ -110,11 +111,11 @@ class TestJSONSerializer:
         ``bytes``): ``datetime`` round-trips to ``datetime``. Timezone-aware and
         naive datetimes both survive.
         """
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         serializer = JSONSerializer()
         for original in (
-            datetime(2026, 6, 16, 12, 30, 0, tzinfo=timezone.utc),
+            datetime(2026, 6, 16, 12, 30, 0, tzinfo=UTC),
             datetime(2026, 6, 16, 12, 30, 0),
         ):
             serialized = serializer.serialize({"scraped_at": original})

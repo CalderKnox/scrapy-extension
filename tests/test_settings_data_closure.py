@@ -9,7 +9,7 @@ and generation identity exact.
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -615,7 +615,7 @@ def test_mongodb_indexes_and_public_operations_keep_domains_and_cleanup(mocker) 
         "queue_name": "jobs",
         "item": b"x",
         "priority": 0,
-        "created_at": datetime.now(timezone.utc),
+        "created_at": datetime.now(UTC),
     }
     sets.insert_one.return_value = None
     sets.delete_one.return_value.deleted_count = 1
@@ -645,13 +645,13 @@ def test_mongodb_indexes_and_public_operations_keep_domains_and_cleanup(mocker) 
             "queue_name": "other",
             "item": b"x",
             "priority": 0,
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(UTC),
         },
         {
             "queue_name": "jobs",
             "item": "not-bytes",
             "priority": 0,
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(UTC),
         },
     ],
 )

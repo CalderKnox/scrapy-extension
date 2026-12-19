@@ -18,7 +18,7 @@ import itertools
 import json
 import math
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -117,7 +117,7 @@ _PY_SCALARS = st.one_of(
             max_value=datetime(2099, 12, 31),
             timezones=st.sampled_from(
                 (
-                    timezone.utc,
+                    UTC,
                     timezone(timedelta(hours=5, minutes=30)),
                     timezone(timedelta(hours=-7)),
                 )

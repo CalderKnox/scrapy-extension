@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -635,7 +635,7 @@ def test_mongodb_storage_ttl_accepts_future_and_permanent_values(
     mocker: Any,
 ) -> None:
     backend, _client, _queue, _sets, storage = _mongo_backend(mocker)
-    future = datetime.now(tz=timezone.utc) + timedelta(seconds=120)
+    future = datetime.now(tz=UTC) + timedelta(seconds=120)
     storage.find_one.side_effect = lambda *_args, **_kwargs: {
         "key": "key",
         "expireAt": future,
@@ -652,7 +652,7 @@ def test_mongodb_pop_reply_validation_avoids_hostile_protocol_dispatch(
         "queue_name": "jobs",
         "item": b"payload",
         "priority": 0,
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     for kind in ("hostile-result", "valid", "hostile-dict-subclass"):
         backend, _client, queue, _sets, _storage = _mongo_backend(mocker)
@@ -719,7 +719,7 @@ def test_mongodb_queue_result_validator_rejects_bad_priority(
         "queue_name": "jobs",
         "item": b"payload",
         "priority": priority,
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     assert _is_valid_queue_result(result, "jobs") is False
     if hostile is not None:
@@ -754,7 +754,7 @@ def test_mongodb_queue_result_priority_subclasses_avoid_python_hooks() -> None:
     base = {
         "queue_name": "jobs",
         "item": b"payload",
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     hostile_float = _HostileFloat(1.5)
     assert _is_valid_queue_result({**base, "priority": hostile_float}, "jobs") is True
@@ -795,7 +795,7 @@ def test_mongodb_queue_result_validator_accepts_bson_binary_and_safe_dict() -> N
         "queue_name": "jobs",
         "item": Binary(b"payload", subtype=128),
         "priority": Decimal128("1.5"),
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     assert _is_valid_queue_result(result, "jobs") is True
     assert _coerce_bytes_like(Binary(b"payload", subtype=128)) == b"payload"
@@ -1692,7 +1692,7 @@ def test_es_storage_expiry_rejects_non_string_values(expire_at: object) -> None:
 def test_es_storage_expiry_rejects_hostile_dict_without_protocol_dispatch() -> None:
     source = _HostileDict({"expireAt": "2030-01-01T00:00:00+00:00"})
     expiry = ElasticSearchBackend._storage_expiry(source, "key", "retrieve")
-    assert expiry == datetime(2030, 1, 1, tzinfo=timezone.utc)
+    assert expiry == datetime(2030, 1, 1, tzinfo=UTC)
     assert source.calls == []
 
     hostile_value = _HostileReply()
@@ -1707,7 +1707,7 @@ def test_es_storage_expiry_parses_naive_and_invalid_strings() -> None:
     naive = ElasticSearchBackend._storage_expiry(
         {"expireAt": "2030-01-01T00:00:00"}, "key", "retrieve"
     )
-    assert naive == datetime(2030, 1, 1, tzinfo=timezone.utc)
+    assert naive == datetime(2030, 1, 1, tzinfo=UTC)
     assert ElasticSearchBackend._storage_expiry({}, "key", "retrieve") is None
     assert (
         ElasticSearchBackend._storage_expiry({"expireAt": None}, "key", "retrieve")
@@ -1919,7 +1919,7 @@ def test_es_expired_document_with_malformed_version_rejects_without_delete(
     mocker: Any,
 ) -> None:
     backend, client = _es_backend(mocker)
-    expired = (datetime.now(tz=timezone.utc) - timedelta(seconds=60)).isoformat()
+    expired = (datetime.now(tz=UTC) - timedelta(seconds=60)).isoformat()
     hostile = _HostileReply()
     response = {
         "_source": {"key": "key", "data": "cGF5bG9hZA==", "expireAt": expired},
@@ -1938,7 +1938,7 @@ def test_es_expired_document_with_malformed_version_rejects_without_delete(
 
 def test_es_expired_document_conditional_reap_uses_versions(mocker: Any) -> None:
     backend, client = _es_backend(mocker)
-    expired = (datetime.now(tz=timezone.utc) - timedelta(seconds=60)).isoformat()
+    expired = (datetime.now(tz=UTC) - timedelta(seconds=60)).isoformat()
     response = {
         "_source": {"key": "key", "data": "cGF5bG9hZA==", "expireAt": expired},
         "_seq_no": 9,
@@ -2085,7 +2085,7 @@ def test_es_storage_expiry_rejects_arbitrary_non_string_or_unparseable(
         st.sampled_from(["queue_name", "item", "priority", "created_at"]),
         st.one_of(
             _SCALARS,
-            st.datetimes(timezones=st.just(timezone.utc)),
+            st.datetimes(timezones=st.just(UTC)),
             st.builds(bytes),
         ),
         max_size=4,

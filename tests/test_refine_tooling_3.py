@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-import tomllib
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[1]

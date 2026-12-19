@@ -8,7 +8,7 @@ ping replies, and timedelta failures.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from types import SimpleNamespace
 from typing import Any
 
@@ -391,7 +391,7 @@ def test_mongodb_queue_result_priority_covers_decimal_and_subclass_exceptions(
     base = {
         "queue_name": "jobs",
         "item": b"payload",
-        "created_at": datetime.now(tz=timezone.utc),
+        "created_at": datetime.now(tz=UTC),
     }
     malformed_decimal = object.__new__(Decimal128)
     assert (

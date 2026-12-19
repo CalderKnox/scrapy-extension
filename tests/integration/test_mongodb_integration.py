@@ -35,7 +35,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 
 import pytest
@@ -182,7 +182,7 @@ def test_poison_records_are_durable_and_excluded_from_active_length(
     queue = f"{unique_prefix}:poison"
     collection = mongo_backend._queue_collection
     assert collection is not None
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     poison_documents = [
         {
             "queue_name": queue,
@@ -258,7 +258,7 @@ def test_active_filter_accepts_all_finite_bson_numeric_types(
     queue = f"{unique_prefix}:numeric-types"
     collection = mongo_backend._queue_collection
     assert collection is not None
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     documents = [
         {
             "queue_name": queue,

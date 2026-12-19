@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -193,7 +193,7 @@ def test_expired_storage_reap_uses_get_generation_for_delete(mocker: Any) -> Non
     reap_entered = threading.Event()
     release_reap = threading.Event()
     disconnected = threading.Event()
-    expired = (datetime.now(tz=timezone.utc) - timedelta(seconds=10)).isoformat()
+    expired = (datetime.now(tz=UTC) - timedelta(seconds=10)).isoformat()
     client.get.return_value = {
         "_source": {"data": "cGF5bG9hZA==", "expireAt": expired},
         "_seq_no": 8,

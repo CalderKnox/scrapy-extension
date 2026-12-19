@@ -328,8 +328,9 @@ class _LifecycleSignalLease:
 
 
 if TYPE_CHECKING:
+    from typing import Self
+
     from scrapy.crawler import Crawler
-    from typing_extensions import Self
 
     from scrapy_extension.backends.base import BackendType
     from scrapy_extension.backends.connectors import (

@@ -6,11 +6,11 @@ import importlib
 import importlib.util
 import json
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
-import tomllib
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 _EXAMPLES_ROOT = _REPOSITORY_ROOT / "examples"
