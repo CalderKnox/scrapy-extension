@@ -11,7 +11,10 @@ __all__ = ["SetMembershipFilter"]
 
 from typing import TYPE_CHECKING
 
-from scrapy_extension.dupefilter.filters.base import MembershipFilter
+from scrapy_extension.dupefilter.filters.base import (
+    MembershipFilter,
+    _safe_type_name,
+)
 
 if TYPE_CHECKING:
     from scrapy_extension.backends.base import SetBackend
@@ -50,7 +53,9 @@ class SetMembershipFilter(MembershipFilter):
         if connection_manager is None:
             raise TypeError("connection_manager must not be None")
         if type(key) is not str:
-            raise TypeError(f"key must be a string, got {type(key).__name__}")
+            type_name = _safe_type_name(key)
+            del key
+            raise TypeError(f"key must be a string, got {type_name}")
         if not key:
             raise ValueError("key must be a non-empty string")
         self._connection_manager = connection_manager

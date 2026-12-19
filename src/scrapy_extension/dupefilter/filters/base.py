@@ -12,6 +12,26 @@ __all__ = ["FilterFull", "MembershipFilter"]
 
 from abc import ABC, abstractmethod
 
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+
+
+def _safe_class_name(cls: object) -> str:
+    """Return a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _safe_type_name(value: object) -> str:
+    """Return the type name of ``value`` without hostile metaclass dispatch."""
+    try:
+        value_type = type(value)
+    except BaseException:
+        return "object"
+    return _safe_class_name(value_type)
+
 
 class FilterFull(RuntimeError):
     """The membership filter is at capacity and cannot accept more items.
@@ -114,5 +134,5 @@ class MembershipFilter(ABC):
         """
         del item
         raise NotImplementedError(
-            f"{type(self).__name__} does not support item removal"
+            f"{_safe_type_name(self)} does not support item removal"
         )

@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, Lock, RLock, get_ident
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import unquote, urlsplit, urlunsplit
 from weakref import ReferenceType, WeakSet, ref
 
 from scrapy import Spider
@@ -31,9 +32,11 @@ from scrapy_extension.exceptions.base import (
     BackendConnectionError,
     ConfigurationError,
     QueueError,
+    _looks_sensitive_text,
 )
 from scrapy_extension.monitor import Monitor, NullMonitor, ScrapyStatsMonitor
 from scrapy_extension.utils._config import (
+    _clean_error_boundary,
     get_bool_setting,
     parse_float_setting,
     parse_int_setting,
@@ -71,6 +74,71 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_QUERY_CREDENTIAL_FRAGMENTS = (
+    "token",
+    "secret",
+    "pass",
+    "pwd",
+    "auth",
+    "key",
+    "credential",
+    "signature",
+    "sig",
+    "session",
+    "cookie",
+    "login",
+)
+
+
+def _redact_log_url(url: object) -> str:
+    """Return a request URL safe for debug logging.
+
+    URL userinfo is always removed because it commonly carries credentials.
+    Sensitive query/fragment values and credential-shaped path/query text are
+    redacted as well, while ordinary scheme/host/path diagnostics survive.
+    """
+    if type(url) is not str:
+        return "<redacted-url>"
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<redacted-url>"
+    netloc = parsed.netloc
+    redacted = False
+    if "@" in netloc:
+        hostport = netloc.rsplit("@", 1)[1]
+        netloc = f"***REDACTED***@{hostport}" if hostport else "***REDACTED***"
+        redacted = True
+    path = parsed.path
+    if _looks_sensitive_text(path):
+        path = "/***REDACTED***"
+        redacted = True
+    query = parsed.query
+    if query:
+        safe_query_parts: list[str] = []
+        for part in query.split("&"):
+            key, separator, value = part.partition("=")
+            if separator and (
+                _looks_sensitive_text(key)
+                or any(
+                    fragment in key.lower() for fragment in _QUERY_CREDENTIAL_FRAGMENTS
+                )
+                or _looks_sensitive_text(value)
+                or _looks_sensitive_text(unquote(value))
+            ):
+                safe_query_parts.append(f"{key}=***REDACTED***")
+                redacted = True
+            else:
+                safe_query_parts.append(part)
+        query = "&".join(safe_query_parts)
+    fragment = parsed.fragment
+    if fragment and _looks_sensitive_text(fragment):
+        fragment = "***REDACTED***"
+        redacted = True
+    if not redacted:
+        return url
+    return urlunsplit((parsed.scheme, netloc, path, query, fragment))
 
 
 def _cleanup_factory_filter_and_manager(
@@ -320,6 +388,7 @@ class BackendDupeFilter:
         debug: Whether to log filtered requests.
     """
 
+    @_clean_error_boundary
     def __init__(
         self,
         connection_manager: ConnectionManager | None,
@@ -437,14 +506,16 @@ class BackendDupeFilter:
         self._active_operation_threads: dict[int, int] = {}
         # P2-3: lifecycle drains are deadline-bounded; a hung membership or
         # backend call escalates instead of wedging clear/close forever.
-        if (
-            isinstance(drain_timeout_s, bool)
-            or not math.isfinite(drain_timeout_s)
-            or drain_timeout_s <= 0
-        ):
-            raise ValueError(
-                f"drain_timeout_s must be a finite float > 0, got {drain_timeout_s!r}"
-            )
+        timeout_valid = type(drain_timeout_s) in (int, float)
+        if timeout_valid:
+            try:
+                timeout_value = float(drain_timeout_s)
+            except OverflowError:
+                timeout_valid = False
+            else:
+                timeout_valid = math.isfinite(timeout_value) and timeout_value > 0
+        if not timeout_valid:
+            raise ValueError("drain_timeout_s must be a finite float > 0")
         self._drain_timeout_s = drain_timeout_s
         self._lifecycle_transition_thread_id: int | None = None
         self._close_requested = False
@@ -532,6 +603,42 @@ class BackendDupeFilter:
         if isinstance(self._filter, MemoryMembershipFilter):
             self._filter.set_monitor(NullMonitor())
 
+    def _monitor_telemetry_suppressed(self) -> bool:
+        """Return whether monitor telemetry is a provable no-op.
+
+        The exact :class:`NullMonitor` has no observable hooks, so queueing,
+        drain-token liveness checks, weakref fences, and dispatch are wasted
+        work for every admission. Fast-path only when no telemetry state can be
+        observed: the queue is empty, no drainer is elected, no origin fence is
+        registered, the event-limit knob is untouched, and neither the instance
+        nor its class overrides any telemetry method (tests and subclasses rely
+        on those seams to observe or inject failures).
+        """
+        if type(self._monitor) is not NullMonitor:
+            return False
+        if (
+            type(self._monitor_event_limit) is not int
+            or self._monitor_event_limit != _DEFAULT_MONITOR_EVENT_LIMIT
+        ):
+            return False
+        if self._monitor_overflow_warned:
+            return False
+        if self._monitor_events or self._monitor_drain_token is not None:
+            return False
+        active_requests = self._active_monitor_requests
+        if type(active_requests) is not dict or active_requests:
+            return False
+        instance_attributes = getattr(self, "__dict__", None)
+        if type(instance_attributes) is not dict:
+            return False
+        if any(name in instance_attributes for name in _MONITOR_TELEMETRY_HOOKS):
+            return False
+        cls = type(self)
+        return all(
+            getattr(cls, name, None) is hook
+            for name, hook in _DEFAULT_MONITOR_TELEMETRY_HOOKS.items()
+        )
+
     def _filter_saturation_capacity(self) -> object:
         """Resolve the saturation denominator without touching unused fallbacks."""
         missing = object()
@@ -548,15 +655,32 @@ class BackendDupeFilter:
             with self._lifecycle_condition:
                 previous = self._active_filter_requests.get(request_id)
                 self._active_filter_requests[request_id] = request
+            body_error: BaseException | None = None
             try:
                 yield
+            except BaseException as exc:
+                body_error = exc
+                raise
             finally:
-                with self._lifecycle_condition:
-                    if previous is None:
-                        if self._active_filter_requests.get(request_id) is request:
-                            del self._active_filter_requests[request_id]
+                cleanup_failure: BaseException | None = None
+                for _attempt in range(2):
+                    try:
+                        with self._lifecycle_condition:
+                            if previous is None:
+                                if (
+                                    self._active_filter_requests.get(request_id)
+                                    is request
+                                ):
+                                    del self._active_filter_requests[request_id]
+                            else:
+                                self._active_filter_requests[request_id] = previous
+                    except BaseException as exc:
+                        if cleanup_failure is None:
+                            cleanup_failure = exc
                     else:
-                        self._active_filter_requests[request_id] = previous
+                        break
+                if cleanup_failure is not None and body_error is None:
+                    raise cleanup_failure
 
     def _set_lifecycle_state_locked(self, state: _LifecycleState) -> None:
         """Publish one lifecycle state while retaining legacy boolean mirrors."""
@@ -643,10 +767,14 @@ class BackendDupeFilter:
                     # that would block every future clear/close drain.
                     previous_active = self._active_operations
                     previous_count = self._active_operation_threads.get(thread_id, 0)
-                    acquired = True
                     try:
                         self._active_operations = previous_active + 1
                         self._active_operation_threads[thread_id] = previous_count + 1
+                        # Publish the release obligation only after both writes
+                        # have landed. An interruption before that point is caught
+                        # by the rollback below; publishing it earlier would let
+                        # the finally block decrement an unrelated operation.
+                        acquired = True
                     except BaseException:
                         rollback_failure: BaseException | None = None
                         for _attempt in range(2):
@@ -1253,6 +1381,7 @@ class BackendDupeFilter:
             return
 
     @classmethod
+    @_clean_error_boundary
     def from_settings(
         cls,
         settings: Settings,
@@ -1402,17 +1531,20 @@ class BackendDupeFilter:
                     setting_name="SCRAPY_DUPEFILTER_KEY",
                     setting_value=key,
                 )
+            key_validation_error: str | None = None
             try:
                 _validate_key_name(
                     key.replace("{spider}", "spider").replace("{project}", "project"),
                     "SCRAPY_DUPEFILTER_KEY",
                 )
             except ValueError as exc:
+                key_validation_error = str(exc)
+            if key_validation_error is not None:
                 raise ConfigurationError(
-                    str(exc),
+                    key_validation_error,
                     setting_name="SCRAPY_DUPEFILTER_KEY",
                     setting_value=key,
-                ) from exc
+                )
             try:
                 membership_filter = build_membership_filter(
                     strategy,
@@ -1499,6 +1631,7 @@ class BackendDupeFilter:
         )
 
     @classmethod
+    @_clean_error_boundary
     def from_crawler(cls, crawler: Crawler) -> BackendDupeFilter:
         """Create dupefilter from crawler.
 
@@ -1547,41 +1680,47 @@ class BackendDupeFilter:
                 pass
         raise factory_failure
 
+    @_clean_error_boundary
     def open(self, spider: Spider | None = None) -> None:
         """Open one filter generation without admitting concurrent requests."""
         open_owner = _MonitorFenceToken(get_ident(), "open_owner")
-        with self._lifecycle_condition:
-            if self._lifecycle_state in {_CLOSED, _CLOSING}:
-                raise RuntimeError("dupefilter is closing or closed")
-            if self._lifecycle_state in {_OPENING, _CLEARING}:
-                current_owner = self._open_owner_token
-                if current_owner is not None and current_owner.active:
-                    raise RuntimeError("dupefilter open is already in progress")
-                raise RuntimeError(
-                    "dupefilter lifecycle transition is already in progress"
-                )
-            if self._lifecycle_state == _OPEN:
-                if spider is self._opened_spider:
-                    return
-                raise RuntimeError("dupefilter is already open for a different spider")
-            try:
-                self._set_lifecycle_state_locked(_OPENING)
-                self._open_owner_token = open_owner
-                self._close_requested = False
-                # Drain every call admitted before the opening boundary before
-                # retiring its local receipts.  Otherwise a request finishing
-                # between the reset and the wait could publish an old-generation
-                # reservation after the reset and let a late commit affect the new
-                # run.
-                self._wait_for_quiescence_locked(include_reservations=False)
-                self._clear_retry_allowances()
-            except BaseException:
-                self._open_owner_token = None
-                self._set_lifecycle_state_locked(_NEW)
-                raise
-
+        open_transition_owned = False
         open_failure: BaseException | None = None
         try:
+            with self._lifecycle_condition:
+                if self._lifecycle_state in {_CLOSED, _CLOSING}:
+                    raise RuntimeError("dupefilter is closing or closed")
+                if self._lifecycle_state in {_OPENING, _CLEARING}:
+                    current_owner = self._open_owner_token
+                    if current_owner is not None and current_owner.active:
+                        raise RuntimeError("dupefilter open is already in progress")
+                    raise RuntimeError(
+                        "dupefilter lifecycle transition is already in progress"
+                    )
+                if self._lifecycle_state == _OPEN:
+                    if spider is self._opened_spider:
+                        return
+                    raise RuntimeError(
+                        "dupefilter is already open for a different spider"
+                    )
+                try:
+                    self._set_lifecycle_state_locked(_OPENING)
+                    self._open_owner_token = open_owner
+                    self._close_requested = False
+                    open_transition_owned = True
+                    # Drain every call admitted before the opening boundary before
+                    # retiring its local receipts.  Otherwise a request finishing
+                    # between the reset and the wait could publish an old-generation
+                    # reservation after the reset and let a late commit affect the new
+                    # run.
+                    self._wait_for_quiescence_locked(include_reservations=False)
+                    self._clear_retry_allowances()
+                except BaseException:
+                    open_transition_owned = False
+                    self._open_owner_token = None
+                    self._set_lifecycle_state_locked(_NEW)
+                    raise
+
             if spider is not None:
                 _validate_key_name(spider.name, field_name="spider.name")
                 self._resolve_spider_key(spider)
@@ -1609,6 +1748,8 @@ class BackendDupeFilter:
                 self._set_lifecycle_state_locked(_OPEN)
                 self._lifecycle_condition.notify_all()
         except BaseException as exc:
+            if not open_transition_owned:
+                raise
             open_failure = exc
 
         if open_failure is not None:
@@ -1748,6 +1889,7 @@ class BackendDupeFilter:
             operation="dupefilter close",
         )
 
+    @_clean_error_boundary
     def _resolve_spider_key(self, spider: Spider) -> None:
         """Substitute identity placeholders in :attr:`key`, propagating
         to the underlying membership filter.
@@ -1761,6 +1903,8 @@ class BackendDupeFilter:
         if "{spider}" not in self.key and "{project}" not in self.key:
             return
         templated = self.key
+        resolved: str | None = None
+        identity_error: str | None = None
         try:
             resolved = resolve_identity_template(
                 templated,
@@ -1769,11 +1913,14 @@ class BackendDupeFilter:
             )
             _validate_key_name(resolved, "SCRAPY_DUPEFILTER_KEY")
         except ValueError as exc:
+            identity_error = str(exc)
+        if identity_error is not None:
             raise ConfigurationError(
-                str(exc),
+                identity_error,
                 setting_name="SCRAPY_DUPEFILTER_KEY",
                 setting_value=templated,
-            ) from exc
+            )
+        assert resolved is not None
         self.key = resolved
         # Propagate to backend-backed filters that expose a writable ``key``. The
         # filter was built from the same templated key, so only rewrite when its
@@ -2006,54 +2153,60 @@ class BackendDupeFilter:
 
     def clear(self) -> None:
         """Clear one generation after admission and receipt quiescence."""
-        with self._lifecycle_condition:
-            if self._lifecycle_state in {_CLOSED, _CLOSING}:
-                raise RuntimeError("dupefilter is closing or closed")
-            if self._lifecycle_state in {_OPENING, _CLEARING}:
-                raise RuntimeError(
-                    "dupefilter lifecycle transition is already in progress"
-                )
-            prior_state = self._lifecycle_state
-            succeeded = False
-            try:
-                self._set_lifecycle_state_locked(_CLEARING)
-                self._clear_in_progress = True
-                self._lifecycle_transition_thread_id = get_ident()
-                self._wait_for_quiescence_locked(include_reservations=False)
-            except BaseException:
-                self._clear_in_progress = False
-                self._lifecycle_transition_thread_id = None
-                # A concurrent close request has already published CLOSING;
-                # restoring the pre-clear state here would reopen admission
-                # while close still owns the lifecycle.
-                self._set_lifecycle_state_locked(
-                    _CLOSING if self._close_requested else prior_state
-                )
-                self._lifecycle_condition.notify_all()
-                raise
-
+        prior_state: _LifecycleState = _NEW
+        clear_transition_owned = False
+        succeeded = False
         try:
+            with self._lifecycle_condition:
+                if self._lifecycle_state in {_CLOSED, _CLOSING}:
+                    raise RuntimeError("dupefilter is closing or closed")
+                if self._lifecycle_state in {_OPENING, _CLEARING}:
+                    raise RuntimeError(
+                        "dupefilter lifecycle transition is already in progress"
+                    )
+                prior_state = self._lifecycle_state
+                try:
+                    self._set_lifecycle_state_locked(_CLEARING)
+                    self._clear_in_progress = True
+                    self._lifecycle_transition_thread_id = get_ident()
+                    clear_transition_owned = True
+                    self._wait_for_quiescence_locked(include_reservations=False)
+                except BaseException:
+                    clear_transition_owned = False
+                    self._clear_in_progress = False
+                    self._lifecycle_transition_thread_id = None
+                    # A concurrent close request has already published CLOSING;
+                    # restoring the pre-clear state here would reopen admission
+                    # while close still owns the lifecycle.
+                    self._set_lifecycle_state_locked(
+                        _CLOSING if self._close_requested else prior_state
+                    )
+                    self._lifecycle_condition.notify_all()
+                    raise
+
             with self._filter_operation_lock:
                 self._filter.clear()
             succeeded = True
         finally:
-            with self._lifecycle_condition:
-                try:
-                    if succeeded:
-                        # Publish only after remote clear succeeds; every receipt from
-                        # the old epoch has already settled at this point.
-                        self._clear_retry_allowances()
-                finally:
-                    # Always leave the CLEARING transition even if local retirement
-                    # is interrupted; otherwise the filter can never admit or clear
-                    # again for the rest of the process.
-                    self._clear_in_progress = False
-                    self._lifecycle_transition_thread_id = None
-                    if self._close_requested:
-                        self._set_lifecycle_state_locked(_CLOSING)
-                    else:
-                        self._set_lifecycle_state_locked(prior_state)
-                    self._lifecycle_condition.notify_all()
+            if clear_transition_owned:
+                with self._lifecycle_condition:
+                    try:
+                        if succeeded:
+                            # Publish only after remote clear succeeds; every receipt from
+                            # the old epoch has already settled at this point.
+                            self._clear_retry_allowances()
+                    finally:
+                        # Always leave the CLEARING transition even if local retirement
+                        # is interrupted; otherwise the filter can never admit or clear
+                        # again for the rest of the process.
+                        self._clear_in_progress = False
+                        self._lifecycle_transition_thread_id = None
+                        assert prior_state is not None  # nosec B101
+                        if self._close_requested:
+                            self._set_lifecycle_state_locked(_CLOSING)
+                        else:
+                            self._set_lifecycle_state_locked(prior_state)
+                        self._lifecycle_condition.notify_all()
 
     def log(self, request: Request, spider: Spider) -> None:
         """Log a filtered request.
@@ -2066,7 +2219,7 @@ class BackendDupeFilter:
             try:
                 logger.debug(
                     "Filtered duplicate request: %s",
-                    request.url,
+                    _redact_log_url(request.url),
                     extra={"spider": spider},
                 )
             except BaseException:
@@ -2128,6 +2281,7 @@ class BackendDupeFilter:
         pending_diagnostics: list[_ContinuationDiagnostic] = []
         drain_token: _MonitorFenceToken | None = None
         should_warn_overflow = False
+        suppress_monitor = self._monitor_telemetry_suppressed()
         reservation: _DedupReservation | None = None
         published_owner: object | None = None
         legacy_slot_reserved = False
@@ -2252,31 +2406,38 @@ class BackendDupeFilter:
                                 request,
                                 legacy_add_intent,
                             )
-                        drain_token, should_warn_overflow = (
-                            self._queue_monitor_events_unlocked(
-                                request,
-                                pending_monitor_events,
+                        if not suppress_monitor:
+                            drain_token, should_warn_overflow = (
+                                self._queue_monitor_events_unlocked(
+                                    request,
+                                    pending_monitor_events,
+                                )
                             )
-                        )
                 except BaseException:
-                    with self._lifecycle_condition:
-                        if transactional:
-                            self._compensate_interrupted_decision(
-                                reservation,
-                                published_owner,
-                            )
-                        else:
-                            self._compensate_interrupted_legacy_add_locked(
-                                request,
-                                legacy_add_intent,
-                            )
+                    try:
+                        with self._lifecycle_condition:
+                            if transactional:
+                                self._compensate_interrupted_decision(
+                                    reservation,
+                                    published_owner,
+                                )
+                            else:
+                                self._compensate_interrupted_legacy_add_locked(
+                                    request,
+                                    legacy_add_intent,
+                                )
+                    except BaseException:
+                        # Preserve the driving interruption when best-effort
+                        # compensation itself is interrupted or fails.
+                        pass
                     raise
 
             self._emit_continuation_diagnostics(pending_diagnostics)
-            self._dispatch_queued_monitor_events(
-                drain_token,
-                should_warn_overflow,
-            )
+            if not suppress_monitor:
+                self._dispatch_queued_monitor_events(
+                    drain_token,
+                    should_warn_overflow,
+                )
         except BaseException:
             # Preserve a published legacy receipt when process-control telemetry
             # interrupts delivery.  Scrapy/custom callers may still consume and
@@ -2504,6 +2665,7 @@ class BackendDupeFilter:
         pending_diagnostics: list[_ContinuationDiagnostic] = []
         drain_token: _MonitorFenceToken | None = None
         should_warn_overflow = False
+        suppress_monitor = self._monitor_telemetry_suppressed()
         with self._admit_operation("commit", reservation=reservation) as operation:
             if operation is None:
                 return
@@ -2548,14 +2710,19 @@ class BackendDupeFilter:
             finally:
                 with self._lifecycle_condition:
                     self._discard_reservation(reservation)
-                    drain_token, should_warn_overflow = (
-                        self._queue_monitor_events_unlocked(
-                            reservation.request,
-                            pending_monitor_events,
+                    if not suppress_monitor:
+                        drain_token, should_warn_overflow = (
+                            self._queue_monitor_events_unlocked(
+                                reservation.request,
+                                pending_monitor_events,
+                            )
                         )
-                    )
         self._emit_continuation_diagnostics(pending_diagnostics)
-        self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
+        if not suppress_monitor:
+            self._dispatch_queued_monitor_events(
+                drain_token,
+                should_warn_overflow,
+            )
 
     def commit_volatile_reservation(self, reservation: object) -> None:
         """Publish a lifecycle-local marker for a process-local queue push."""
@@ -2564,6 +2731,7 @@ class BackendDupeFilter:
         drain_token: _MonitorFenceToken | None = None
         should_warn_overflow = False
         should_warn_marker_overflow = False
+        suppress_monitor = self._monitor_telemetry_suppressed()
         with self._admit_operation("commit", reservation=reservation) as operation:
             if operation is None:
                 return
@@ -2572,21 +2740,29 @@ class BackendDupeFilter:
                 if fingerprint in self._volatile_fingerprints:
                     self._volatile_fingerprints.move_to_end(fingerprint)
                 else:
-                    if (
-                        len(self._volatile_fingerprints)
-                        >= self._volatile_fingerprint_limit
-                    ):
-                        self._volatile_fingerprints.popitem(last=False)
+                    limit = self._volatile_fingerprint_limit
+                    if limit <= 0:
                         if not self._volatile_fingerprint_overflow_warned:
                             self._volatile_fingerprint_overflow_warned = True
                             should_warn_marker_overflow = True
-                    self._volatile_fingerprints[fingerprint] = None
+                    else:
+                        if len(self._volatile_fingerprints) >= limit:
+                            if self._volatile_fingerprints:
+                                self._volatile_fingerprints.popitem(last=False)
+                            if not self._volatile_fingerprint_overflow_warned:
+                                self._volatile_fingerprint_overflow_warned = True
+                                should_warn_marker_overflow = True
+                        self._volatile_fingerprints[fingerprint] = None
                 self._discard_reservation(reservation)
-                drain_token, should_warn_overflow = self._queue_monitor_events_unlocked(
-                    reservation.request,
-                    [("on_dedup_miss", (reservation.fingerprint_text,))],
-                )
-        self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
+                if not suppress_monitor:
+                    drain_token, should_warn_overflow = (
+                        self._queue_monitor_events_unlocked(
+                            reservation.request,
+                            [("on_dedup_miss", (reservation.fingerprint_text,))],
+                        )
+                    )
+        if not suppress_monitor:
+            self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
         if should_warn_marker_overflow:
             try:
                 logger.warning(
@@ -2603,16 +2779,21 @@ class BackendDupeFilter:
             raise TypeError("invalid duplicate-filter reservation receipt")
         drain_token: _MonitorFenceToken | None = None
         should_warn_overflow = False
+        suppress_monitor = self._monitor_telemetry_suppressed()
         with self._admit_operation("rollback", reservation=reservation) as operation:
             if operation is None:
                 return
             with self._lifecycle_condition:
                 self._discard_reservation(reservation)
-                drain_token, should_warn_overflow = self._queue_monitor_events_unlocked(
-                    reservation.request,
-                    [("on_dedup_miss", (reservation.fingerprint_text,))],
-                )
-        self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
+                if not suppress_monitor:
+                    drain_token, should_warn_overflow = (
+                        self._queue_monitor_events_unlocked(
+                            reservation.request,
+                            [("on_dedup_miss", (reservation.fingerprint_text,))],
+                        )
+                    )
+        if not suppress_monitor:
+            self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
 
     def rollback_reservation_intent(self, owner: object) -> None:
         """Discard a receipt whose return handoff was interrupted.
@@ -2843,32 +3024,35 @@ class BackendDupeFilter:
         pending_diagnostics: list[_ContinuationDiagnostic] = []
         drain_token: _MonitorFenceToken | None = None
         should_warn_overflow = False
-        with self._lifecycle_condition:
-            if self._lifecycle_state in {_CLOSED}:
-                raise RuntimeError("dupefilter is closing or closed")
-            reservation = self._legacy_reservation_for_request_locked(
-                request,
-                thread_id=get_ident(),
-                handoff_only=True,
-            )
-            if reservation is None and request in self._legacy_retired_requests:
-                # This Request has an old-generation receipt that was cancelled by
-                # a transition.  Do not reinterpret the late forget as compensation
-                # for a replacement-generation pending marker.
-                return
-            if reservation is None:
+        suppress_monitor = self._monitor_telemetry_suppressed()
+        selected_reservation: _LegacyReservation | None = None
+        try:
+            with self._lifecycle_condition:
+                if self._lifecycle_state in {_CLOSED}:
+                    raise RuntimeError("dupefilter is closing or closed")
                 reservation = self._legacy_reservation_for_request_locked(
                     request,
-                    pending_only=True,
+                    thread_id=get_ident(),
+                    handoff_only=True,
                 )
-            if reservation is None or reservation.epoch != self._reservation_epoch:
-                # A receipt from a retired epoch is intentionally a no-op. In
-                # particular, never remove a same-fingerprint marker from the new
-                # generation on behalf of a late scheduler compensation.
-                return
-            reservation.settling = True
+                if reservation is None and request in self._legacy_retired_requests:
+                    # This Request has an old-generation receipt that was cancelled by
+                    # a transition.  Do not reinterpret the late forget as compensation
+                    # for a replacement-generation pending marker.
+                    return
+                if reservation is None:
+                    reservation = self._legacy_reservation_for_request_locked(
+                        request,
+                        pending_only=True,
+                    )
+                if reservation is None or reservation.epoch != self._reservation_epoch:
+                    # A receipt from a retired epoch is intentionally a no-op. In
+                    # particular, never remove a same-fingerprint marker from the new
+                    # generation on behalf of a late scheduler compensation.
+                    return
+                selected_reservation = reservation
+                reservation.settling = True
 
-        try:
             with self._admit_operation("forget", reservation=reservation) as operation:
                 if operation is None:
                     return
@@ -2903,23 +3087,26 @@ class BackendDupeFilter:
                         )
                     with self._lifecycle_condition:
                         self._remove_legacy_reservation_locked(reservation)
-                        drain_token, should_warn_overflow = (
-                            self._queue_monitor_events_unlocked(
-                                request,
-                                pending_monitor_events,
+                        if not suppress_monitor:
+                            drain_token, should_warn_overflow = (
+                                self._queue_monitor_events_unlocked(
+                                    request,
+                                    pending_monitor_events,
+                                )
                             )
-                        )
         finally:
             # A control interruption during admission (or inside the settlement
             # path before the receipt was removed) must not leave the selected
             # receipt permanently skipped as ``settling``; otherwise the marker
             # would remain unreachable to a retry of ``forget``.
-            with self._lifecycle_condition:
-                if reservation.settling:
-                    reservation.settling = False
-                    self._lifecycle_condition.notify_all()
+            if selected_reservation is not None:
+                with self._lifecycle_condition:
+                    if selected_reservation.settling:
+                        selected_reservation.settling = False
+                        self._lifecycle_condition.notify_all()
         self._emit_continuation_diagnostics(pending_diagnostics)
-        self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
+        if not suppress_monitor:
+            self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
 
     def _reserve_retry_allowance_slot(self, owner: object) -> bool:
         """Reserve bounded recovery capacity owned by ``owner`` before adding."""
@@ -3210,3 +3397,14 @@ class BackendDupeFilter:
         if self._fingerprinter is not None:
             return self._fingerprinter.fingerprint(request).hex()
         return request_fingerprint(request)
+
+
+_MONITOR_TELEMETRY_HOOKS = (
+    "_drain_monitor_events",
+    "_queue_monitor_events_unlocked",
+    "_dispatch_queued_monitor_events",
+    "_warn_monitor_overflow",
+)
+_DEFAULT_MONITOR_TELEMETRY_HOOKS: dict[str, object] = {
+    name: getattr(BackendDupeFilter, name) for name in _MONITOR_TELEMETRY_HOOKS
+}

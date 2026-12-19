@@ -24,7 +24,10 @@ import math
 from collections.abc import Iterator
 from threading import RLock
 
-from scrapy_extension.dupefilter.filters.base import MembershipFilter
+from scrapy_extension.dupefilter.filters.base import (
+    MembershipFilter,
+    _safe_type_name,
+)
 
 _MAX_HASHES = 64
 _HASH_DOMAIN = b"scrapy-extension:bloom:v1\x00"
@@ -72,18 +75,17 @@ class BloomMembershipFilter(MembershipFilter):
                 inside (0, 1), or the resulting vector exceeds the 128 MiB budget.
         """
         if type(capacity) is not int:
-            raise TypeError(
-                f"capacity must be a positive integer, got {type(capacity).__name__}"
-            )
+            type_name = _safe_type_name(capacity)
+            del capacity
+            raise TypeError(f"capacity must be a positive integer, got {type_name}")
         if capacity <= 0:
-            raise ValueError(
-                "capacity must be a positive integer, got "
-                f"{_format_int_value(capacity)}"
-            )
+            rendered = _format_int_value(capacity)
+            del capacity
+            raise ValueError(f"capacity must be a positive integer, got {rendered}")
         if type(error_rate) is not float:
-            raise TypeError(
-                f"error_rate must be a float, got {type(error_rate).__name__}"
-            )
+            type_name = _safe_type_name(error_rate)
+            del error_rate
+            raise TypeError(f"error_rate must be a float, got {type_name}")
         if not math.isfinite(error_rate) or not 0.0 < error_rate < 1.0:
             raise ValueError(
                 f"error_rate must be a finite float in the open interval (0, 1), "

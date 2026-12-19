@@ -14,7 +14,10 @@ from collections import OrderedDict
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
 
-from scrapy_extension.dupefilter.filters.base import MembershipFilter
+from scrapy_extension.dupefilter.filters.base import (
+    MembershipFilter,
+    _safe_type_name,
+)
 
 if TYPE_CHECKING:
     from scrapy_extension.monitor import Monitor
@@ -85,14 +88,16 @@ class MemoryMembershipFilter(MembershipFilter):
             ValueError: If maxsize is a non-positive integer.
         """
         if maxsize is not None and type(maxsize) is not int:
+            type_name = _safe_type_name(maxsize)
+            del maxsize
             raise TypeError(
-                "maxsize must be a positive integer or None, "
-                f"got {type(maxsize).__name__}"
+                f"maxsize must be a positive integer or None, got {type_name}"
             )
         if maxsize is not None and maxsize <= 0:
+            rendered = _format_int_value(maxsize)
+            del maxsize
             raise ValueError(
-                "maxsize must be a positive integer or None, got "
-                f"{_format_int_value(maxsize)}"
+                f"maxsize must be a positive integer or None, got {rendered}"
             )
         self._maxsize = maxsize
         self._data: OrderedDict[bytes, None] = OrderedDict()

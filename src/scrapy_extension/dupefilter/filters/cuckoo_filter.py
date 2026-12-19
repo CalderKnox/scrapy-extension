@@ -17,7 +17,11 @@ import random
 from threading import RLock
 from typing import NoReturn
 
-from scrapy_extension.dupefilter.filters.base import FilterFull, MembershipFilter
+from scrapy_extension.dupefilter.filters.base import (
+    FilterFull,
+    MembershipFilter,
+    _safe_type_name,
+)
 
 _SHA256_DIGEST_BYTES = hashlib.sha256().digest_size
 _INDEX_DOMAIN = b"scrapy-extension:cuckoo-index:v1\x00"
@@ -91,18 +95,17 @@ class CuckooMembershipFilter(MembershipFilter):
                 the estimated table exceeds the 128 MiB memory budget.
         """
         if type(capacity) is not int:
-            raise TypeError(
-                f"capacity must be a positive integer, got {type(capacity).__name__}"
-            )
+            type_name = _safe_type_name(capacity)
+            del capacity
+            raise TypeError(f"capacity must be a positive integer, got {type_name}")
         if capacity <= 0:
-            raise ValueError(
-                "capacity must be a positive integer, got "
-                f"{_format_int_value(capacity)}"
-            )
+            rendered = _format_int_value(capacity)
+            del capacity
+            raise ValueError(f"capacity must be a positive integer, got {rendered}")
         if type(error_rate) is not float:
-            raise TypeError(
-                f"error_rate must be a float, got {type(error_rate).__name__}"
-            )
+            type_name = _safe_type_name(error_rate)
+            del error_rate
+            raise TypeError(f"error_rate must be a float, got {type_name}")
         if not math.isfinite(error_rate) or not 0.0 < error_rate < 1.0:
             raise ValueError(
                 "error_rate must be finite and in the open interval (0, 1), "

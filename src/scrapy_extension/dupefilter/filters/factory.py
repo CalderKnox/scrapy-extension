@@ -14,7 +14,11 @@ from enum import Enum
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 
-from scrapy_extension.dupefilter.filters.base import MembershipFilter
+from scrapy_extension.dupefilter.filters.base import (
+    MembershipFilter,
+    _safe_class_name,
+    _safe_type_name,
+)
 from scrapy_extension.dupefilter.filters.bloom_filter import BloomMembershipFilter
 from scrapy_extension.dupefilter.filters.cuckoo_filter import CuckooMembershipFilter
 from scrapy_extension.dupefilter.filters.memory_filter import (
@@ -40,13 +44,16 @@ _warned_lock = Lock()
 
 def _safe_strategy_value_repr(value: object) -> str:
     """Render a rejected lookup value without invoking hostile methods."""
-    if type(value) is str:
-        if len(value) > 128 or _looks_sensitive_text(value):
+    value_type = type(value)
+    if value_type is str:
+        text = cast(str, value)
+        if len(text) > 128 or _looks_sensitive_text(text):
             return "<redacted>"
-        return repr(value)
-    if type(value) is int:
-        return str(value) if value.bit_length() <= 128 else "<large integer>"
-    if type(value) in {bool, float, type(None)}:
+        return repr(text)
+    if value_type is int:
+        number = cast(int, value)
+        return str(number) if number.bit_length() <= 128 else "<large integer>"
+    if value_type is bool or value_type is float or value_type is type(None):
         return repr(value)
     return "<redacted>"
 
@@ -55,8 +62,8 @@ def _invalid_dedupe_strategy_message(cls: Any, value: object) -> str:
     """Build the stable invalid-value diagnostic for DedupeStrategy lookups."""
     valid = ", ".join(repr(member.value) for member in cls)
     return (
-        f"{_safe_strategy_value_repr(value)} is not a valid {cls.__name__}. "
-        f"Valid: {valid}."
+        f"{_safe_strategy_value_repr(value)} is not a valid "
+        f"{_safe_class_name(cls)}. Valid: {valid}."
     )
 
 
@@ -77,7 +84,9 @@ class DedupeStrategy(str, Enum):
 
     @classmethod
     def _missing_(cls, value: object) -> DedupeStrategy:
-        raise ValueError(_invalid_dedupe_strategy_message(cls, value))
+        message = _invalid_dedupe_strategy_message(cls, value)
+        value = None
+        raise ValueError(message)
 
 
 def _safe_dedupe_strategy_new(cls: Any, value: object) -> DedupeStrategy:
@@ -94,7 +103,9 @@ def _safe_dedupe_strategy_new(cls: Any, value: object) -> DedupeStrategy:
         member = cls._value2member_map_.get(value)
         if member is not None:
             return cast(DedupeStrategy, member)
-    raise ValueError(_invalid_dedupe_strategy_message(cls, value))
+    message = _invalid_dedupe_strategy_message(cls, value)
+    value = None
+    raise ValueError(message)
 
 
 DedupeStrategy.__new__ = _safe_dedupe_strategy_new  # type: ignore[method-assign]
@@ -185,11 +196,13 @@ def build_membership_filter(
         TypeError: If ``strict`` is not a bool.
     """
     if type(strategy) is not DedupeStrategy:
-        raise ConfigurationError(
-            f"Unknown dedup strategy: {_safe_strategy_value_repr(strategy)}"
-        )
+        strategy_message = _safe_strategy_value_repr(strategy)
+        strategy = None  # type: ignore[assignment]
+        raise ConfigurationError(f"Unknown dedup strategy: {strategy_message}")
     if type(strict) is not bool:
-        raise TypeError(f"strict must be a bool, got {type(strict).__name__}")
+        type_name = _safe_type_name(strict)
+        del strict
+        raise TypeError(f"strict must be a bool, got {type_name}")
     if strict and strategy in _PER_PROCESS_STRATEGIES:
         raise ConfigurationError(
             f"Dedup strategy {strategy.value!r} is per-process — its state is not "
