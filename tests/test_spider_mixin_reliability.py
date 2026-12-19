@@ -401,6 +401,30 @@ def test_get_queue_forwards_cross_spider_setting(
     spider.close_backend()
 
 
+def test_lifecycle_async_waits_use_configured_reactor_io_timeout(
+    mocker, monkeypatch
+) -> None:
+    spider = _spider_with_manager(mocker)
+    crawler = mocker.MagicMock()
+    crawler.settings = Settings({"SCRAPY_REACTOR_IO_TIMEOUT": 2.5})
+    spider.crawler = crawler
+    worker: Deferred[None] = Deferred()
+    public: Deferred[None] = Deferred()
+    ordered = mocker.MagicMock(return_value=(worker, public))
+    monkeypatch.setattr(spider_module, "reactor_is_running", lambda: True)
+    monkeypatch.setattr(spider_module, "defer_to_thread_ordered", ordered)
+
+    assert spider._on_spider_opened(spider) is public
+    assert ordered.call_args.kwargs["timeout"] == 2.5
+
+
+def test_configured_reactor_io_timeout_defaults_without_real_settings(mocker) -> None:
+    spider = _spider_with_manager(mocker)
+    assert spider._configured_reactor_io_timeout() == DEFAULT_REACTOR_IO_TIMEOUT_S
+    spider.crawler = mocker.MagicMock()
+    assert spider._configured_reactor_io_timeout() == DEFAULT_REACTOR_IO_TIMEOUT_S
+
+
 @pytest.mark.parametrize("timeout", [1.25, None])
 def test_get_queue_forwards_reactor_io_timeout(
     mocker,

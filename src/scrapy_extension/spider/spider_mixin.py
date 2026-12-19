@@ -1050,7 +1050,7 @@ class BackendSpiderMixin(Spider):
                 # the bounded signal view expires first.
                 operation, public = defer_to_thread_ordered(
                     manager.connect,
-                    timeout=DEFAULT_REACTOR_IO_TIMEOUT_S,
+                    timeout=self._configured_reactor_io_timeout(),
                     operation="backend manager connect",
                 )
                 self._track_async_operation_locked(
@@ -1158,6 +1158,24 @@ class BackendSpiderMixin(Spider):
         if crawler is None:
             return None
         return getattr(crawler, "settings", None)
+
+    def _configured_reactor_io_timeout(self) -> float:
+        """Return the crawler's validated reactor IO wait budget or default."""
+        from scrapy.settings import Settings
+
+        from scrapy_extension.utils._config import parse_float_setting
+        from scrapy_extension.utils.reactor import MAX_REACTOR_IO_TIMEOUT_S
+
+        settings = self._crawler_settings()
+        if not isinstance(settings, Settings):
+            return DEFAULT_REACTOR_IO_TIMEOUT_S
+        return parse_float_setting(
+            settings.get("SCRAPY_REACTOR_IO_TIMEOUT", DEFAULT_REACTOR_IO_TIMEOUT_S),
+            "SCRAPY_REACTOR_IO_TIMEOUT",
+            minimum=0.0,
+            minimum_exclusive=True,
+            maximum=MAX_REACTOR_IO_TIMEOUT_S,
+        )
 
     def _component_settings(self) -> Any:
         """Return the same settings surface used by standard component factories.
@@ -2548,7 +2566,7 @@ class BackendSpiderMixin(Spider):
         composite: Deferred[Any] = Deferred()
         public = bounded_deferred(
             composite,
-            timeout=DEFAULT_REACTOR_IO_TIMEOUT_S,
+            timeout=self._configured_reactor_io_timeout(),
             operation="spider backend construction close",
         )
         with self._lifecycle_lock:
@@ -2888,7 +2906,7 @@ class BackendSpiderMixin(Spider):
                         try:
                             operation, bounded_close = authoritative_close(
                                 "spider-mixin-close",
-                                timeout=DEFAULT_REACTOR_IO_TIMEOUT_S,
+                                timeout=self._configured_reactor_io_timeout(),
                             )
                         except BaseException as exc:
                             # Adapter construction is extension code too. Keep its
@@ -3354,10 +3372,10 @@ class BackendSpiderMixin(Spider):
                         timeout_value = getattr(
                             scheduler,
                             "_reactor_io_timeout",
-                            DEFAULT_REACTOR_IO_TIMEOUT_S,
+                            None,
                         )
                         if not isinstance(timeout_value, (int, float)):
-                            timeout_value = DEFAULT_REACTOR_IO_TIMEOUT_S
+                            timeout_value = self._configured_reactor_io_timeout()
                         public_result = (
                             bounded_deferred(
                                 composite,
@@ -3576,7 +3594,7 @@ class BackendSpiderMixin(Spider):
                 public_result = (
                     bounded_deferred(
                         authoritative_result,
-                        timeout=DEFAULT_REACTOR_IO_TIMEOUT_S,
+                        timeout=self._configured_reactor_io_timeout(),
                         operation="spider backend close",
                     )
                     if reactor_is_running()
