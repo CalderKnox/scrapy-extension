@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 DEFAULT_STEAL_TIMEOUT: float = 0.05
 #: Hard cap on peer fan-out (every pop/depth query performs per-peer RPCs).
 MAX_STEAL_PEERS: int = 256
+#: Hard cap on iterated ``peer_ids`` entries so an unbounded duplicate stream
+#: cannot spin forever while deduplicating into a bounded peer set.
+_MAX_STEAL_PEER_INPUT: int = MAX_STEAL_PEERS * 4
 
 
 class WorkStealingQueueStrategy(QueueStrategy):
@@ -145,8 +148,14 @@ class WorkStealingQueueStrategy(QueueStrategy):
             ) from None
         normalized_peers: list[str] = []
         seen_peers = {self._worker_id}
+        examined_peers = 0
         try:
             for peer in peer_iterator:
+                examined_peers += 1
+                if examined_peers > _MAX_STEAL_PEER_INPUT:
+                    raise ValueError(
+                        f"peer_ids must contain at most {MAX_STEAL_PEERS} peers"
+                    )
                 if type(peer) is not str or not peer:
                     raise ValueError(
                         "peer_ids must contain only non-empty strings, "
@@ -221,6 +230,32 @@ class WorkStealingQueueStrategy(QueueStrategy):
             return 0.0
         return max(0.0, deadline - time.monotonic())
 
+    def _acquire_steal_lock(self, deadline: float | None) -> bool:
+        """Acquire the steal cursor lock without overshooting ``deadline``.
+
+        A contending caller still waits for a non-blocking ``timeout=0`` pop
+        (preserving serialized steal scans), while a timed pop waits at most
+        its remaining caller budget.  An uncontended acquisition takes the
+        fast non-blocking path so the caller-supplied timeout reaches the
+        blocking own-queue fallback unchanged.
+        """
+        if self._steal_lock.acquire(blocking=False):
+            return True
+        if deadline is None:
+            self._steal_lock.acquire()
+            return True
+        remaining = self._remaining_timeout(deadline)
+        if remaining <= 0:
+            return False
+        try:
+            return self._steal_lock.acquire(timeout=remaining)
+        except OverflowError:
+            # Platform lock waits cannot represent enormous finite timeouts;
+            # the requested wait is effectively indefinite, matching the
+            # blocking fallback's own timeout contract.
+            self._steal_lock.acquire()
+            return True
+
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Report that each worker queue is backed by durable queue storage."""
         del delay, source
@@ -288,8 +323,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
 
         # 2. Round-robin steal from peers.
         n_peers = len(self._peer_ids)
-        if n_peers:
-            with self._steal_lock:
+        if n_peers and self._acquire_steal_lock(deadline):
+            try:
                 for i in range(n_peers):
                     idx = (self._steal_idx + i) % n_peers
                     peer = self._peer_ids[idx]
@@ -301,6 +336,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                         # round starts at the next peer (fair round-robin).
                         self._steal_idx = (idx + 1) % n_peers
                         return item
+            finally:
+                self._steal_lock.release()
             # All peers empty — fall through.
 
         # 3. Blocking fallback on own queue honoring caller's wait contract.
@@ -315,12 +352,12 @@ class WorkStealingQueueStrategy(QueueStrategy):
             item = qb.pop(own, 0.0)
             if item is not None:
                 return item
-            if n_peers:
+            if n_peers and self._acquire_steal_lock(deadline):
                 # Keep the rescan on the same round-robin rotation as the
                 # steal phase: starting at ``_steal_idx`` and advancing past the
                 # stolen peer prevents a peer that arrives during the blocking
                 # wait from being favored over the rotation cursor on every pop.
-                with self._steal_lock:
+                try:
                     for i in range(n_peers):
                         idx = (self._steal_idx + i) % n_peers
                         peer = self._peer_ids[idx]
@@ -328,6 +365,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                         if candidate is not None:
                             self._steal_idx = (idx + 1) % n_peers
                             return candidate
+                finally:
+                    self._steal_lock.release()
         return None
 
     def pop_with_ack(
@@ -347,8 +386,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
         if data is not None or token is not None:
             return (data, token)
         n_peers = len(self._peer_ids)
-        if n_peers:
-            with self._steal_lock:
+        if n_peers and self._acquire_steal_lock(deadline):
+            try:
                 for i in range(n_peers):
                     idx = (self._steal_idx + i) % n_peers
                     peer = self._peer_ids[idx]
@@ -362,6 +401,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                     if data is not None or token is not None:
                         self._steal_idx = (idx + 1) % n_peers
                         return (data, token)
+            finally:
+                self._steal_lock.release()
         remaining = self._remaining_timeout(deadline)
         if remaining > 0:
             data, token = self._pop_backend_instance_with_ack(qb, own, remaining)
@@ -373,8 +414,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
             data, token = self._pop_backend_instance_with_ack(qb, own, 0.0)
             if data is not None or token is not None:
                 return (data, token)
-            if n_peers:
-                with self._steal_lock:
+            if n_peers and self._acquire_steal_lock(deadline):
+                try:
                     for i in range(n_peers):
                         idx = (self._steal_idx + i) % n_peers
                         peer = self._peer_ids[idx]
@@ -386,6 +427,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                         if pdata is not None or ptoken is not None:
                             self._steal_idx = (idx + 1) % n_peers
                             return (pdata, ptoken)
+                finally:
+                    self._steal_lock.release()
         return (None, None)
 
     def queue_len(self, queue_name: str) -> int:

@@ -148,6 +148,41 @@ class ThrottleQueueStrategy(QueueStrategy):
             )
         return normalized
 
+    def _acquire_gate(
+        self,
+        deadline: float | None,
+        timeout: float,
+    ) -> float | None:
+        """Acquire the rate gate, bounding a timed caller's lock wait.
+
+        Returns the backend pop timeout to use, or ``None`` when the caller's
+        wait budget expired before the gate could be acquired. An uncontended
+        acquisition preserves the exact caller-supplied timeout for the
+        backend; a contended timed pop receives only its remaining budget.
+        """
+        if self._gate_lock.acquire(blocking=False):
+            return timeout
+        if deadline is None:
+            self._gate_lock.acquire()
+            return timeout
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            return None
+        try:
+            acquired = self._gate_lock.acquire(timeout=remaining)
+        except OverflowError:
+            # Platform lock waits cannot represent enormous finite timeouts;
+            # treat the requested wait as the blocking timeout it represents.
+            self._gate_lock.acquire()
+            return timeout
+        if not acquired:
+            return None
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            self._gate_lock.release()
+            return None
+        return remaining
+
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Report that throttling affects pops, never backend push durability."""
         del delay, source
@@ -199,7 +234,11 @@ class ThrottleQueueStrategy(QueueStrategy):
         timeout = normalize_queue_timeout(timeout)
         if self._min_interval == 0:
             return self._connection_manager.get_queue_backend().pop(queue_name, timeout)
-        with self._gate_lock:
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        backend_timeout = self._acquire_gate(deadline, timeout)
+        if backend_timeout is None:
+            return None
+        try:
             now = self._clock_value()
             if (
                 self._last_pop is not None
@@ -207,7 +246,7 @@ class ThrottleQueueStrategy(QueueStrategy):
             ):
                 return None
             backend = self._connection_manager.get_queue_backend()
-            item = backend.pop(queue_name, timeout)
+            item = backend.pop(queue_name, backend_timeout)
             if item is not None:
                 try:
                     succeeded_at = self._clock_value()
@@ -217,6 +256,8 @@ class ThrottleQueueStrategy(QueueStrategy):
                     succeeded_at = now
                 self._last_pop = succeeded_at
             return item
+        finally:
+            self._gate_lock.release()
 
     def pop_with_ack(
         self, queue_name: str, timeout: float = 0.0
@@ -233,23 +274,29 @@ class ThrottleQueueStrategy(QueueStrategy):
         timeout = normalize_queue_timeout(timeout)
         if self._min_interval == 0:
             return self._pop_backend_with_ack(queue_name, timeout)
-        with self._gate_lock:
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        backend_timeout = self._acquire_gate(deadline, timeout)
+        if backend_timeout is None:
+            return (None, None)
+        try:
             now = self._clock_value()
             if (
                 self._last_pop is not None
                 and (now - self._last_pop) < self._min_interval
             ):
                 return (None, None)
-            data, token = self._pop_backend_with_ack(queue_name, timeout)
-            if data is not None:
+            data, token = self._pop_backend_with_ack(queue_name, backend_timeout)
+            if data is not None or token is not None:
                 try:
                     succeeded_at = self._clock_value()
                 except Exception:
-                    # The backend already delivered the item; a clock failure
-                    # here must not turn that delivery into silent data loss.
+                    # The backend already delivered the item/tombstone; a clock
+                    # failure here must not turn that delivery into silent loss.
                     succeeded_at = now
                 self._last_pop = succeeded_at
             return data, token
+        finally:
+            self._gate_lock.release()
 
     def queue_len(self, queue_name: str) -> int:
         """Return the backend queue length.
