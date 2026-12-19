@@ -499,16 +499,33 @@ def test_rocketmq_hostile_payload_extraction_leaves_no_legacy_state(
 def test_pulsar_subscribe_returning_none_retires_pump_and_recovers(
     mocker: Any,
 ) -> None:
+    subscribe_started = threading.Event()
+    release_subscribe = threading.Event()
+    subscribe_calls = 0
+
+    def subscribe(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal subscribe_calls
+        subscribe_calls += 1
+        if subscribe_calls == 1:
+            subscribe_started.set()
+            assert release_subscribe.wait(5.0)
+            return None
+        return consumer
+
     consumer = MagicMock(name="pulsar-consumer")
     consumer.receive.side_effect = pulsar_module.pulsar.Timeout("empty")
     client = MagicMock(name="pulsar-client")
-    client.subscribe.side_effect = [None, consumer]
+    client.subscribe.side_effect = subscribe
     mocker.patch.object(pulsar_module.pulsar, "Client", return_value=client)
     backend = PulsarBackend(PulsarSettings())
     backend.connect()
     try:
+        # The first non-blocking poll starts a pump whose subscribe call is
+        # still in flight, so it deterministically returns None before failure.
         assert backend.pop("jobs", timeout=0) is None
+        assert subscribe_started.wait(5.0)
         first_pump = backend._receive_pumps["scrapy-jobs"]
+        release_subscribe.set()
         assert _wait_until(lambda: first_pump.failed)
 
         with pytest.raises(QueueError):
