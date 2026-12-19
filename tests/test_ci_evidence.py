@@ -141,6 +141,32 @@ class EvidenceTests(unittest.TestCase):
                 assert str(coverage) in result.stderr
                 assert "Traceback" not in result.stderr
 
+    def test_missing_or_invalid_benchmark_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            coverage = root / "coverage.json"
+            coverage.write_text(json.dumps(COVERAGE), encoding="utf-8")
+            missing, invalid = root / "missing.json", root / "invalid.json"
+            invalid.write_text("{", encoding="utf-8")
+            for benchmark in (missing, invalid):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--coverage",
+                        str(coverage),
+                        "--benchmark",
+                        str(benchmark),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode != 0
+                assert str(benchmark) in result.stderr
+                assert "benchmark" in result.stderr
+                assert "Traceback" not in result.stderr
+
 
 if __name__ == "__main__":
     unittest.main()

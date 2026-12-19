@@ -22,19 +22,26 @@ def _read_toml(path: Path) -> dict[str, Any]:
         return tomllib.load(stream)
 
 
-def _locked_versions(lock_path: Path) -> dict[str, str]:
+def _locked_versions(lock_path: Path) -> dict[str, set[str]]:
     lock = _read_toml(lock_path)
-    return {
-        package["name"].lower(): package["version"]
-        for package in lock["package"]
-        if "version" in package
-    }
+    versions: dict[str, set[str]] = {}
+    for package in lock["package"]:
+        if not isinstance(package, dict):
+            raise WaiverPolicyError("uv.lock package entries must be tables")
+        if "version" not in package:
+            continue
+        name = package["name"]
+        version = package["version"]
+        if not isinstance(name, str) or not isinstance(version, str):
+            raise WaiverPolicyError("uv.lock package name and version must be strings")
+        versions.setdefault(name.lower(), set()).add(version)
+    return versions
 
 
 def validate_waivers(root: Path, *, today: date) -> list[str]:
     """Return approved advisory IDs after validating policy, lock, and fixture."""
     policy = _read_toml(root / ".github" / "audit-waivers.toml")
-    if policy.get("version") != 1:
+    if type(policy.get("version")) is not int or policy["version"] != 1:
         raise WaiverPolicyError("unsupported audit-waiver policy version")
 
     waivers = policy.get("waivers")
@@ -42,8 +49,16 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
         raise WaiverPolicyError("at least one documented waiver is required")
 
     locked_versions = _locked_versions(root / "uv.lock")
+    root_resolved = root.resolve()
+    fixtures_root = (root / ".github" / "audit-fixtures").resolve()
+    if not fixtures_root.is_relative_to(root_resolved):
+        raise WaiverPolicyError(
+            "audit-fixtures directory must stay inside the repository root"
+        )
     approved: list[str] = []
     for waiver in waivers:
+        if not isinstance(waiver, dict):
+            raise WaiverPolicyError("each waiver must be a TOML table")
         required = {
             "advisory",
             "package",
@@ -59,32 +74,61 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
             raise WaiverPolicyError(f"waiver is missing fields: {sorted(missing)}")
 
         advisory = waiver["advisory"]
-        package = waiver["package"].lower()
+        package = waiver["package"]
         owner = waiver["owner"]
         rationale = waiver["rationale"]
         expires = waiver["expires"]
-        if not isinstance(advisory, str) or not advisory:
+        evidence_fixture = waiver["evidence-fixture"]
+        if not isinstance(advisory, str) or not advisory.strip():
             raise WaiverPolicyError("waiver advisory must be non-empty")
+        advisory = advisory.strip()
         if advisory in approved:
             raise WaiverPolicyError(f"duplicate waiver for {advisory}")
-        if not isinstance(owner, str) or not owner.startswith("@"):
+        if not isinstance(package, str) or not package.strip():
+            raise WaiverPolicyError(f"{advisory} package must be a non-empty string")
+        package = package.strip().lower()
+        if (
+            not isinstance(owner, str)
+            or not owner.startswith("@")
+            or len(owner) < 2
+            or any(character.isspace() for character in owner)
+        ):
             raise WaiverPolicyError(f"{advisory} must have an accountable @owner")
-        if not isinstance(rationale, str) or len(rationale) < 40:
+        if not isinstance(rationale, str) or len(rationale.strip()) < 40:
             raise WaiverPolicyError(f"{advisory} rationale is not substantive")
-        if not isinstance(expires, date):
+        if type(expires) is not date:
             raise WaiverPolicyError(f"{advisory} expiry must be a TOML date")
         if today >= expires:
             raise WaiverPolicyError(
                 f"{advisory} expired on {expires.isoformat()}; remove it or renew "
                 "with fresh evidence in a new atomic commit"
             )
+        for field in ("affected-range", "waived-lock-range"):
+            if not isinstance(waiver[field], str) or not waiver[field].strip():
+                raise WaiverPolicyError(
+                    f"{advisory} {field} must be a non-empty string"
+                )
+        if not isinstance(evidence_fixture, str) or not evidence_fixture.strip():
+            raise WaiverPolicyError(
+                f"{advisory} evidence-fixture must be a non-empty string"
+            )
 
-        locked = locked_versions.get(package)
-        if locked is None:
+        locked_candidates = locked_versions.get(package)
+        if not locked_candidates:
             raise WaiverPolicyError(f"{package} is absent from uv.lock")
+        if len(locked_candidates) != 1:
+            raise WaiverPolicyError(
+                f"{package} has multiple locked versions "
+                f"({', '.join(sorted(locked_candidates))})"
+            )
+        locked = next(iter(locked_candidates))
         locked_version = Version(locked)
         affected = SpecifierSet(waiver["affected-range"])
+        if not affected:
+            raise WaiverPolicyError(f"{advisory} affected-range must not be empty")
         waived_lock = SpecifierSet(waiver["waived-lock-range"])
+        if not waived_lock:
+            raise WaiverPolicyError(f"{advisory} waived-lock-range must not be empty")
         if locked_version in affected:
             raise WaiverPolicyError(
                 f"locked {package} {locked} is in the documented affected range"
@@ -94,8 +138,14 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
                 f"locked {package} {locked} left waiver range {waived_lock}"
             )
 
-        fixture_path = root / waiver["evidence-fixture"]
+        fixture_path = (root / evidence_fixture).resolve()
+        if not fixture_path.is_relative_to(fixtures_root):
+            raise WaiverPolicyError(
+                f"{advisory} evidence-fixture must stay inside .github/audit-fixtures"
+            )
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        if not isinstance(fixture, dict):
+            raise WaiverPolicyError(f"{advisory} locked fixture must be a JSON object")
         expected = {
             "advisory": advisory,
             "package": package,
@@ -121,7 +171,7 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     try:
         approved = validate_waivers(root, today=date.today())
-    except (KeyError, OSError, ValueError, json.JSONDecodeError) as error:
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         print(f"audit waiver policy failed: {error}", file=sys.stderr)
         return 1
 

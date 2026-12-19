@@ -33,6 +33,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
@@ -99,6 +101,55 @@ jobs:
           fi
           test "$wheel_version" = "$declared"
           test "$sdist_version" = "$declared"
+      - name: Verify wheel and source artifact manifests
+        shell: bash
+        # Run the release gate's own content guard instead of trusting the CI
+        # run that preceded the tag. The forbidden regex and required entries
+        # must stay identical to the matching ci.yml step; a test pins that.
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+          forbidden='(^|/)(\.claude(-flow)?/|\.codegraph/|\.cursor/|\.omc/|\.sisyphus/|\.swarm/|\.coverage($|\.)|\.benchmarks/|\.cache/|\.env[^/]*|\.hypothesis/|\.mypy_cache/|\.nox/|\.packaging-canary|\.pyre/|\.pytest_cache/|\.pytype/|\.ruff_cache/|\.scrapy/|\.secrets/|\.tox/|\.venv[^/]*/|__pycache__/|credentials/|env/|ENV/|generated-canary|htmlcov/|reports/|secrets/|venv/)|(^|/)[^/]*\.egg-info(/|$)|(^|/)docs/_build/|coverage\.(json|xml)$|\.(db|log|sqlite|sqlite3)(-|$)|\.(pem|key|crt|cer|p12|pfx|jks|keystore)$|\.(mcp\.json|DS_Store|rvf|rvf\.lock)$|(^|/)local[_-]settings\.|(^|/)docs/(08-archive|superpowers)/|\.(pyc|pyo|pyd|so)$'
+          for artifact in "${wheels[0]}" "${sdists[0]}"; do
+            if [[ "$artifact" == *.whl ]]; then
+              contents=$(unzip -Z1 "$artifact")
+            else
+              contents=$(tar -tzf "$artifact")
+            fi
+            if grep -Ei --quiet "$forbidden" <<<"$contents"; then
+              printf 'Forbidden file in %s:\n' "$artifact" >&2
+              grep -Ei "$forbidden" <<<"$contents" >&2
+              exit 1
+            fi
+          done
+          sdist_contents=$(tar -tzf "${sdists[0]}" | sed 's|^[^/]*/||')
+          for required in \
+            LICENSE \
+            README.md \
+            conftest.py \
+            uv.lock \
+            .github/audit-waivers.toml \
+            .github/audit-fixtures/PYSEC-2017-83.json \
+            .github/workflows/ci.yml \
+            .github/workflows/codeql.yml \
+            examples/README.md \
+            examples/scrapy.cfg \
+            tests/test_packaging_contract.py \
+            tools/check_audit_waiver.py; do
+            grep -Fqx "$required" <<<"$sdist_contents"
+          done
+          wheel_contents=$(unzip -Z1 "${wheels[0]}")
+          grep -Fqx 'scrapy_extension/py.typed' <<<"$wheel_contents"
+          grep -Eq '^scrapy_extension-[^/]+\.dist-info/METADATA$' <<<"$wheel_contents"
+          grep -Eq '^scrapy_extension-[^/]+\.dist-info/licenses/LICENSE$' <<<"$wheel_contents"
+          if grep -Eq '(^|/)(tests|examples|docs|conftest\.py|uv\.lock)(/|$)' <<<"$wheel_contents"; then
+            echo "Wheel contains source-only test or documentation files" >&2
+            exit 1
+          fi
       - name: Verify reproducible checksums and assert attestation subjects
         shell: bash
         run: |
@@ -243,9 +294,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         # `--verify-tag` only proves the tag exists on the remote. A release
-        # must also carry a commit whose CI actually passed, so require at
-        # least one completed successful CI run for this exact SHA and no
-        # completed non-successful one, and record every run it used.
+        # must also carry a commit whose post-merge CI actually passed, so
+        # require at least one completed successful CI run for this exact SHA
+        # from a `push` event (CI only pushes on main) and no completed
+        # non-successful one, and record every run it used. A pull_request or
+        # merge-ref run is not release evidence for the commit: the tag could
+        # name an unmerged branch commit that only ever saw PR CI.
         run: |
           set -euo pipefail
           runs=$(gh run list \
@@ -253,23 +307,25 @@ jobs:
             --commit "$GITHUB_SHA" \
             --workflow ci.yml \
             --limit 20 \
-            --json headSha,status,conclusion,url)
+            --json headSha,status,conclusion,event,url)
           completed=$(printf '%s' "$runs" | jq -c --arg sha "$GITHUB_SHA" \
             '[.[] | select(.headSha == $sha) | select(.status == "completed")]')
-          green=$(printf '%s' "$completed" | jq -r '[.[] | select(.conclusion == "success")] | length')
-          red=$(printf '%s' "$completed" | jq -r '[.[] | select(.conclusion != "success")] | length')
+          green=$(printf '%s' "$completed" | jq -r \
+            '[.[] | select(.event == "push" and .conclusion == "success")] | length')
+          red=$(printf '%s' "$completed" | jq -r \
+            '[.[] | select(.event == "push" and .conclusion != "success")] | length')
           {
             printf '### CI evidence for %s\n\n' "$GITHUB_SHA"
             printf '%s' "$completed" | jq -r \
-              'if length == 0 then "- no completed CI run for this commit" else .[] | "- \\(.conclusion): \\(.url)" end'
+              'if length == 0 then "- no completed CI run for this commit" else .[] | "- \\(.event) \\(.conclusion): \\(.url)" end'
             printf '\n'
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "$green" -lt 1 || "$red" -ne 0 ]]; then
-            printf 'Refusing to release %s: %s successful CI run(s), %s non-successful CI run(s).\n' \
+            printf 'Refusing to release %s: %s successful push CI run(s), %s non-successful CI run(s).\n' \
               "$GITHUB_SHA" "$green" "$red" >&2
             exit 1
           fi
-          printf 'CI for %s: %s successful run(s), no non-successful run.\n' \
+          printf 'CI for %s: %s successful push run(s), no non-successful run.\n' \
             "$GITHUB_SHA" "$green"
       - name: Require the tag to still point at this commit
         env:

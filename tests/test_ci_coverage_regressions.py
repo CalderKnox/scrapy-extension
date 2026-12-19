@@ -135,6 +135,7 @@ def test_ci_uploads_audit_report_even_when_the_scan_fails() -> None:
     assert upload_step["with"] == {
         "name": "audit-report",
         "path": "audit-report.txt",
+        "retention-days": 14,
     }
 
 
@@ -251,10 +252,12 @@ def test_ci_gates_statement_and_branch_coverage_independently() -> None:
     run = coverage_step["run"]
 
     assert "--cov-report=json:coverage.json" in run
-    assert 'totals["covered_lines"] / totals["num_statements"]' in run
-    assert 'totals["covered_branches"] / totals["num_branches"]' in run
-    assert "statement_floor = 95.0" in run
-    assert "branch_floor = 91.0" in run
+    assert "statement_floor = 95\n" in run
+    assert "branch_floor = 91\n" in run
+    assert "covered_lines * 100 >= num_statements * statement_floor" in run
+    assert "covered_branches * 100 >= num_branches * branch_floor" in run
+    assert "statement_rate" not in run
+    assert "branch_rate" not in run
 
     with (repository_root / "pyproject.toml").open("rb") as stream:
         pyproject = tomllib.load(stream)
@@ -287,6 +290,31 @@ def test_pytest_addopts_keep_socket_and_strict_contract() -> None:
         "--force-enable-socket",
     ):
         assert not any(option.startswith(reopening_flag) for option in addopts)
+
+
+def test_format_contract_covers_tools_and_matches_ci() -> None:
+    """Format verification must cover every first-party Python tree, including tools."""
+    repository_root = Path(__file__).resolve().parents[1]
+    with (repository_root / "pyproject.toml").open("rb") as stream:
+        pyproject = tomllib.load(stream)
+    tasks = pyproject["tool"]["poe"]["tasks"]
+    format_check = tasks["format-check"]
+    format_fix = tasks["format-fix"]
+
+    assert "tools" in format_check.split()
+    assert format_fix == format_check.replace(" --check", "")
+
+    workflow = yaml.safe_load(
+        (repository_root / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    ruff_format_step = next(
+        step
+        for step in workflow["jobs"]["unit-tests"]["steps"]
+        if step.get("name") == "Ruff format"
+    )
+    assert ruff_format_step["run"] == f"uv run --no-sync {format_check}"
 
 
 def test_ci_artifact_smoke_installs_all_extras_and_root_exports() -> None:

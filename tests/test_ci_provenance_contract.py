@@ -279,7 +279,8 @@ def test_lifecycle_confirm_requires_provenance_or_the_documented_fork_skip() -> 
     )
     assert step["env"]["PROVENANCE"] == "${{ needs.provenance-verify.result }}"
     # The provenance skip is decided by repository identity, not by owner
-    # alone, so it cannot inherit the security-scan rule's blind spot.
+    # alone, so it matches the security-scan skip rule and cannot misread a
+    # fork parked under the same owner as the base repository.
     provenance_fork = step["env"]["PROVENANCE_FORK"]
     assert "head.repo.owner.login != github.repository_owner" in provenance_fork
     assert "head.repo.full_name != github.repository" in provenance_fork
@@ -403,9 +404,10 @@ def test_release_workflow_refuses_a_tag_that_disagrees_with_the_version() -> Non
 def test_release_workflow_requires_a_green_ci_run_for_the_tagged_commit() -> None:
     """``--verify-tag`` proves the tag exists; it does not prove CI passed.
 
-    A release must be cut from a commit whose CI actually succeeded, so the
-    release job queries the CI runs for `$GITHUB_SHA` and fails unless at least
-    one completed run succeeded and no completed run failed.
+    A release must be cut from a commit whose post-merge CI actually succeeded,
+    so the release job queries the CI runs for `$GITHUB_SHA` and fails unless at
+    least one completed run from a `push` event succeeded and no completed run
+    failed. A pull_request/merge-ref run cannot satisfy the gate.
     """
     release = _load("release.yml")["jobs"]["release"]
     run = _job_runs(release)
@@ -413,8 +415,11 @@ def test_release_workflow_requires_a_green_ci_run_for_the_tagged_commit() -> Non
     assert "gh run list" in run
     assert '--commit "$GITHUB_SHA"' in run
     assert "--workflow ci.yml" in run
+    assert "--json headSha,status,conclusion,event,url" in run
     assert "select(.headSha == $sha)" in run
     assert 'select(.status == "completed")' in run
+    assert 'select(.event == "push" and .conclusion == "success")' in run
+    assert 'select(.conclusion != "success")' in run
     assert '[[ "$green" -lt 1 || "$red" -ne 0 ]]' in run
 
     # The gate must run before the release object exists.

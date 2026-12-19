@@ -80,10 +80,11 @@ all = [
 ]
 
 [dependency-groups]
-# dev is the minimal local environment: lint/type-check tooling plus the task
-# runner. Test and audit are separate groups; the default sync includes test,
-# while audit remains opt-in (deptry has no free-threaded wheel). The test
-# group remains self-contained for an extracted sdist.
+# dev is the minimal local environment: lint/type-check tooling, packaging for
+# the audit-waiver checker, and the task runner. Test and audit are separate
+# groups; the default sync includes test, while audit remains opt-in (deptry
+# has no free-threaded wheel). The test group remains self-contained for an
+# extracted sdist.
 dev = [
     { include-group = "lint" },
     "packaging>=26.0,<27",
@@ -184,7 +185,14 @@ source-exclude = [
     # release even when a maintainer builds from a dirty checkout.
     "**/.claude/**",
     "**/.claude-flow/**",
+    "**/.codegraph/**",
+    "**/.cursor/**",
+    "**/.mcp.json",
     "**/.omc/**",
+    "**/.sisyphus/**",
+    "**/.swarm/**",
+    "**/*.rvf",
+    "**/*.rvf.lock",
     "**/.env*",
     "**/.secrets/**",
     "**/credentials/**",
@@ -205,6 +213,9 @@ source-exclude = [
     # own ~/.cache path, so **/.cache/** would exclude the wheel payload itself.
     "./.cache/**",
     "**/.hypothesis/**",
+    "**/.mypy_cache/**",
+    "**/.pyre/**",
+    "**/.pytype/**",
     "**/.pytest_cache/**",
     "**/.ruff_cache/**",
     "**/__pycache__/**",
@@ -212,7 +223,21 @@ source-exclude = [
     "**/coverage.xml",
     "**/htmlcov/**",
     "**/reports/**",
+    # Local virtual environments can be created inside included trees (for
+    # example examples/.venv); never ship an interpreter's site-packages.
+    "**/.venv*/**",
+    "**/venv/**",
+    "**/.tox/**",
+    "**/.nox/**",
+    "**/env/**",
+    "**/ENV/**",
     # Local runtime state and generated packaging canaries.
+    "**/.scrapy/**",
+    "**/*.egg-info/**",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.pyd",
+    "**/*.so",
     "**/*.db",
     "**/*.db-*",
     "**/*.log",
@@ -228,6 +253,9 @@ source-exclude = [
     # Historical working notes and archived audits are useful in Git but are
     # not user-facing package documentation.
     "docs/08-archive/**",
+    "docs/superpowers/**",
+    # Sphinx build output under the included documentation tree.
+    "docs/_build/**",
 ]
 
 [tool.poe]
@@ -244,8 +272,8 @@ tasks.test = [
 
 # Verification tasks never edit the worktree. Use the explicit *-fix tasks to
 # apply mechanical changes locally.
-tasks.format-check = "ruff format --check src tests conftest.py"
-tasks.format-fix = "ruff format src tests conftest.py"
+tasks.format-check = "ruff format --check src tests tools conftest.py"
+tasks.format-fix = "ruff format src tests tools conftest.py"
 tasks.lint-check = "ruff check"
 tasks.lint-fix = "ruff check --fix --unsafe-fixes"
 tasks.type-check = "pyrefly check src"
@@ -258,16 +286,16 @@ tasks.audit = { shell = "uv run --isolated --only-group audit deptry ." }
 tasks.format = ["format-check"]
 tasks.lint = ["lint-check"]
 
-tasks.test-py311 = { shell = "uv run --python 3.11 --group test pytest" }
-tasks.test-py312 = { shell = "uv run --python 3.12 --group test pytest" }
-tasks.test-py313 = { shell = "uv run --python 3.13 --group test pytest" }
-tasks.test-py314 = { shell = "uv run --python 3.14 --group test pytest" }
+tasks.test-py311 = { shell = "uv run --python 3.11 --locked --group test pytest" }
+tasks.test-py312 = { shell = "uv run --python 3.12 --locked --group test pytest" }
+tasks.test-py313 = { shell = "uv run --python 3.13 --locked --group test pytest" }
+tasks.test-py314 = { shell = "uv run --python 3.14 --locked --group test pytest" }
 # lxml re-enables the GIL, so this checks 3.14t compatibility rather than
 # free-threaded concurrency (R81).
-tasks.test-py314t = { shell = "uv run --python 3.14t --group test pytest" }
+tasks.test-py314t = { shell = "uv run --python 3.14t --locked --group test pytest" }
 
 tasks.clean = { shell = """
-	rm -rf .pytest_cache htmlcov .coverage coverage.xml .ruff_cache .benchmarks reports
+	rm -rf .pytest_cache .hypothesis htmlcov .coverage .coverage.* coverage.xml coverage.json benchmark-smoke.json audit-report.txt dist .artifact-build-* .artifact-hashes-* .venv-package-smoke-* .ruff_cache .benchmarks reports
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
 """ }
@@ -380,11 +408,6 @@ title = "Coverage Report"
 [tool.bandit]
 exclude_dirs = ["tests"]
 skips = ["B101"]  # 跳过assert检查（pytest使用大量assert）
-
-[tool.pytest-watcher]
-now = true
-patterns = ["*.py", "*.toml"]
-ignore_patterns = ["*.pyc", "__pycache__/*", "reports/*"]
 
 [tool.pyrefly]
 # Migrated from mypy --strict (U8, the py.typed public promise).

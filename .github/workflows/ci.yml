@@ -30,6 +30,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Check documentation structure
         shell: bash
         run: |
@@ -106,6 +108,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
@@ -130,7 +134,7 @@ jobs:
         run: uv run --no-sync ruff check
       - name: Ruff format
         if: matrix.python-version == '3.11'
-        run: uv run --no-sync ruff format --check src tests conftest.py
+        run: uv run --no-sync ruff format --check src tests tools conftest.py
       - name: Pyrefly
         if: matrix.python-version == '3.11'
         run: uv run --no-sync pyrefly check src
@@ -201,15 +205,32 @@ jobs:
             --benchmark-json=benchmark-smoke.json -q
           uv run --no-sync python - <<'PY'
           import json
+          import math
           from pathlib import Path
 
           benchmarks = json.loads(
               Path("benchmark-smoke.json").read_text(encoding="utf-8")
           )["benchmarks"]
+          assert isinstance(benchmarks, list), (
+              f"benchmark results must be a list, got {type(benchmarks).__name__}"
+          )
           assert len(benchmarks) == 5, (
               f"expected 5 benchmark results, got {len(benchmarks)}"
           )
-          assert all(result["stats"]["rounds"] > 0 for result in benchmarks)
+          # Mirror tools/evaluate_ci_evidence.py exactly so the smoke gate and
+          # the lifecycle evaluator cannot disagree on malformed timing data.
+          for index, result in enumerate(benchmarks, 1):
+              stats = result["stats"]
+              rounds = stats["rounds"]
+              mean = stats["mean"]
+              assert type(rounds) is int and rounds > 0, (
+                  f"benchmark result {index} stats.rounds must be a positive integer"
+              )
+              assert (
+                  type(mean) in (int, float)
+                  and mean >= 0
+                  and not (isinstance(mean, float) and not math.isfinite(mean))
+              ), f"benchmark result {index} stats.mean must be finite and nonnegative"
           PY
       - name: Build package artifacts from a clean tracked archive twice
         if: matrix.python-version == '3.11'
@@ -241,7 +262,7 @@ jobs:
           sdists=(dist/*.tar.gz)
           test "${#wheels[@]}" -eq 1
           test "${#sdists[@]}" -eq 1
-          forbidden='(^|/)(\.claude(-flow)?/|\.coverage($|\.)|\.benchmarks/|\.cache/|\.env[^/]*|\.hypothesis/|\.packaging-canary|\.pytest_cache/|\.ruff_cache/|\.secrets/|__pycache__/|credentials/|generated-canary|htmlcov/|reports/|secrets/)|\.(db|log|sqlite|sqlite3)(-|$)|\.(pem|key|crt|cer|p12|pfx|jks|keystore)$|(^|/)local[_-]settings\.|(^|/)docs/08-archive/'
+          forbidden='(^|/)(\.claude(-flow)?/|\.codegraph/|\.cursor/|\.omc/|\.sisyphus/|\.swarm/|\.coverage($|\.)|\.benchmarks/|\.cache/|\.env[^/]*|\.hypothesis/|\.mypy_cache/|\.nox/|\.packaging-canary|\.pyre/|\.pytest_cache/|\.pytype/|\.ruff_cache/|\.scrapy/|\.secrets/|\.tox/|\.venv[^/]*/|__pycache__/|credentials/|env/|ENV/|generated-canary|htmlcov/|reports/|secrets/|venv/)|(^|/)[^/]*\.egg-info(/|$)|(^|/)docs/_build/|coverage\.(json|xml)$|\.(db|log|sqlite|sqlite3)(-|$)|\.(pem|key|crt|cer|p12|pfx|jks|keystore)$|\.(mcp\.json|DS_Store|rvf|rvf\.lock)$|(^|/)local[_-]settings\.|(^|/)docs/(08-archive|superpowers)/|\.(pyc|pyo|pyd|so)$'
           for artifact in "${wheels[0]}" "${sdists[0]}"; do
             if [[ "$artifact" == *.whl ]]; then
               contents=$(unzip -Z1 "$artifact")
@@ -256,6 +277,8 @@ jobs:
           done
           sdist_contents=$(tar -tzf "${sdists[0]}" | sed 's|^[^/]*/||')
           for required in \
+            LICENSE \
+            README.md \
             conftest.py \
             uv.lock \
             .github/audit-waivers.toml \
@@ -303,11 +326,14 @@ jobs:
         # `4 / Confirm` treat that skip as the documented fork outcome. The
         # head repository must match on BOTH owner and name — a fork parked
         # under the same owner is still a fork and still gets no token.
+        # Dependabot PRs are likewise treated as fork-originated by GitHub
+        # (read-only token, no id-token scope), so skip those too.
         if: >-
           matrix.python-version == '3.11'
           && (github.event_name != 'pull_request'
           || (github.event.pull_request.head.repo.owner.login == github.repository_owner
-          && github.event.pull_request.head.repo.full_name == github.repository))
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.event.pull_request.user.login != 'dependabot[bot]'))
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: dist/*
@@ -441,14 +467,51 @@ jobs:
           from pathlib import Path
 
           totals = json.loads(Path("coverage.json").read_text(encoding="utf-8"))["totals"]
-          statement_rate = 100 * totals["covered_lines"] / totals["num_statements"]
-          branch_rate = 100 * totals["covered_branches"] / totals["num_branches"]
-          statement_floor = 95.0
-          branch_floor = 91.0
-          print(f"statement coverage: {statement_rate:.2f}% (floor {statement_floor:.2f}%)")
-          print(f"branch coverage: {branch_rate:.2f}% (floor {branch_floor:.2f}%)")
-          assert statement_rate >= statement_floor, "statement coverage floor failed"
-          assert branch_rate >= branch_floor, "branch coverage floor failed"
+          covered_lines = totals["covered_lines"]
+          num_statements = totals["num_statements"]
+          covered_branches = totals["covered_branches"]
+          num_branches = totals["num_branches"]
+          # Validate counts before applying floors, matching
+          # tools/evaluate_ci_evidence.py so 0/0 or malformed evidence cannot
+          # satisfy a percentage comparison by accident.
+          for name, value in (
+              ("covered_lines", covered_lines),
+              ("num_statements", num_statements),
+              ("covered_branches", covered_branches),
+              ("num_branches", num_branches),
+          ):
+              assert type(value) is int and value >= 0, (
+                  f"coverage totals.{name} must be a nonnegative integer"
+              )
+          for covered_name, covered, total_name, total in (
+              ("covered_lines", covered_lines, "num_statements", num_statements),
+              ("covered_branches", covered_branches, "num_branches", num_branches),
+          ):
+              assert total > 0, (
+                  f"coverage totals.{total_name} must be a positive integer"
+              )
+              assert covered <= total, (
+                  f"coverage totals.{covered_name} exceeds {total_name}"
+              )
+          statement_floor = 95
+          branch_floor = 91
+          print(
+              f"statement coverage: {covered_lines}/{num_statements} "
+              f"(required >= {statement_floor}%)"
+          )
+          print(
+              f"branch coverage: {covered_branches}/{num_branches} "
+              f"(required >= {branch_floor}%)"
+          )
+          # Integer cross-multiplication refuses to let binary floating-point
+          # rounding turn a just-below ratio (e.g. 94.9999999999999999%) into
+          # a passing 95.0%. This matches tools/evaluate_ci_evidence.py.
+          assert covered_lines * 100 >= num_statements * statement_floor, (
+              "statement coverage floor failed"
+          )
+          assert covered_branches * 100 >= num_branches * branch_floor, (
+              "branch coverage floor failed"
+          )
           PY
       - name: Unit tests (integration deselected)
         if: matrix.python-version != '3.11'
@@ -519,7 +582,7 @@ jobs:
         # with HTTP 400 ("Accept version must be either version 8 or 7, but
         # found 9"), so every request — including ping() — failed and the
         # integration suite couldn't connect. Keep server minor on par with
-        # the locked client (9.6.0).
+        # the locked client's major.minor line (9.6.x).
         image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
         env:
           discovery.type: single-node
@@ -573,6 +636,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
@@ -688,6 +753,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
@@ -696,6 +763,10 @@ jobs:
         run: python -m pip install uv==0.11.29
       - name: Sync dependencies (test group)
         run: uv sync --python 3.11 --locked --group test
+      - name: Verify project Python 3.11
+        run: >-
+          uv run --no-sync python -c
+          "import sys; assert sys.version_info[:2] == (3, 11), sys.version"
       - name: Serial seeded determinism gate
         env:
           SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP: "1"
@@ -712,9 +783,20 @@ jobs:
     timeout-minutes: 15
     # Skip the security scan on pull requests from forks to avoid
     # supply-chain confusion; the unit-tests job still validates deps.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login == github.repository_owner
+    # Require full repository identity (owner + name), matching the provenance
+    # and attestation rules: a fork parked under the same owner still gets no
+    # write-capable environment here. Dependabot pull requests are treated like
+    # forks by GitHub (read-only token, no OIDC), so they take the same skip;
+    # the 3.11 unit lane still runs the locked dependency audit.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.pull_request.head.repo.owner.login == github.repository_owner
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]')
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
@@ -722,7 +804,11 @@ jobs:
       - name: Install uv and pinned audit tooling
         run: python -m pip install uv==0.11.29
       - name: Sync locked security-scan environment
-        run: uv sync --locked --no-default-groups --group dev
+        run: uv sync --python 3.12 --locked --no-default-groups --group dev
+      - name: Verify project Python 3.12
+        run: >-
+          uv run --no-sync python -c
+          "import sys; assert sys.version_info[:2] == (3, 12), sys.version"
       - name: Lock dependency graph and run audit
         run: |
           set -euo pipefail
@@ -736,21 +822,31 @@ jobs:
           uv audit --locked --ignore "$waiver_id"
       - name: Publish audit report
         if: always()
+        shell: bash
         run: |
           set -euo pipefail
-          # Output the audit summary for artifact retention
-          uv audit --locked > audit-report.txt 2>&1 || true
+          # Output the audit summary for artifact retention. Apply the same
+          # machine-checked waiver as the gating audit step when the policy
+          # still validates; otherwise keep the raw audit so failures are
+          # diagnosable. The audit's exit status is the gate step's job.
+          if waiver_id=$(uv run --no-sync python tools/check_audit_waiver.py 2>/dev/null); then
+            uv audit --locked --ignore "$waiver_id" > audit-report.txt 2>&1 || true
+          else
+            uv audit --locked > audit-report.txt 2>&1 || true
+          fi
       - name: Upload audit report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: audit-report
           path: audit-report.txt
+          retention-days: 14
 
   # Provenance gate — proves the attestation the build lane minted, instead of
   # only creating it. Skipped for fork pull requests for the same reason the
   # attestation itself is: their token cannot read this repository's
   # attestations, so the job must not fail on an artifact it may not verify.
+  # Dependabot PRs get the same read-only token/OIDC restriction and skip too.
   provenance-verify:
     name: "Verify · artifact provenance"
     needs: [docs, unit-tests]
@@ -759,7 +855,8 @@ jobs:
     if: >-
       github.event_name != 'pull_request'
       || (github.event.pull_request.head.repo.owner.login == github.repository_owner
-      && github.event.pull_request.head.repo.full_name == github.repository)
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]')
     permissions:
       contents: read
       # Read-only: this job verifies attestations, it never mints them.
@@ -902,6 +999,8 @@ jobs:
           RESULT: ${{ needs.lifecycle-verify.result }}
         run: test "$RESULT" = success
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: ci-lifecycle-evidence
@@ -935,8 +1034,8 @@ jobs:
           PROVENANCE: ${{ needs.provenance-verify.result }}
           NIGHTLY: ${{ needs.nightly-serial-determinism.result }}
           EVENT: ${{ github.event_name }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.owner.login != github.repository_owner }}
-          PROVENANCE_FORK: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.owner.login != github.repository_owner || github.event.pull_request.head.repo.full_name != github.repository) }}
+          FORK: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.owner.login != github.repository_owner || github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]') }}
+          PROVENANCE_FORK: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.owner.login != github.repository_owner || github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -950,7 +1049,7 @@ jobs:
           fi
           if [[ "$FORK" == true ]]; then
             test "$SECURITY" = skipped
-            echo 'Fork PR: separate security scan and artifact provenance verification skipped; the unit lane still runs the dependency audit and has no attestation to verify.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Fork PR: separate security scan and artifact provenance verification skipped for fork and Dependabot pull requests; the unit lane still runs the dependency audit and has no attestation to verify.' >> "$GITHUB_STEP_SUMMARY"
           else
             test "$SECURITY" = success
           fi

@@ -27,6 +27,16 @@ _TRACE_BASELINE_KEY: pytest.StashKey[Callable[..., object] | None] = pytest.Stas
 _UNEXPECTED_SKIPS: list[tuple[str, str]] = []
 
 
+def _env_flag_enabled(name: str) -> bool:
+    """Return whether a documented ``=1`` opt-in environment flag is enabled.
+
+    Any other value (``0``, ``false``, empty) must leave the gate off: treating
+    truthy strings as enabled would silently start live-broker tests or fail
+    ordinary skip reports when CI exports a conventional ``=0``.
+    """
+    return os.environ.get(name) == "1"
+
+
 def _skip_reason(report: pytest.TestReport) -> str:
     """Return a stable reason string from pytest's skip report shape."""
     longrepr = report.longrepr
@@ -99,11 +109,22 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> 
     )
 
 
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Clear skip evidence so repeated in-process pytest runs start clean."""
+    del session
+    _UNEXPECTED_SKIPS.clear()
+
+
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     """Record skips that are not covered by an explicit test-tier contract."""
-    if not os.environ.get("SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP"):
+    if not _env_flag_enabled("SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP"):
         return
     if not report.skipped:
+        return
+    # An expected failure (``@pytest.mark.xfail``) is reported by pytest as a
+    # skipped report carrying ``wasxfail``. It is an explicit test expectation,
+    # not a silently hidden skip; strict XPASS remains an ordinary failure.
+    if getattr(report, "wasxfail", None) is not None:
         return
     reason = _skip_reason(report)
     if not _skip_is_allowed(report, reason):
@@ -113,12 +134,14 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Fail CI when a new unclassified skip makes a test run less meaningful."""
     del exitstatus
-    if not _UNEXPECTED_SKIPS:
+    unexpected_skips = list(_UNEXPECTED_SKIPS)
+    _UNEXPECTED_SKIPS.clear()
+    if not unexpected_skips:
         return
     terminal = session.config.pluginmanager.get_plugin("terminalreporter")
     if terminal is not None:
         terminal.write_sep("=", "unexpected skips")
-        for nodeid, reason in _UNEXPECTED_SKIPS:
+        for nodeid, reason in unexpected_skips:
             terminal.write_line(f"{nodeid}: {reason}")
         terminal.write_line(
             "Classify intentional skips as benchmark tests or integration tests; "
@@ -136,15 +159,20 @@ def pytest_collection_modifyitems(
         config: The pytest config object — used to read the opt-in flags.
         items: Collected test items; mutated in place to add skip markers.
     """
+    # Match the registered marker, not the ``keywords`` mapping: pytest adds
+    # every parent directory's basename as a keyword, so a directory named
+    # ``benchmark`` would otherwise silently skip unmarked tests inside it.
+    benchmark_items = [
+        item for item in items if item.get_closest_marker("benchmark") is not None
+    ]
     has_bench_plugin = config.pluginmanager.hasplugin("benchmark")
     if not has_bench_plugin:
         # pytest-benchmark not installed: skip all marked tests with a clear reason.
         skip_bench = pytest.mark.skip(
             reason="pytest-benchmark not installed; install with --with pytest-benchmark",
         )
-        for item in items:
-            if "benchmark" in item.keywords:
-                item.add_marker(skip_bench)
+        for item in benchmark_items:
+            item.add_marker(skip_bench)
     else:
         only = config.getoption("--benchmark-only", default=False)
         # ``--benchmark-enable`` exists only when the plugin is loaded; guard with getattr.
@@ -156,9 +184,8 @@ def pytest_collection_modifyitems(
                     "--benchmark-enable (run benchmarks alongside the suite)"
                 ),
             )
-            for item in items:
-                if "benchmark" in item.keywords:
-                    item.add_marker(skip_bench)
+            for item in benchmark_items:
+                item.add_marker(skip_bench)
 
     # R14-G: integration-tier gate. ``tests/integration/*`` e2e tests require a
     # real backend (Redis/Mongo/Kafka/RabbitMQ/ES/RocketMQ) and bit-rot silently
@@ -167,16 +194,26 @@ def pytest_collection_modifyitems(
     # keeps the tier discoverable. Skip unless ``SCRAPY_TEST_INTEGRATION=1`` is
     # set. Mirror the benchmark opt-in shape so the two slow tiers share a
     # consistent contract.
-    import os
-
-    integration_items = [item for item in items if "integration" in item.keywords]
+    #
+    # Match the explicit marker, not ``"integration" in item.keywords``: pytest
+    # adds the parent directory basename as a keyword, which would make every
+    # test placed under tests/integration (including pure helpers) skip unless
+    # the live-broker opt-in is set. Path/marker equivalence is contracted in
+    # tests/test_collection_gates.py.
+    integration_items = [
+        item for item in items if item.get_closest_marker("integration") is not None
+    ]
     # Live SDK calls and cold broker startup need more headroom than the
-    # socket-blocked default suite, while remaining bounded. The item marker
-    # explicitly overrides pytest-timeout's repository default.
+    # socket-blocked default suite, while remaining bounded. Apply the override
+    # only when the test did not bring its own timeout marker: an explicit
+    # module/class marker lives outside ``own_markers``, so unconditionally
+    # adding 120 would shadow it and silently shorten a deliberately slower
+    # integration test.
     for item in integration_items:
-        item.add_marker(pytest.mark.timeout(120))
+        if item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(120))
 
-    if not os.environ.get("SCRAPY_TEST_INTEGRATION"):
+    if not _env_flag_enabled("SCRAPY_TEST_INTEGRATION"):
         skip_integration = pytest.mark.skip(
             reason=(
                 "integration opt-in: set SCRAPY_TEST_INTEGRATION=1 (and the "
