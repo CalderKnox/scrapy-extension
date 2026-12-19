@@ -92,7 +92,8 @@ upgrading.
     so loopback seed addresses now require
     `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` (or TLS) for anonymous plaintext,
     matching the discovery-nonlocality rule already used for authenticated
-    connections; direct standalone loopback Redis is unchanged.
+    connections; direct standalone loopback Redis (and its deprecated
+    primary-only `master_slave` alias) is unchanged.
   - **Remote TLS verification can no longer be disabled anonymously.** Redis
     requires hostname checks, Elasticsearch requires certificate verification,
     and Pulsar requires certificate and hostname verification for non-loopback
