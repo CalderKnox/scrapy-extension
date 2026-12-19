@@ -369,7 +369,10 @@ class BatchedStorageStrategy(StorageStrategy):
         """Flush buffered items to their per-entry backends in insertion order.
 
         The exact backend from every ``store`` call travels with that entry through
-        explicit, threshold, age, close, and retry drains. No-op when empty.
+        explicit, threshold, age, close, and retry drains. An empty buffer skips
+        backend writes but still serializes through ``_flush_lock`` (bounded by
+        ``_FLUSH_LOCK_TIMEOUT_S``), so a wedged concurrent flush can still raise
+        :class:`StorageError`.
         """
         self._flush(raise_on_lock_timeout=True)
 
@@ -752,43 +755,6 @@ class BatchedStorageStrategy(StorageStrategy):
                 raise RuntimeError("batched storage in-flight accounting underflow")
             self._in_flight_count -= 1
 
-    def _requeue_tail(self, tail: list[_BufferedEntry]) -> int:
-        """Prepend an unattempted snapshot tail without changing entry identity."""
-        with self._lock:
-            # New items may have been appended between the snapshot and a failure —
-            # preserve them after the earlier snapshot tail.  ``tail`` contains the
-            # original entry tuples, so each carries its exact backend capability.
-            tail_size = len(tail)
-            if tail_size > self._in_flight_count:  # pragma: no cover - invariant guard
-                raise RuntimeError("batched storage in-flight accounting underflow")
-            previous_buffer = self._buffer
-            previous_oldest = self._oldest_ts
-            previous_in_flight = self._in_flight_count
-            new_buffer = list(tail)
-            new_buffer.extend(previous_buffer)
-            new_in_flight = previous_in_flight - tail_size
-            new_oldest = previous_oldest
-            if new_buffer:
-                # Re-enqueued tail's oldest is approximately now (per-item timestamps
-                # aren't tracked), giving retries a fresh conservative age budget. If
-                # concurrent stores populated ``_buffer`` while the flush was detached,
-                # preserve their earlier timestamp so the configured age bound is not
-                # extended by the duration of the failed flush.
-                new_oldest = (
-                    previous_oldest if previous_oldest is not None else time.monotonic()
-                )
-            try:
-                self._buffer = new_buffer
-                if new_buffer:
-                    self._oldest_ts = new_oldest
-                self._in_flight_count = new_in_flight
-            except BaseException:
-                self._restore_flush_state(
-                    previous_buffer, previous_oldest, previous_in_flight
-                )
-                raise
-            return len(new_buffer) + new_in_flight
-
     def _requeue_snapshot_tail(self, tail: list[_BufferedEntry]) -> int:
         """Return an unattempted snapshot tail to ``_buffer`` atomically.
 
@@ -841,11 +807,11 @@ class BatchedStorageStrategy(StorageStrategy):
         Lazy + atomic: the daemon thread is started on the first ``store`` after
         which a non-None ``max_buffer_age_s`` is configured. It runs until
         :meth:`close` sets ``_stop``. Pipelines are single-threaded per spider;
-        the flusher is the only background thread and serializes flushes via
-        ``_lock`` + ``_flush``.
+        the flusher is the only background thread and serializes flushes through
+        ``_flush_lock`` (``_lock`` guards buffer state only).
 
-        R-flusher-1: the guard + create + start are performed UNDER ``self._lock``
-        so concurrent stores (a documented-supported scenario — see module
+        The guard + create + start are performed UNDER ``self._lock`` so
+        concurrent stores (a documented-supported scenario — see module
         docstring) cannot each observe ``_flusher is None`` and each spawn a daemon
         flusher. The pre-fix guard checked ``_flusher is not None`` outside the lock
         (a TOCTOU); the first racer now holds the lock through Thread construction

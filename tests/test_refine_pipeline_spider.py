@@ -185,7 +185,7 @@ def test_consumer_queue_claim_release_retains_shared_active_claim(mocker):
     assert spider._consumer_queue_name == "shared-queue"
 
 
-def test_requeue_tail_preserves_concurrent_buffer_oldest_timestamp(mocker):
+def test_requeue_snapshot_tail_preserves_concurrent_buffer_oldest_timestamp(mocker):
     strategy = BatchedStorageStrategy(threshold=2)
     backend = mocker.Mock()
     with strategy._lock:
@@ -193,7 +193,7 @@ def test_requeue_tail_preserves_concurrent_buffer_oldest_timestamp(mocker):
         strategy._buffer.append((backend, "new", b"v", None))
         strategy._oldest_ts = 123.0
 
-    assert strategy._requeue_tail([(backend, "old", b"o", None)]) == 2
+    assert strategy._requeue_snapshot_tail([(backend, "old", b"o", None)]) == 2
     assert strategy._oldest_ts == 123.0
     assert [entry[1] for entry in strategy._buffer] == ["old", "new"]
     assert strategy._in_flight_count == 0

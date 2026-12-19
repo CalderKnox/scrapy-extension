@@ -285,7 +285,9 @@ def test_store_oldest_timestamp_publication_interrupt_rolls_back_admission(
 
 
 @pytest.mark.parametrize("attribute", ["_buffer", "_oldest_ts", "_in_flight_count"])
-def test_requeue_tail_publication_interrupt_rolls_back(attribute: str, mocker) -> None:
+def test_requeue_snapshot_tail_publication_interrupt_rolls_back(
+    attribute: str, mocker
+) -> None:
     backend = mocker.Mock()
     strategy = _FaultyPublicationStrategy(threshold=10)
     with strategy._lock:
@@ -296,7 +298,7 @@ def test_requeue_tail_publication_interrupt_rolls_back(attribute: str, mocker) -
     strategy.arm(attribute, interrupt)
 
     with pytest.raises(MemoryError) as raised:
-        strategy._requeue_tail([(backend, "old", b"o", None)])
+        strategy._requeue_snapshot_tail([(backend, "old", b"o", None)])
 
     assert raised.value is interrupt
     assert strategy._in_flight_count == 1
@@ -304,7 +306,7 @@ def test_requeue_tail_publication_interrupt_rolls_back(attribute: str, mocker) -
     assert [entry[1] for entry in strategy._buffer] == ["new"]
     assert strategy._oldest_ts == 123.0
 
-    strategy._requeue_tail([(backend, "old", b"o", None)])
+    strategy._requeue_snapshot_tail([(backend, "old", b"o", None)])
     assert strategy._in_flight_count == 0
     assert strategy.pending == 2
     assert [entry[1] for entry in strategy._buffer] == ["old", "new"]

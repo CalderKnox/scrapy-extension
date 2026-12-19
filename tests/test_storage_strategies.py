@@ -1221,17 +1221,17 @@ class TestBatchedStoragePartialFailure:
         assert strat.pending == 0
         assert strat._in_flight_count == 0
 
-    def test_empty_retry_tail_is_an_accounting_noop(self) -> None:
-        """An empty recovery tail cannot alter an active snapshot's accounting."""
+    def test_empty_retry_tail_clears_snapshot_accounting(self) -> None:
+        """An empty recovery tail reconciles the completed snapshot's count."""
         strat = BatchedStorageStrategy(threshold=2)
         with strat._lock:
             strat._in_flight_count = 1
 
-        assert strat._requeue_tail([]) == 1
+        assert strat._requeue_snapshot_tail([]) == 0
         assert strat._buffer == []
         assert strat._oldest_ts is None
-        assert strat.pending == 1
-        assert strat._in_flight_count == 1
+        assert strat.pending == 0
+        assert strat._in_flight_count == 0
 
     def test_backend_primary_survives_warning_and_depth_control_errors(
         self, mocker
