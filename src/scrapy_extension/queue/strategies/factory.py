@@ -10,7 +10,7 @@ from __future__ import annotations
 __all__ = ["QueueStrategyType", "build_queue_strategy"]
 
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.queue.strategies.base import QueueStrategy
@@ -60,7 +60,27 @@ class QueueStrategyType(str, Enum):
     @classmethod
     def _missing_(cls, value: object) -> QueueStrategyType:
         valid = ", ".join(repr(m.value) for m in cls)
-        raise ValueError(f"{value!r} is not a valid {cls.__name__}. Valid: {valid}.")
+        raise ValueError(f"value is not a valid {cls.__name__}. Valid: {valid}.")
+
+
+def _safe_queue_strategy_type_new(cls: Any, value: object) -> QueueStrategyType:
+    """Resolve exact value lookups without CPython Enum's ``value!r`` path."""
+    if type(value) is cls:
+        return cast(QueueStrategyType, value)
+    if type(value) is str:
+        member = cls._value2member_map_.get(value)
+        if member is not None:
+            return cast(QueueStrategyType, member)
+    value = None
+    raise ValueError(_invalid_queue_strategy_message(cls))
+
+
+def _invalid_queue_strategy_message(cls: Any) -> str:
+    valid = ", ".join(repr(m.value) for m in cls)
+    return f"value is not a valid {cls.__name__}. Valid: {valid}."
+
+
+QueueStrategyType.__new__ = _safe_queue_strategy_type_new  # type: ignore[method-assign]
 
 
 def build_queue_strategy(
@@ -152,5 +172,5 @@ def build_queue_strategy(
             full_policy=full_policy,  # type: ignore[arg-type]
         )
     raise ConfigurationError(
-        f"Unknown queue strategy: {strategy_type!r}"
+        f"Unknown queue strategy: <{type(strategy_type).__name__}>"
     )  # pragma: no cover

@@ -37,8 +37,19 @@ def _lifecycle_operation(result: _LifecycleContinuation) -> Deferred[Any] | None
         if result.bounded is not result.operation:
             # The outer lifecycle owns the public timeout view. Consume the
             # nested view we flatten so a late nested failure cannot be reported
-            # as an unhandled Deferred after the outer view has settled.
-            result.bounded.addErrback(lambda _failure: None)
+            # as an unhandled Deferred after the outer view has settled. A
+            # provider Deferred may reject the observer; that diagnostic is
+            # best-effort and must not abort the lifecycle flatten below.
+            def consume_nested(_failure: Any) -> None:
+                return None
+
+            try:
+                result.bounded.addErrback(consume_nested)
+            except BaseException:
+                try:
+                    result.bounded.addErrback(consume_nested)
+                except BaseException:
+                    pass
         return result.operation
     if isinstance(result, Deferred):
         return result
@@ -63,16 +74,30 @@ def _chain_lifecycle_result(
     chained: Deferred[Any] = Deferred()
 
     def settle_success(value: Any) -> Any:
-        chained.callback(value)
+        if not chained.called:
+            chained.callback(value)
         return value
 
     def settle_failure(failure: Any) -> None:
-        chained.errback(failure)
+        if not chained.called:
+            chained.errback(failure)
         return None
 
     def flatten(value: Any) -> None:
         source_failure = value if isinstance(value, TwistedFailure) else None
-        failure = preserve_failure() if callable(preserve_failure) else preserve_failure
+        try:
+            if callable(preserve_failure):
+                failure = preserve_failure()
+            else:
+                failure = preserve_failure
+        except BaseException as exc:
+            # Preserving the source failure has precedence when one is already
+            # authoritative. Otherwise retain the provider's preservation
+            # failure while still running the continuation so teardown is not
+            # skipped merely because the failure snapshot hook raised.
+            failure = (
+                source_failure if source_failure is not None else TwistedFailure(exc)
+            )
         if failure is None:
             failure = source_failure
         try:
@@ -103,14 +128,32 @@ def _chain_lifecycle_result(
             # branch so a public timeout cannot leave a second unhandled Failure.
             return None
 
-        operation.addCallbacks(operation_success, operation_failure)
+        try:
+            operation.addCallbacks(operation_success, operation_failure)
+        except BaseException as exc:
+            try:
+                operation.addCallbacks(operation_success, operation_failure)
+            except BaseException:
+                # Every observer registration was rejected. The operation's
+                # outcome is unobservable; settle the destination instead of
+                # leaving close callers waiting on a Deferred that can never
+                # publish.
+                settle_failure(failure if failure is not None else TwistedFailure(exc))
         return None
 
     # Close teardown must also run when an opening stage fails (including a
     # cancellation requested by close); the continuation decides which failure,
     # if any, remains authoritative. Returning None consumes the source branch;
     # ``chained`` retains the public result independently.
-    source.addBoth(flatten)
+    try:
+        source.addBoth(flatten)
+    except BaseException:
+        try:
+            source.addBoth(flatten)
+        except BaseException as retry_exc:
+            # The source cannot even report completion. Surface the observer
+            # rejection on the destination so shutdown remains bounded.
+            settle_failure(TwistedFailure(retry_exc))
     return chained
 
 

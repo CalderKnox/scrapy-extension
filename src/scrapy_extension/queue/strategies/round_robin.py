@@ -59,6 +59,10 @@ class RoundRobinQueueStrategy(QueueStrategy):
 
     def bind(self, queue_name: str) -> None:
         """Bind this in-process fairness state to one logical queue."""
+        if type(queue_name) is not str:
+            raise ValueError(
+                f"queue_name must be a string, got <{type(queue_name).__name__}>"
+            )
         self._bind_single_queue(queue_name)
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
@@ -84,13 +88,29 @@ class RoundRobinQueueStrategy(QueueStrategy):
             delay: Ignored.
             source: Source tag for round-robin fairness (default ``"default"``).
         """
-        self.bind(queue_name)
         del priority, delay
+        if type(source) is not str:
+            raise ValueError(f"source must be a string, got <{type(source).__name__}>")
+        self.bind(queue_name)
         with self._lock:
             dq = self._sources.get(source)
             if dq is None:
-                dq = deque()
-                self._sources[source] = dq
+                # Publish a new source only after the item is accepted by its
+                # deque, so a failed append cannot leak an empty source key
+                # that shifts the rotation cursor and violates the non-empty
+                # invariant.
+                new_source: deque[bytes] = deque()
+                new_source.append(item)
+                try:
+                    self._sources[source] = new_source
+                except BaseException:
+                    try:
+                        if self._sources.get(source) is new_source:
+                            del self._sources[source]
+                    except BaseException:
+                        pass
+                    raise
+                return
             dq.append(item)
 
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
@@ -202,19 +222,27 @@ class RoundRobinQueueStrategy(QueueStrategy):
 
             recovered: OrderedDict[str, deque[bytes]] = OrderedDict()
             seen_sources: set[str] = set()
+            validated_sources: list[tuple[str, list[object]]] = []
             for entry in data["sources"]:
                 if not isinstance(entry, dict):
                     raise ValueError("invalid round robin source")
                 source = entry.get("source")
                 raw_items = entry.get("items")
-                if not isinstance(source, str) or not isinstance(raw_items, list):
+                if type(source) is not str or not isinstance(raw_items, list):
                     raise ValueError("invalid round robin source")
                 if source in seen_sources:
                     raise ValueError("duplicate round robin source")
                 seen_sources.add(source)
-                items = deque(
-                    base64.b64decode(raw_item, validate=True) for raw_item in raw_items
-                )
+                validated_sources.append((source, raw_items))
+            # Decode only after every source entry has been structurally
+            # validated, so a malformed later entry fails before any item
+            # payloads are materialized.
+            for source, raw_items in validated_sources:
+                items: deque[bytes] = deque()
+                for raw_item in raw_items:
+                    if type(raw_item) is not str:
+                        raise ValueError("invalid round robin item")
+                    items.append(base64.b64decode(raw_item, validate=True))
                 if items:
                     recovered[source] = items
         except Exception:
@@ -225,7 +253,21 @@ class RoundRobinQueueStrategy(QueueStrategy):
         recovered_count = sum(len(items) for items in recovered.values())
         recovered_sources = len(recovered)
         with self._lock:
-            self._sources = recovered
+            previous_sources = self._sources
+            try:
+                # Publish the complete replacement atomically; roll back if a
+                # process-control signal or hostile assignment interrupts the
+                # publication so a failed restore cannot leak new state.
+                self._sources = recovered
+            except BaseException:
+                for attempt in range(3):
+                    try:
+                        self._sources = previous_sources
+                        break
+                    except BaseException:
+                        if attempt == 2:
+                            break
+                raise
         if recovered_sources:
             try:
                 logger.info(

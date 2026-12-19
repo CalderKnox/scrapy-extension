@@ -22,6 +22,7 @@ __all__ = ["BloomMembershipFilter"]
 import hashlib
 import math
 from collections.abc import Iterator
+from threading import RLock
 
 from scrapy_extension.dupefilter.filters.base import MembershipFilter
 
@@ -35,6 +36,13 @@ _MAX_FILTER_BYTES = 128 * 1024 * 1024
 
 class _BloomFilterAllocationError(ValueError):
     """The requested Bloom sizing exceeds the process-safe allocation budget."""
+
+
+def _format_int_value(value: int) -> str:
+    """Render an integer for a validation error without huge conversions."""
+    if value.bit_length() > 128:
+        return "<large integer>"
+    return str(value)
 
 
 class BloomMembershipFilter(MembershipFilter):
@@ -63,13 +71,16 @@ class BloomMembershipFilter(MembershipFilter):
             ValueError: If capacity is not positive, error_rate is not finite and
                 inside (0, 1), or the resulting vector exceeds the 128 MiB budget.
         """
-        if isinstance(capacity, bool) or not isinstance(capacity, int):
+        if type(capacity) is not int:
             raise TypeError(
                 f"capacity must be a positive integer, got {type(capacity).__name__}"
             )
         if capacity <= 0:
-            raise ValueError(f"capacity must be a positive integer, got {capacity}")
-        if isinstance(error_rate, bool) or not isinstance(error_rate, float):
+            raise ValueError(
+                "capacity must be a positive integer, got "
+                f"{_format_int_value(capacity)}"
+            )
+        if type(error_rate) is not float:
             raise TypeError(
                 f"error_rate must be a float, got {type(error_rate).__name__}"
             )
@@ -89,6 +100,7 @@ class BloomMembershipFilter(MembershipFilter):
         self._num_hashes = k
         self._bits = bytearray((m + 7) >> 3)
         self._count = 0
+        self._lock = RLock()
         # R14-D: store the configured item-capacity so :attr:`capacity` +
         # :attr:`saturation` mirror the cuckoo filter and let
         # ``BackendDupeFilter.request_seen`` emit the leading saturation signal
@@ -228,12 +240,14 @@ class BloomMembershipFilter(MembershipFilter):
         limit = _HASH_RANGE - (_HASH_RANGE % upper_bound)
         attempt = 0
         while True:
-            digest = hashlib.sha256(
-                _HASH_DOMAIN
-                + hash_index.to_bytes(1, "big")
-                + attempt.to_bytes(4, "big")
-                + item
-            ).digest()
+            # Incremental updates avoid copying a potentially large item for
+            # every hash position and rejection attempt.
+            hasher = hashlib.sha256()
+            hasher.update(_HASH_DOMAIN)
+            hasher.update(hash_index.to_bytes(1, "big"))
+            hasher.update(attempt.to_bytes(4, "big"))
+            hasher.update(item)
+            digest = hasher.digest()
             sample = int.from_bytes(digest, "big")
             if sample < limit:
                 return sample % upper_bound
@@ -275,17 +289,19 @@ class BloomMembershipFilter(MembershipFilter):
             True if at least one bit was previously unset (new), False if all
             k bits were already set (probably seen).
         """
-        bits = self._bits
-        already_present = True
-        for idx in self._indices(item):
-            byte_idx = idx >> 3
-            mask = 1 << (idx & 7)
-            if not (bits[byte_idx] & mask):
-                already_present = False
-                bits[byte_idx] |= mask
-        if not already_present:
-            self._count += 1
-        return not already_present
+        indices = tuple(self._indices(item))
+        with self._lock:
+            bits = self._bits
+            already_present = True
+            for idx in indices:
+                byte_idx = idx >> 3
+                mask = 1 << (idx & 7)
+                if not (bits[byte_idx] & mask):
+                    already_present = False
+                    bits[byte_idx] |= mask
+            if not already_present:
+                self._count += 1
+            return not already_present
 
     def __contains__(self, item: bytes) -> bool:
         """Check (probabilistic) membership.
@@ -296,11 +312,13 @@ class BloomMembershipFilter(MembershipFilter):
         Returns:
             True if all k bits are set (item probably present).
         """
-        bits = self._bits
-        for idx in self._indices(item):
-            if not (bits[idx >> 3] & (1 << (idx & 7))):
-                return False
-        return True
+        indices = tuple(self._indices(item))
+        with self._lock:
+            bits = self._bits
+            for idx in indices:
+                if not (bits[idx >> 3] & (1 << (idx & 7))):
+                    return False
+            return True
 
     def __len__(self) -> int:
         """Return the approximate number of recorded items.
@@ -308,9 +326,11 @@ class BloomMembershipFilter(MembershipFilter):
         Returns:
             Count of items that set at least one new bit.
         """
-        return self._count
+        with self._lock:
+            return self._count
 
     def clear(self) -> None:
         """Reset the filter to empty."""
-        self._bits = bytearray(len(self._bits))
-        self._count = 0
+        with self._lock:
+            self._bits = bytearray(len(self._bits))
+            self._count = 0

@@ -41,7 +41,18 @@ class SetMembershipFilter(MembershipFilter):
         Args:
             connection_manager: Connection manager providing the SetBackend.
             key: Name of the backend set holding fingerprints.
+
+        Raises:
+            TypeError: If ``connection_manager`` is ``None`` or ``key`` is not a
+                string.
+            ValueError: If ``key`` is empty.
         """
+        if connection_manager is None:
+            raise TypeError("connection_manager must not be None")
+        if type(key) is not str:
+            raise TypeError(f"key must be a string, got {type(key).__name__}")
+        if not key:
+            raise ValueError("key must be a non-empty string")
         self._connection_manager = connection_manager
         self.key = key
 

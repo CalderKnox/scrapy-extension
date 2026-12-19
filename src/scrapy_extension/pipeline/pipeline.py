@@ -249,6 +249,12 @@ class BackendPipeline:
         self._async_tail.callback(None)
         self._manager_released = False
         self._lifecycle_lock = threading.Lock()
+        # Serializes async item/close admission with their ``_async_tail``
+        # binding. Provider callbacks that a settled tail runs synchronously must
+        # never run under the non-reentrant ``_lifecycle_lock``; they may run
+        # under this separate ordering lock, which is reentrant only for the
+        # same-thread close continuation.
+        self._admission_order_lock = threading.RLock()
         self._store_condition = threading.Condition(self._lifecycle_lock)
         self._opened = False
         self._opened_spider: Spider | None = None
@@ -261,6 +267,14 @@ class BackendPipeline:
         self._pending_close_error: BaseException | None = None
         self._active_store_count = 0
         self._active_store_threads: dict[int, int] = {}
+        # Async item admissions are ordered on ``_async_tail``, so a close
+        # admitted after them may set ``_closing`` before their worker enters
+        # ``_process_item_sync``. Each admitted item carries one token until its
+        # worker starts (or its chain settles) so close waits for it instead of
+        # rejecting an item that was accepted before close.
+        self._pending_item_admissions: set[int] = set()
+        self._next_item_admission_token = 0
+        self._item_admission_context = threading.local()
         self._lifecycle_generation = 0
         self._opening_generation: int | None = None
         self._opening_owner_thread_id: int | None = None
@@ -268,39 +282,51 @@ class BackendPipeline:
         self._opening = False
         self._opening_operation: Deferred[None] | None = None
         self._opening_failure: TwistedFailure | None = None
-        if isinstance(self.storage_strategy, BatchedStorageStrategy):
-            attachment_failure: BaseException | None = None
-            try:
+        # Synchronous close admission bookkeeping. ``_sync_close_waiters`` counts
+        # close calls blocked on an in-progress synchronous open; the open path
+        # hands terminal close ownership to one of them instead of racing a
+        # second ``_close_locked()`` call once the opening fence clears.
+        self._sync_close_waiters = 0
+        self._sync_close_handoff_pending = False
+        strategy_setup_failure: BaseException | None = None
+        strategy_attached = False
+        try:
+            if isinstance(self.storage_strategy, BatchedStorageStrategy):
                 self.storage_strategy.attach_owner(self)
-            except BaseException as exc:
-                attachment_failure = exc
-            if attachment_failure is not None:
-                release_failed = False
-                if self._owns_connection_manager:
-                    try:
-                        from scrapy_extension.backends.connectors import (
-                            release_manager_acquire,
-                        )
-
-                        if self._connection_manager_lease is not None:
-                            release_manager_acquire(
-                                self._connection_manager_lease,
-                                exact=True,
-                            )
-                        else:
-                            release_manager_acquire(self.connection_manager)
-                    except BaseException:
-                        release_failed = True
-                if release_failed:
-                    _emit_diagnostic(
-                        logger.error,
-                        "Failed to release pipeline manager after strategy "
-                        "attachment failure",
+                strategy_attached = True
+            set_monitor = getattr(self.storage_strategy, "set_monitor", None)
+            if callable(set_monitor):
+                set_monitor(self._monitor)
+        except BaseException as exc:
+            strategy_setup_failure = exc
+        if strategy_setup_failure is not None:
+            cleanup_failed = False
+            if strategy_attached:
+                try:
+                    self.storage_strategy.close()
+                except BaseException:
+                    cleanup_failed = True
+            if self._owns_connection_manager:
+                try:
+                    from scrapy_extension.backends.connectors import (
+                        release_manager_acquire,
                     )
-                raise attachment_failure
-        set_monitor = getattr(self.storage_strategy, "set_monitor", None)
-        if callable(set_monitor):
-            set_monitor(self._monitor)
+
+                    if self._connection_manager_lease is not None:
+                        release_manager_acquire(
+                            self._connection_manager_lease,
+                            exact=True,
+                        )
+                    else:
+                        release_manager_acquire(self.connection_manager)
+                except BaseException:
+                    cleanup_failed = True
+            if cleanup_failed:
+                _emit_diagnostic(
+                    logger.error,
+                    "Failed to release pipeline manager after strategy setup failure",
+                )
+            raise strategy_setup_failure
 
     @property
     def serializer(self) -> JSONSerializer:
@@ -390,21 +416,29 @@ class BackendPipeline:
                     raise ConfigurationError(
                         str(exc),
                         setting_name="SCRAPY_STORAGE_STRATEGY",
-                        setting_value=storage_strategy_name,
-                    ) from exc
+                        setting_value=(
+                            storage_strategy_name
+                            if type(storage_strategy_name) is str
+                            else None
+                        ),
+                    ) from None
                 if exc.setting_name == "max_pending":
                     raise ConfigurationError(
                         str(exc),
                         setting_name="SCRAPY_STORAGE_BUFFER_MAX_PENDING",
                         setting_value=raw_max_pending,
-                    ) from exc
+                    ) from None
                 raise
-            except (TypeError, ValueError, OverflowError) as exc:
+            except (TypeError, ValueError, OverflowError):
                 raise ConfigurationError(
-                    f"Invalid SCRAPY_STORAGE_STRATEGY configuration: {exc}",
+                    "Invalid SCRAPY_STORAGE_STRATEGY configuration.",
                     setting_name="SCRAPY_STORAGE_STRATEGY",
-                    setting_value=storage_strategy_name,
-                ) from exc
+                    setting_value=(
+                        storage_strategy_name
+                        if type(storage_strategy_name) is str
+                        else None
+                    ),
+                ) from None
             raw_max_errors = settings.get("SCRAPY_PIPELINE_MAX_STORAGE_ERRORS")
             # The reliability-safe ceiling is the public default. An explicitly
             # stored None is the documented opt-in to best-effort loss; distinguish
@@ -451,11 +485,11 @@ class BackendPipeline:
                 maximum=MAX_REACTOR_IO_TIMEOUT_S,
             )
             key_prefix = settings.get("SCRAPY_PIPELINE_KEY_PREFIX", "items")
-            if not isinstance(key_prefix, str):
+            if type(key_prefix) is not str:
                 raise ConfigurationError(
-                    f"SCRAPY_PIPELINE_KEY_PREFIX must be a string, got {key_prefix!r}.",
+                    "SCRAPY_PIPELINE_KEY_PREFIX must be a string.",
                     setting_name="SCRAPY_PIPELINE_KEY_PREFIX",
-                    setting_value=key_prefix,
+                    setting_value=None,
                 )
             try:
                 _validate_key_name(key_prefix, "SCRAPY_PIPELINE_KEY_PREFIX")
@@ -464,7 +498,7 @@ class BackendPipeline:
                     str(exc),
                     setting_name="SCRAPY_PIPELINE_KEY_PREFIX",
                     setting_value=key_prefix,
-                ) from exc
+                ) from None
             # The constructor rolls back a strategy-attachment failure for
             # direct callers.  The factory remains the owner of its acquire until
             # construction succeeds, so it must temporarily lend ownership here
@@ -613,7 +647,13 @@ class BackendPipeline:
                 raise RuntimeError(
                     "pipeline lifecycle transition is already in progress"
                 )
+            if self._pending_close_error is not None:
+                raise RuntimeError("pipeline close must be retried")
             resolved_spider = self._resolve_spider(spider)
+            if self._opened:
+                if resolved_spider is self._opened_spider:
+                    return succeed(None)
+                raise RuntimeError("pipeline is already open for a different spider")
             self._lifecycle_generation += 1
             opening_generation = self._lifecycle_generation
             self._opening = True
@@ -721,8 +761,14 @@ class BackendPipeline:
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("pipeline is closed")
-            if self._closing and opening_generation is None:
+            if (self._closing or self._pending_close_error is not None) and (
+                opening_generation is None
+            ):
                 raise RuntimeError("pipeline close must be retried")
+            if opening_generation is None and self._opening:
+                raise RuntimeError(
+                    "pipeline lifecycle transition is already in progress"
+                )
             resolved_spider = self._resolve_spider(spider)
             if self._opened:
                 if resolved_spider is self._opened_spider:
@@ -754,13 +800,9 @@ class BackendPipeline:
             except BackendConnectionError:
                 open_diagnostic = "unreachable_storage"
         except BaseException as exc:
-            with self._lifecycle_lock:
-                if self._opening_generation == opening_generation:
-                    self._opening = False
-                    self._opening_generation = None
-                    self._opening_owner_thread_id = None
-                    self._opening_operation = None
-                    self._store_condition.notify_all()
+            # Clear the opening fence only after rollback so a synchronous close
+            # waiting on this open cannot wake and race the rollback's
+            # ``_close_locked()`` call.
             open_failure = exc
 
         if open_failure is not None:
@@ -771,6 +813,14 @@ class BackendPipeline:
                 self._close_locked(force_manager_release=True)
             except BaseException:
                 cleanup_failed = True
+            with self._lifecycle_lock:
+                if self._opening_generation == opening_generation:
+                    self._opening = False
+                    self._opening_generation = None
+                    self._opening_owner_thread_id = None
+                    self._opening_operation = None
+                    self._open_close_requested = False
+                    self._store_condition.notify_all()
             if cleanup_failed:
                 try:
                     logger.error("Pipeline cleanup failed during open rollback")
@@ -779,6 +829,7 @@ class BackendPipeline:
                     pass
             raise open_failure
 
+        handoff = False
         with self._lifecycle_lock:
             current = (
                 self._opening_generation == opening_generation
@@ -789,6 +840,21 @@ class BackendPipeline:
             if current:
                 self._opened = True
                 self._opened_spider = resolved_spider
+            if (
+                not current
+                and not self._closed
+                and not self._close_async_pending
+                and self._sync_close_waiters > 0
+            ):
+                # A synchronous closer is blocked on the opening fence below and
+                # will own teardown. Keep admissions fenced while ownership
+                # transfers instead of racing a second close attempt here.
+                self._closing = True
+                self._pending_close_error = None
+                self._close_async_pending = False
+                self._close_owner_thread_id = None
+                self._sync_close_handoff_pending = True
+                handoff = True
             if self._opening_generation == opening_generation:
                 self._opening = False
                 self._opening_generation = None
@@ -799,8 +865,8 @@ class BackendPipeline:
         if not current:
             # A close that arrived during open owns the terminal transition.  Do
             # not resurrect OPENED after the callback returns; finish teardown now
-            # (or let the already-running close finish it).
-            if not self._closed and not self._close_async_pending:
+            # (or let the already-running/handed-off close finish it).
+            if not self._closed and not self._close_async_pending and not handoff:
                 self._close_locked(force_manager_release=True)
             return
         if open_diagnostic == "unsupported_storage":
@@ -841,66 +907,44 @@ class BackendPipeline:
         return None
 
     def _close_spider_async(self, spider: Spider | None) -> Deferred[None]:
-        with self._lifecycle_lock:
-            if self._closed:
-                return succeed(None)
-            opening_operation = self._opening_operation
-            if self._opening and opening_operation is not None:
-                self._open_close_requested = True
-                self._close_async_pending = True
-
-                # A caller may time out waiting for open while its worker is still
-                # probing the backend. Queue close behind that exact operation so
-                # manager ownership cannot race the probe. Preserve a late open
-                # failure as the close result after teardown completes.
-                def continue_after_open(_ignored: Any) -> Any:
-                    close_result = self._close_spider_async(spider)
-                    opening_failure = self._opening_failure
-                    if opening_failure is None:
-                        return close_result
-                    return close_result.addBoth(lambda _value: opening_failure)
-
-                return opening_operation.addBoth(continue_after_open)
-            if self._opening:
-                raise RuntimeError("pipeline open is still in progress")
-            current_thread = threading.get_ident()
-            if self._closing:
-                if self._close_owner_thread_id == current_thread:
-                    # A storage callback recursively closing the same pipeline is
-                    # already covered by the outer attempt.
-                    return succeed(None)
-                raise RuntimeError("pipeline close is already in progress")
-            self._closing = True
-            self._close_async_pending = True
-            resolved_spider = self._resolve_spider(spider) if self._opened else None
-
-        # ``_async_tail`` is an operation-completion chain, not the caller-facing
-        # timeout Deferred. This preserves FIFO writes and prevents close from
-        # releasing the manager while a timed-out worker is still using it.
+        # Reserve lifecycle state and bind the close worker to ``_async_tail``
+        # under one ordering lock. Otherwise a close could reserve between an
+        # item's admission check and its tail attachment, putting the close
+        # worker ahead of an item whose pending admission it then waits on (a
+        # FIFO deadlock). Provider callbacks run outside ``_lifecycle_lock``.
         public_result: Deferred[None] = Deferred()
-
         submission_failed = False
+        resolved_spider: Spider | None = None
 
         def release_rejected_close() -> None:
             """Release only a close admission when no worker was accepted."""
             nonlocal submission_failed
             submission_failed = True
-            with self._lifecycle_lock:
-                self._closing = False
-                self._close_async_pending = False
-                self._close_owner_thread_id = None
-            self._async_tail = succeed(None)
+            with self._admission_order_lock:
+                with self._lifecycle_lock:
+                    self._closing = False
+                    self._close_async_pending = False
+                    self._close_owner_thread_id = None
+                    self._store_condition.notify_all()
+                self._async_tail = succeed(None)
 
         def start_close(_ignored: Any) -> Deferred[None]:
             nonlocal submission_failed
 
             def run_reserved_close() -> None:
-                with self._lifecycle_lock:
-                    self._close_async_pending = False
-                    # Transfer the reserved close to _close_locked rather than
-                    # making it look like a recursive callback from its owner.
-                    self._close_owner_thread_id = None
-                self._close_spider_sync(resolved_spider)
+                # Transfer the reserved close to _close_locked rather than
+                # making it look like a recursive callback from its owner. The
+                # pending reservation remains visible until _close_locked claims
+                # ownership, so a concurrent close cannot enter this gap.
+                try:
+                    self._close_spider_sync(resolved_spider, _close_claimed=True)
+                except BaseException:
+                    # If teardown failed before _close_locked claimed ownership
+                    # (for example an interrupted spider resolution), release
+                    # the unstarted reservation so a retry is admissible.
+                    with self._lifecycle_lock:
+                        self._release_unstarted_close_reservation_locked()
+                    raise
 
             try:
                 operation, bounded = defer_to_thread_ordered(
@@ -960,33 +1004,97 @@ class BackendPipeline:
                 pass
             return operation
 
-        try:
-            close_operation = self._async_tail.addBoth(start_close)
-        except BaseException as exc:
-            # No close worker was admitted. Make this attempt retryable without
-            # disturbing the prior FIFO tail, and settle the caller-facing result.
+        with self._admission_order_lock:
+            opening_operation: Deferred[None] | None = None
+            waiting_for_open = False
             with self._lifecycle_lock:
-                self._closing = False
-                self._close_async_pending = False
-                self._close_owner_thread_id = None
-            if not public_result.called:
+                if self._closed:
+                    return succeed(None)
+                opening_operation = self._opening_operation
+                if self._opening and opening_operation is not None:
+                    self._open_close_requested = True
+                    self._close_async_pending = True
+                    waiting_for_open = True
+                else:
+                    if self._opening:
+                        raise RuntimeError("pipeline open is still in progress")
+                    current_thread = threading.get_ident()
+                    if self._closing:
+                        if self._close_owner_thread_id == current_thread:
+                            # A storage callback recursively closing the same
+                            # pipeline is already covered by the outer attempt.
+                            return succeed(None)
+                        if (
+                            self._close_async_pending
+                            or self._close_owner_thread_id is not None
+                            or self._pending_close_error is None
+                        ):
+                            # Either another close is actively executing, or its
+                            # ownership is being transferred to the worker. Only
+                            # a recorded failed attempt (retry-only closing state)
+                            # may admit a new close.
+                            raise RuntimeError("pipeline close is already in progress")
+                    try:
+                        resolved_spider = (
+                            self._resolve_spider(spider) if self._opened else None
+                        )
+                    except Exception:
+                        # Match the sync close contract: spider resolution only
+                        # feeds the diagnostic log, and teardown must still run.
+                        resolved_spider = None
+                    self._closing = True
+                    self._close_async_pending = True
+
+            if waiting_for_open:
+                assert opening_operation is not None
+
+                # A caller may time out waiting for open while its worker is still
+                # probing the backend. Queue close behind that exact operation so
+                # manager ownership cannot race the probe. Preserve a late open
+                # failure as the close result after teardown completes.
+                def continue_after_open(_ignored: Any) -> Any:
+                    close_result = self._close_spider_async(spider)
+                    opening_failure = self._opening_failure
+                    if opening_failure is None:
+                        return close_result
+                    return close_result.addBoth(lambda _value: opening_failure)
+
+                return opening_operation.addBoth(continue_after_open)
+
+            # ``_async_tail`` is an operation-completion chain, not the
+            # caller-facing timeout Deferred. This preserves FIFO writes and
+            # prevents close from releasing the manager while a timed-out worker
+            # is still using it.
+            try:
+                close_operation = self._async_tail.addBoth(start_close)
+            except BaseException as exc:
+                # No close worker was admitted. Make this attempt retryable
+                # without disturbing the prior FIFO tail, and settle the
+                # caller-facing result.
+                with self._lifecycle_lock:
+                    self._closing = False
+                    self._close_async_pending = False
+                    self._close_owner_thread_id = None
+                    self._store_condition.notify_all()
+                if not public_result.called:
+                    try:
+                        public_result.errback(exc)
+                    except BaseException:
+                        pass
+                self._async_tail = succeed(None)
+                return public_result
+            self._async_tail = close_operation
+            if submission_failed:
                 try:
-                    public_result.errback(exc)
+                    close_operation.addErrback(lambda _failure: None)
                 except BaseException:
                     pass
-            self._async_tail = succeed(None)
-            return public_result
-        self._async_tail = close_operation
-        if submission_failed:
-            try:
-                close_operation.addErrback(lambda _failure: None)
-            except BaseException:
-                pass
-            with self._lifecycle_lock:
-                self._closing = False
-                self._close_async_pending = False
-                self._close_owner_thread_id = None
-            self._async_tail = succeed(None)
+                with self._lifecycle_lock:
+                    self._closing = False
+                    self._close_async_pending = False
+                    self._close_owner_thread_id = None
+                    self._store_condition.notify_all()
+                self._async_tail = succeed(None)
         return public_result
 
     @storage_operation_error_boundary(
@@ -995,7 +1103,12 @@ class BackendPipeline:
         "storage-strategy",
         safe_messages=(_BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE,),
     )
-    def _close_spider_sync(self, spider: Spider | None = None) -> None:
+    def _close_spider_sync(
+        self,
+        spider: Spider | None = None,
+        *,
+        _close_claimed: bool = False,
+    ) -> None:
         """Called when a spider closes.
 
         Flushes any buffered items via the storage strategy before shutting the
@@ -1015,8 +1128,43 @@ class BackendPipeline:
                     # owns the bounded re-entrant close policy and will tear down
                     # after the open callback returns.
                     return
-                while self._opening:
-                    self._store_condition.wait()
+                self._sync_close_waiters += 1
+                wait_failed = False
+                try:
+                    while self._opening:
+                        self._store_condition.wait()
+                except BaseException:
+                    wait_failed = True
+                    raise
+                finally:
+                    self._sync_close_waiters -= 1
+                    if (
+                        wait_failed
+                        and self._sync_close_waiters == 0
+                        and self._sync_close_handoff_pending
+                    ):
+                        # The only waiter was interrupted before claiming the
+                        # handoff. Release the reservation so a later close can
+                        # retry instead of wedging the lifecycle.
+                        self._sync_close_handoff_pending = False
+                        if (
+                            self._closing
+                            and self._close_owner_thread_id is None
+                            and self._pending_close_error is None
+                        ):
+                            self._closing = False
+                        self._store_condition.notify_all()
+                if self._sync_close_handoff_pending:
+                    self._sync_close_handoff_pending = False
+                    _close_claimed = True
+                elif self._close_async_pending and not self._closed:
+                    # The open path handed teardown to an asynchronous close
+                    # continuation. Wait for that attempt to settle instead of
+                    # starting a competing synchronous one.
+                    while self._close_async_pending and not self._closed:
+                        self._store_condition.wait()
+            resolve_interrupted: BaseException | None = None
+            resolved_spider: Spider | None = None
             try:
                 resolved_spider = self._resolve_spider(spider)
             except Exception:
@@ -1027,9 +1175,15 @@ class BackendPipeline:
                 # name only feeds the diagnostic log below; mirror the
                 # log-handler guard so a resolution failure cannot skip it.
                 resolved_spider = None
+            except BaseException as exc:
+                if _close_claimed:
+                    self._release_unstarted_close_reservation_locked()
+                resolve_interrupted = exc
+            if resolve_interrupted is not None:
+                raise resolve_interrupted
         # The strategy and manager are extension callbacks. _close_locked claims
         # the state under the lock but invokes both callbacks after releasing it.
-        self._close_locked()
+        self._close_locked(_close_claimed=_close_claimed)
         try:
             if resolved_spider is not None:
                 logger.info("Pipeline closed for spider %s", resolved_spider.name)
@@ -1038,7 +1192,12 @@ class BackendPipeline:
             # manager release, so a handler cannot alter lifecycle state.
             pass
 
-    def _close_locked(self, *, force_manager_release: bool = False) -> None:
+    def _close_locked(
+        self,
+        *,
+        force_manager_release: bool = False,
+        _close_claimed: bool = False,
+    ) -> None:
         """Release one pipeline lifecycle, invoking callbacks without the lock.
 
         Normal close keeps manager ownership when strategy cleanup fails, allowing
@@ -1050,7 +1209,12 @@ class BackendPipeline:
         with self._lifecycle_lock:
             if self._closed:
                 return
-            if self._closing:
+            if _close_claimed:
+                # The caller reserved this close admission (async close worker or
+                # a re-entrant store completion) and may transfer ownership here.
+                if not self._closing:
+                    self._closing = True
+            elif self._closing:
                 if self._close_owner_thread_id == current_thread:
                     if not self._close_waiting_for_stores:
                         # Recursive close from strategy cleanup is covered by the
@@ -1060,13 +1224,25 @@ class BackendPipeline:
                     raise RuntimeError("pipeline close is already in progress")
                 elif self._close_owner_thread_id is not None:
                     raise RuntimeError("pipeline close is already in progress")
+                elif self._pending_close_error is None:
+                    # Active close ownership is in flight; nothing recorded this
+                    # attempt as failed, so there is no retry authority.
+                    raise RuntimeError("pipeline close is already in progress")
             else:
                 self._closing = True
-                self._close_owner_thread_id = current_thread
+            self._pending_close_error = None
             self._close_async_pending = False
             self._close_owner_thread_id = current_thread
-            while self._active_store_count:
-                if self._active_store_threads.get(current_thread, 0):
+            # A previous same-thread recursive close may have left this flag set
+            # while returning to its store. This fresh attempt owns the wait now;
+            # clearing it prevents a completing store from also resuming close.
+            self._close_waiting_for_stores = False
+            while self._active_store_count or self._pending_item_admissions:
+                current_token = getattr(self._item_admission_context, "token", None)
+                if self._active_store_threads.get(current_thread, 0) or (
+                    current_token is not None
+                    and current_token in self._pending_item_admissions
+                ):
                     # Same-thread close cannot wait for its own admitted store.
                     # Leave closing latched; the store's finally block resumes
                     # this teardown after the backend call returns.
@@ -1074,8 +1250,9 @@ class BackendPipeline:
                     return
                 try:
                     self._store_condition.wait()
-                except BaseException:
+                except BaseException as exc:
                     # Keep stores fenced, but let a retry claim teardown.
+                    self._pending_close_error = exc
                     self._close_owner_thread_id = None
                     self._close_waiting_for_stores = False
                     self._store_condition.notify_all()
@@ -1087,6 +1264,7 @@ class BackendPipeline:
             self.storage_strategy.close()
         except BaseException as exc:
             with self._lifecycle_lock:
+                self._pending_close_error = exc
                 self._close_owner_thread_id = None
                 self._close_waiting_for_stores = False
                 self._store_condition.notify_all()
@@ -1104,6 +1282,7 @@ class BackendPipeline:
             self._closing = False
             self._close_async_pending = False
             self._close_owner_thread_id = None
+            self._pending_close_error = None
             self._opened = False
             self._opened_spider = None
             self._open_close_requested = False
@@ -1160,72 +1339,129 @@ class BackendPipeline:
         item: Any,
         spider: Spider | None,
     ) -> Deferred[Any]:
-        with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("pipeline is closed")
-            if self._closing:
-                raise RuntimeError("pipeline close must be retried")
-            if self._opening:
-                raise RuntimeError("pipeline open is still in progress")
-            resolved_spider = self._resolve_spider(spider)
-
-        # The adapter cannot be created until this item reaches the FIFO tail.
-        # Publish its bounded result through a placeholder, while the tail keeps
-        # the authoritative worker operation for ordering and late outcomes.
+        # Bind the admitted item to ``_async_tail`` atomically with close
+        # admission. Provider callbacks run under ``_admission_order_lock``
+        # rather than the non-reentrant ``_lifecycle_lock``.
         public_result: Deferred[Any] = Deferred()
+        with self._admission_order_lock:
+            with self._lifecycle_lock:
+                if self._closed:
+                    raise RuntimeError("pipeline is closed")
+                if self._closing or self._pending_close_error is not None:
+                    raise RuntimeError("pipeline close must be retried")
+                if self._opening:
+                    raise RuntimeError("pipeline open is still in progress")
+                resolved_spider = self._resolve_spider(spider)
+                self._next_item_admission_token += 1
+                admission_token = self._next_item_admission_token
+                self._pending_item_admissions.add(admission_token)
 
-        def start(_ignored: Any) -> Deferred[Any]:
-            operation, bounded = defer_to_thread_ordered(
-                self._process_item_sync,
-                item,
-                resolved_spider,
-                timeout=self._reactor_io_timeout,
-                operation="pipeline store",
-            )
+            # The adapter cannot be created until this item reaches the FIFO tail.
+            # Publish its bounded result through a placeholder, while the tail keeps
+            # the authoritative worker operation for ordering and late outcomes.
+            def run_admitted(_item: Any, _spider: Any) -> Any:
+                had_previous = hasattr(self._item_admission_context, "token")
+                previous = getattr(self._item_admission_context, "token", None)
+                self._item_admission_context.token = admission_token
+                try:
+                    return self._process_item_sync(_item, _spider)
+                finally:
+                    if had_previous:
+                        self._item_admission_context.token = previous
+                    else:
+                        try:
+                            del self._item_admission_context.token
+                        except AttributeError:
+                            pass
+                    # A monkeypatched/replaced sync body may return without
+                    # consuming the admission; release it with the worker outcome.
+                    self._release_item_admission(admission_token)
 
-            def publish_success(value: Any) -> Any:
-                if not public_result.called:
-                    public_result.callback(value)
-                return value
+            def start(_ignored: Any) -> Deferred[Any]:
+                try:
+                    operation, bounded = defer_to_thread_ordered(
+                        run_admitted,
+                        item,
+                        resolved_spider,
+                        timeout=self._reactor_io_timeout,
+                        operation="pipeline store",
+                    )
+                except BaseException as exc:
+                    self._release_item_admission(admission_token)
+                    # The item was admitted and its result Deferred already
+                    # returned to the caller; a synchronous adapter rejection
+                    # must still settle it so the caller never waits forever.
+                    if not public_result.called:
+                        try:
+                            public_result.errback(exc)
+                        except BaseException:
+                            pass
+                    raise
+                if operation.called:
+                    self._release_item_admission(admission_token)
+                else:
 
-            def publish_failure(failure: Any) -> None:
-                if not public_result.called:
-                    public_result.errback(failure)
-                # ``bounded`` is internal after its result has been published.
-                # Returning success here consumes its timeout/worker Failure so
-                # neither inner timeout nor late authoritative failure is lost.
-                return None
+                    def release_admission(outcome: Any) -> Any:
+                        self._release_item_admission(admission_token)
+                        return outcome
 
-            try:
-                bounded.addCallbacks(publish_success, publish_failure)
-            except BaseException as exc:
-                # The worker was accepted by the ordered adapter.  A provider may
-                # reject the first observer attachment (or reject both attempts),
-                # but that cannot turn the FIFO tail into the attachment failure:
-                # the worker still owns the item and must fence close/release.
+                    try:
+                        operation.addBoth(release_admission)
+                    except BaseException:
+                        try:
+                            operation.addBoth(release_admission)
+                        except BaseException:
+                            # The worker's own closure finally still releases the
+                            # admission when the accepted operation completes.
+                            pass
+
+                def publish_success(value: Any) -> Any:
+                    if not public_result.called:
+                        public_result.callback(value)
+                    return value
+
+                def publish_failure(failure: Any) -> None:
+                    if not public_result.called:
+                        public_result.errback(failure)
+                    # ``bounded`` is internal after its result has been published.
+                    # Returning success here consumes its timeout/worker Failure so
+                    # neither inner timeout nor late authoritative failure is lost.
+                    return None
+
                 try:
                     bounded.addCallbacks(publish_success, publish_failure)
-                except BaseException:
-                    if not public_result.called:
-                        try:
-                            public_result.errback(exc)
-                        except BaseException:
-                            pass
-            try:
-                operation.addErrback(lambda _failure: None)
-            except BaseException as exc:
+                except BaseException as exc:
+                    # The worker was accepted by the ordered adapter.  A provider may
+                    # reject the first observer attachment (or reject both attempts),
+                    # but that cannot turn the FIFO tail into the attachment failure:
+                    # the worker still owns the item and must fence close/release.
+                    try:
+                        bounded.addCallbacks(publish_success, publish_failure)
+                    except BaseException:
+                        if not public_result.called:
+                            try:
+                                public_result.errback(exc)
+                            except BaseException:
+                                pass
                 try:
                     operation.addErrback(lambda _failure: None)
-                except BaseException:
-                    if not public_result.called:
-                        try:
-                            public_result.errback(exc)
-                        except BaseException:
-                            pass
-            return operation
+                except BaseException as exc:
+                    try:
+                        operation.addErrback(lambda _failure: None)
+                    except BaseException:
+                        if not public_result.called:
+                            try:
+                                public_result.errback(exc)
+                            except BaseException:
+                                pass
+                return operation
 
-        operation = self._async_tail.addBoth(start)
-        self._async_tail = operation
+            try:
+                operation = self._async_tail.addBoth(start)
+            except BaseException:
+                self._release_item_admission(admission_token)
+                raise
+            self._async_tail = operation
         return public_result
 
     @serialization_error_boundary(
@@ -1239,12 +1475,22 @@ class BackendPipeline:
     def _process_item_sync(self, item: Any, spider: Spider | None = None) -> Any:
         """Process one admitted item while fencing terminal teardown."""
         thread_id = threading.get_ident()
+        token = getattr(self._item_admission_context, "token", None)
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("pipeline is closed")
-            if self._closing:
+            admitted_before_close = token is not None and (
+                token in self._pending_item_admissions
+            )
+            if (
+                self._closing or self._pending_close_error is not None
+            ) and not admitted_before_close:
                 raise RuntimeError("pipeline close must be retried")
             resolved_spider = self._resolve_spider(spider)
+            if admitted_before_close:
+                # Transfer the reservation atomically to an active store so a
+                # waiting close still observes one outstanding writer.
+                self._pending_item_admissions.discard(token)
             self._active_store_count += 1
             self._active_store_threads[thread_id] = (
                 self._active_store_threads.get(thread_id, 0) + 1
@@ -1255,6 +1501,63 @@ class BackendPipeline:
             return self._process_item_unlocked(item, resolved_spider)
         finally:
             self._leave_store(thread_id)
+
+    def _release_unstarted_close_reservation_locked(self) -> None:
+        """Release a close reservation whose worker never reached teardown.
+
+        The caller must hold ``_lifecycle_lock``. Only the unclaimed reservation
+        shape (closing, no owner, no recorded failure) is cleared so a recorded
+        strategy failure keeps its retry state intact.
+        """
+        if (
+            not self._closed
+            and self._closing
+            and self._close_owner_thread_id is None
+            and self._pending_close_error is None
+        ):
+            self._closing = False
+            self._close_async_pending = False
+            self._sync_close_handoff_pending = False
+            self._store_condition.notify_all()
+
+    def _claim_resumed_close_locked(self) -> bool:
+        """Return whether a waiting close may resume, claiming ownership."""
+        if (
+            self._active_store_count == 0
+            and not self._pending_item_admissions
+            and self._closing
+            and self._close_waiting_for_stores
+        ):
+            self._close_waiting_for_stores = False
+            self._close_owner_thread_id = None
+            return True
+        return False
+
+    def _run_resumed_close(self) -> None:
+        """Run a close whose store/admission fence just drained."""
+        try:
+            self._close_locked(_close_claimed=True)
+        except BaseException as exc:
+            # The recursive caller has already returned its store result. Keep
+            # cleanup ownership retryable rather than masking that result from
+            # the admitted store.
+            with self._lifecycle_lock:
+                self._pending_close_error = exc
+                self._closing = False
+                self._close_owner_thread_id = None
+                self._store_condition.notify_all()
+
+    def _release_item_admission(self, token: int) -> None:
+        """Release one async item admission after its worker or chain settles."""
+        resume_close = False
+        with self._lifecycle_lock:
+            if token not in self._pending_item_admissions:
+                return
+            self._pending_item_admissions.discard(token)
+            self._store_condition.notify_all()
+            resume_close = self._claim_resumed_close_locked()
+        if resume_close:
+            self._run_resumed_close()
 
     def _leave_store(self, thread_id: int) -> None:
         """Release one store admission and resume a re-entrant close if needed."""
@@ -1267,26 +1570,9 @@ class BackendPipeline:
             else:
                 self._active_store_threads.pop(thread_id, None)
             self._store_condition.notify_all()
-            if (
-                self._active_store_count == 0
-                and self._closing
-                and self._close_waiting_for_stores
-            ):
-                self._close_waiting_for_stores = False
-                self._close_owner_thread_id = None
-                resume_close = True
+            resume_close = self._claim_resumed_close_locked()
         if resume_close:
-            try:
-                self._close_locked()
-            except BaseException as exc:
-                # The recursive caller has already returned its store result. Keep
-                # cleanup ownership retryable rather than masking that result from
-                # the admitted store.
-                with self._lifecycle_lock:
-                    self._pending_close_error = exc
-                    self._closing = False
-                    self._close_owner_thread_id = None
-                    self._store_condition.notify_all()
+            self._run_resumed_close()
 
     def _process_item_unlocked(self, item: Any, spider: Spider) -> Any:
         """Process and store an item.

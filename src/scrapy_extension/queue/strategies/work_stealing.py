@@ -100,17 +100,19 @@ class WorkStealingQueueStrategy(QueueStrategy):
         ensure_fanout_backend_supported(connection_manager, strategy="work_stealing")
         try:
             normalized_steal_timeout = normalize_queue_timeout(steal_timeout)
-        except ValueError as e:
+        except ValueError:
             raise ValueError(
-                f"steal_timeout must be finite and >= 0, got {steal_timeout!r}"
-            ) from e
-        if worker_id is not None and (not isinstance(worker_id, str) or not worker_id):
+                "steal_timeout must be finite and >= 0, "
+                f"got <{type(steal_timeout).__name__}>"
+            ) from None
+        if worker_id is not None and (type(worker_id) is not str or not worker_id):
             raise ValueError(
-                f"worker_id must be a non-empty string or None, got {worker_id!r}"
+                "worker_id must be a non-empty string or None, "
+                f"got <{type(worker_id).__name__}>"
             )
         if worker_id is not None:
             _validate_key_name(worker_id, "worker_id")
-        if not isinstance(name_generation, str) or name_generation not in {
+        if type(name_generation) is not str or name_generation not in {
             "v2",
             "legacy_v1",
         }:
@@ -135,22 +137,34 @@ class WorkStealingQueueStrategy(QueueStrategy):
                 pass
         if isinstance(peer_ids, (str, bytes)):
             raise ValueError("peer_ids must be an iterable of non-empty strings")
+        try:
+            peer_iterator = iter(peer_ids)
+        except Exception:
+            raise ValueError(
+                "peer_ids must be an iterable of non-empty strings"
+            ) from None
         normalized_peers: list[str] = []
         seen_peers = {self._worker_id}
-        for peer in peer_ids:
-            if not isinstance(peer, str) or not peer:
-                raise ValueError(
-                    f"peer_ids must contain only non-empty strings, got {peer!r}"
-                )
-            _validate_key_name(peer, "peer_id")
-            if peer in seen_peers:
-                continue
-            seen_peers.add(peer)
-            normalized_peers.append(peer)
-            if len(normalized_peers) > MAX_STEAL_PEERS:
-                raise ValueError(
-                    f"peer_ids must contain at most {MAX_STEAL_PEERS} peers"
-                )
+        try:
+            for peer in peer_iterator:
+                if type(peer) is not str or not peer:
+                    raise ValueError(
+                        "peer_ids must contain only non-empty strings, "
+                        f"got <{type(peer).__name__}>"
+                    )
+                _validate_key_name(peer, "peer_id")
+                if peer in seen_peers:
+                    continue
+                seen_peers.add(peer)
+                normalized_peers.append(peer)
+                if len(normalized_peers) > MAX_STEAL_PEERS:
+                    raise ValueError(
+                        f"peer_ids must contain at most {MAX_STEAL_PEERS} peers"
+                    )
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("peer_ids must contain only non-empty strings") from None
         self._peer_ids = tuple(normalized_peers)
         self._steal_timeout = normalized_steal_timeout
         self._steal_idx = 0
@@ -161,6 +175,13 @@ class WorkStealingQueueStrategy(QueueStrategy):
         # MAX_STEAL_PEERS probes per empty pop — stop paying a fresh digest
         # per probe. Bounded by distinct (queue, worker) pairs in the crawl.
         self._physical_names: dict[tuple[str, str], str] = {}
+
+    @staticmethod
+    def _require_queue_name(queue_name: object) -> None:
+        if type(queue_name) is not str:
+            raise ValueError(
+                f"queue_name must be a string, got <{type(queue_name).__name__}>"
+            )
 
     def _own_queue(self, queue_name: str) -> str:
         return self._worker_queue(queue_name, self._worker_id)
@@ -174,6 +195,11 @@ class WorkStealingQueueStrategy(QueueStrategy):
         quiescent drain mode that is never dual-read, not a
         backlog-compatible default. Memoized per (queue, worker).
         """
+        self._require_queue_name(queue_name)
+        if type(worker_id) is not str:
+            raise ValueError(
+                f"worker_id must be a string, got <{type(worker_id).__name__}>"
+            )
         key = (queue_name, worker_id)
         cached = self._physical_names.get(key)
         if cached is not None:
@@ -234,6 +260,7 @@ class WorkStealingQueueStrategy(QueueStrategy):
             source: Ignored (work-stealing routes by worker_id, not source).
         """
         del delay, source
+        self._require_queue_name(queue_name)
         self._connection_manager.get_queue_backend().push(
             self._own_queue(queue_name), item, priority
         )
@@ -249,6 +276,7 @@ class WorkStealingQueueStrategy(QueueStrategy):
             The next item (own or stolen), or None if everything empty.
         """
         timeout = normalize_queue_timeout(timeout)
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         own = self._own_queue(queue_name)
         deadline = time.monotonic() + timeout if timeout > 0 else None
@@ -287,10 +315,19 @@ class WorkStealingQueueStrategy(QueueStrategy):
             item = qb.pop(own, 0.0)
             if item is not None:
                 return item
-            for peer in self._peer_ids:
-                candidate = qb.pop(self._worker_queue(queue_name, peer), 0.0)
-                if candidate is not None:
-                    return candidate
+            if n_peers:
+                # Keep the rescan on the same round-robin rotation as the
+                # steal phase: starting at ``_steal_idx`` and advancing past the
+                # stolen peer prevents a peer that arrives during the blocking
+                # wait from being favored over the rotation cursor on every pop.
+                with self._steal_lock:
+                    for i in range(n_peers):
+                        idx = (self._steal_idx + i) % n_peers
+                        peer = self._peer_ids[idx]
+                        candidate = qb.pop(self._worker_queue(queue_name, peer), 0.0)
+                        if candidate is not None:
+                            self._steal_idx = (idx + 1) % n_peers
+                            return candidate
         return None
 
     def pop_with_ack(
@@ -301,6 +338,7 @@ class WorkStealingQueueStrategy(QueueStrategy):
         Mirrors ``pop`` but returns ``(data, token)``.
         """
         timeout = normalize_queue_timeout(timeout)
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         own = self._own_queue(queue_name)
         deadline = time.monotonic() + timeout if timeout > 0 else None
@@ -335,16 +373,24 @@ class WorkStealingQueueStrategy(QueueStrategy):
             data, token = self._pop_backend_instance_with_ack(qb, own, 0.0)
             if data is not None or token is not None:
                 return (data, token)
-            for peer in self._peer_ids:
-                pdata, ptoken = self._pop_backend_instance_with_ack(
-                    qb, self._worker_queue(queue_name, peer), 0.0
-                )
-                if pdata is not None or ptoken is not None:
-                    return (pdata, ptoken)
+            if n_peers:
+                with self._steal_lock:
+                    for i in range(n_peers):
+                        idx = (self._steal_idx + i) % n_peers
+                        peer = self._peer_ids[idx]
+                        pdata, ptoken = self._pop_backend_instance_with_ack(
+                            qb,
+                            self._worker_queue(queue_name, peer),
+                            0.0,
+                        )
+                        if pdata is not None or ptoken is not None:
+                            self._steal_idx = (idx + 1) % n_peers
+                            return (pdata, ptoken)
         return (None, None)
 
     def queue_len(self, queue_name: str) -> int:
         """Return backlog across every queue this worker is able to consume."""
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         return sum(
             qb.queue_len(self._worker_queue(queue_name, worker_id))
@@ -353,6 +399,7 @@ class WorkStealingQueueStrategy(QueueStrategy):
 
     def clear(self, queue_name: str) -> None:
         """Clear own queue only (peer queues belong to other workers)."""
+        self._require_queue_name(queue_name)
         self._connection_manager.get_queue_backend().clear_queue(
             self._own_queue(queue_name)
         )

@@ -9,7 +9,7 @@ import logging
 import math
 import sys
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, Lock, RLock, get_ident
@@ -243,13 +243,13 @@ class _LegacyReservation:
 
     fingerprint: bytes
     epoch: int
-    owner: object
     request_ref: Callable[[], Any]
     fingerprint_text: str
     consumed: bool = False
     consumer_thread_id: int | None = None
     settling: bool = False
     allowance_slot_reserved: bool = False
+    intent: _PendingLegacyAddIntent | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -264,7 +264,10 @@ class _PendingLegacyAddIntent:
     """
 
     fingerprint: bytes
-    slot_reserved: bool = False
+
+    # Note: admission-slot ownership is tracked by identity in the dupefilter's
+    # ``_retry_allowance_slot_owners`` ledger, never by mutating a flag on the
+    # intent outside the lifecycle lock.
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +275,6 @@ class _OperationLease:
     """One admitted filter operation, fenced to one lifecycle epoch."""
 
     epoch: int
-    owner: object
     thread_id: int
 
 
@@ -362,12 +364,21 @@ class BackendDupeFilter:
                 before the run begins (C5 fix). Default False → zero compat break
                 (re-running a spider sees the prior run's fingerprints, as before).
             owns_connection_manager: Whether :meth:`close` releases the supplied
-                manager. Defaults to True for factory-created standalone
-                dupefilters; composite owners can pass False and release their
-                single shared acquire after all borrowed components are closed.
+                connection manager. A lease acquired internally by
+                :meth:`from_settings` is always owned and released by this
+                dupefilter regardless of this flag. Defaults to True for
+                factory-created standalone dupefilters; composite owners can
+                pass False and release their single shared acquire after all
+                borrowed components are closed.
         """
         if connection_manager is None and connection_manager_lease is not None:
             raise ValueError("connection_manager_lease requires connection_manager")
+        if type(key) is not str:
+            raise ConfigurationError(
+                "SCRAPY_DUPEFILTER_KEY must be a string.",
+                setting_name="SCRAPY_DUPEFILTER_KEY",
+                setting_value=key,
+            )
         self.connection_manager = connection_manager
         self.key = key
         self.debug = debug
@@ -390,10 +401,13 @@ class BackendDupeFilter:
         self._retry_allowance_lock = Lock()
         self._retry_allowance_limit = _DEFAULT_RETRY_ALLOWANCE_LIMIT
         self._retry_allowance_overflow_warned = False
-        # Slots are reserved before a non-transactional marker is added.  A full
-        # ledger therefore backpressures *new* marker admission instead of
-        # evicting an allowance whose probabilistic marker cannot be removed.
-        self._retry_allowance_slots_reserved = 0
+        # Slots are owned by identity (the pre-publish intent, which a
+        # published receipt references) under the lifecycle lock.  A full ledger
+        # therefore backpressures *new* marker admission instead of evicting an
+        # allowance whose probabilistic marker cannot be removed. Deriving the
+        # count from the ownership set keeps interruption recovery exact: there
+        # is no separate boolean/counter to desynchronize between lock releases.
+        self._retry_allowance_slot_owners: set[object] = set()
         # A false request_seen result does not always mean a fingerprint was
         # reserved: filter-full and transient-outage degradation deliberately
         # admit without writing. Track only genuine new reservations (and
@@ -420,7 +434,6 @@ class BackendDupeFilter:
         self._filter_operation_lock = RLock()
         self._lifecycle_state: _LifecycleState = _NEW
         self._active_operations = 0
-        self._active_operations_by_epoch: dict[int, int] = {}
         self._active_operation_threads: dict[int, int] = {}
         # P2-3: lifecycle drains are deadline-bounded; a hung membership or
         # backend call escalates instead of wedging clear/close forever.
@@ -500,6 +513,7 @@ class BackendDupeFilter:
         self._closing = False
         self._release_in_progress = False
         self._release_thread_id: int | None = None
+        self._release_attempt_token: object | None = None
         self._clear_in_progress = False
         self._filter_released = False
         # A MemoryMembershipFilter can emit saturation from inside ``add``. Keep
@@ -508,13 +522,26 @@ class BackendDupeFilter:
         # the lifecycle lock, alongside Bloom/Cuckoo saturation.
         self._set_filter_monitor()
 
+    @property
+    def _retry_allowance_slots_reserved(self) -> int:
+        """Number of admission slots currently owned by live operations."""
+        return len(self._retry_allowance_slot_owners)
+
     def _set_filter_monitor(self) -> None:
         """Prevent built-in filter callbacks from escaping the lifecycle lock."""
         if isinstance(self._filter, MemoryMembershipFilter):
             self._filter.set_monitor(NullMonitor())
 
+    def _filter_saturation_capacity(self) -> object:
+        """Resolve the saturation denominator without touching unused fallbacks."""
+        missing = object()
+        capacity = getattr(self._filter, "configured_capacity", missing)
+        if capacity is not missing:
+            return capacity
+        return getattr(self._filter, "capacity", None)
+
     @contextmanager
-    def _filter_operation_scope(self, request: object) -> Iterator[None]:
+    def _filter_operation_scope(self, request: object) -> Generator[None]:
         """Serialize one filter callback and fence exact-request re-entry."""
         with self._filter_operation_lock:
             request_id = id(request)
@@ -549,52 +576,149 @@ class BackendDupeFilter:
         operation: str,
         *,
         reservation: _DedupReservation | _LegacyReservation | None = None,
-    ) -> Iterator[_OperationLease | None]:
-        """Admit one filter call or settle one exact old-epoch reservation."""
-        with self._lifecycle_condition:
-            if reservation is None:
-                if self._lifecycle_state not in {_NEW, _OPEN}:
-                    raise self._operation_unavailable_error(operation)
-                epoch = self._reservation_epoch
-            elif not self._reservation_is_current_locked(reservation):
-                yield None
-                return
-            elif self._lifecycle_state not in {_NEW, _OPEN} and operation != "rollback":
-                # A commit/forget arriving after a transition has stopped
-                # admission must not call the old filter while clear/close/open
-                # owns the callback boundary. The queued item remains safe to
-                # replay; rollback is bookkeeping-only and may still settle.
-                self._discard_any_reservation_locked(reservation)
-                yield None
-                return
-            else:
-                epoch = reservation.epoch
-            owner = object()
-            thread_id = get_ident()
-            lease = _OperationLease(epoch, owner, thread_id)
-            self._active_operations += 1
-            self._active_operations_by_epoch[epoch] = (
-                self._active_operations_by_epoch.get(epoch, 0) + 1
-            )
-            self._active_operation_threads[thread_id] = (
-                self._active_operation_threads.get(thread_id, 0) + 1
-            )
+    ) -> Generator[_OperationLease | None]:
+        """Admit one filter call or settle one exact old-epoch reservation.
+
+        A ``forget`` whose receipt was selected just before a concurrent
+        ``clear`` stopped admission waits for that clear boundary instead of
+        discarding its recovery path: if the remote clear fails, the retained
+        marker must still be removable by this invocation. When the clear
+        succeeds the receipt is retired and the wait resolves as a stale
+        no-op, so a replacement generation's marker cannot be touched.
+        """
+        rejected = False
+        epoch = 0
+        lease: _OperationLease | None = None
+        acquired = False
         try:
+            with self._lifecycle_condition:
+                if reservation is None:
+                    if self._lifecycle_state not in {_NEW, _OPEN}:
+                        raise self._operation_unavailable_error(operation)
+                    # Read the epoch under the lifecycle lock after admission is
+                    # established. A concurrent open/clear may advance the epoch
+                    # between scanning the state and taking this lock; a stale
+                    # lease epoch would create a reservation that its later
+                    # commit can never settle.
+                    epoch = self._reservation_epoch
+                else:
+                    while True:
+                        if not self._reservation_is_current_locked(reservation):
+                            rejected = True
+                            break
+                        if (
+                            self._lifecycle_state in {_NEW, _OPEN}
+                            or operation == "rollback"
+                        ):
+                            epoch = reservation.epoch
+                            break
+                        if (
+                            operation == "forget"
+                            and self._lifecycle_state == _CLEARING
+                            and self._lifecycle_transition_thread_id != get_ident()
+                        ):
+                            bounded_drain_wait(
+                                self._lifecycle_condition,
+                                lambda: (
+                                    self._lifecycle_state == _CLEARING
+                                    and self._reservation_is_current_locked(reservation)
+                                ),
+                                timeout_s=self._drain_timeout_s,
+                                operation="backend-dupefilter-forget-clear-drain",
+                            )
+                            continue
+                        # A commit/forget arriving after a transition has stopped
+                        # admission must not call the old filter while clear/close/open
+                        # owns the callback boundary. The queued item remains safe to
+                        # replay; rollback is bookkeeping-only and may still settle.
+                        self._discard_any_reservation_locked(reservation)
+                        rejected = True
+                        break
+                if not rejected:
+                    thread_id = get_ident()
+                    lease = _OperationLease(epoch, thread_id)
+                    # Capture both prior counts before publication so an
+                    # asynchronous interruption rolls back to the exact
+                    # pre-admission state instead of leaking a zombie operation
+                    # that would block every future clear/close drain.
+                    previous_active = self._active_operations
+                    previous_count = self._active_operation_threads.get(thread_id, 0)
+                    acquired = True
+                    try:
+                        self._active_operations = previous_active + 1
+                        self._active_operation_threads[thread_id] = previous_count + 1
+                    except BaseException:
+                        rollback_failure: BaseException | None = None
+                        for _attempt in range(2):
+                            try:
+                                self._active_operations = previous_active
+                                if previous_count:
+                                    self._active_operation_threads[thread_id] = (
+                                        previous_count
+                                    )
+                                else:
+                                    self._active_operation_threads.pop(thread_id, None)
+                            except BaseException as exc:
+                                if rollback_failure is None:
+                                    rollback_failure = exc
+                            else:
+                                break
+                        else:
+                            if rollback_failure is not None:
+                                acquired = False
+                                raise rollback_failure
+                        acquired = False
+                        raise
+            if rejected:
+                yield None
+                return
+            assert lease is not None  # nosec B101
             yield lease
         finally:
-            with self._lifecycle_condition:
-                self._active_operations -= 1
-                epoch_count = self._active_operations_by_epoch.get(lease.epoch, 0)
-                if epoch_count <= 1:
-                    self._active_operations_by_epoch.pop(lease.epoch, None)
-                else:
-                    self._active_operations_by_epoch[lease.epoch] = epoch_count - 1
-                thread_count = self._active_operation_threads.get(lease.thread_id, 0)
-                if thread_count <= 1:
-                    self._active_operation_threads.pop(lease.thread_id, None)
-                else:
-                    self._active_operation_threads[lease.thread_id] = thread_count - 1
-                self._lifecycle_condition.notify_all()
+            if acquired and lease is not None:
+                self._release_operation_lease(lease)
+
+    def _release_operation_lease(self, lease: _OperationLease) -> None:
+        """Release one admitted operation, repairing interrupted decrements.
+
+        Both counters are reconciled in one condition section. The bounded
+        retries ensure an asynchronous interruption between the shared count
+        decrement and the per-thread map update cannot leak an active
+        operation (which would wedge all future lifecycle drains) while still
+        propagating the interrupting signal after the repair.
+        """
+        thread_id = lease.thread_id
+        with self._lifecycle_condition:
+            failure: BaseException | None = None
+            previous_active = 0
+            previous_count = 0
+            for _attempt in range(2):
+                try:
+                    previous_active = self._active_operations
+                    previous_count = self._active_operation_threads.get(thread_id, 0)
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            else:
+                assert failure is not None
+                raise failure
+            target_active = max(0, previous_active - 1)
+            target_count = max(0, previous_count - 1)
+            for _attempt in range(2):
+                try:
+                    self._active_operations = target_active
+                    if target_count:
+                        self._active_operation_threads[thread_id] = target_count
+                    else:
+                        self._active_operation_threads.pop(thread_id, None)
+                    self._lifecycle_condition.notify_all()
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            if failure is not None:
+                raise failure
 
     def _reservation_is_current_locked(
         self,
@@ -617,33 +741,29 @@ class BackendDupeFilter:
     def _wait_for_quiescence_locked(
         self,
         *,
-        include_reservations: bool,
-        include_legacy_reservations: bool = True,
+        include_reservations: bool = False,
     ) -> None:
-        """Wait until admitted calls and selected receipts have settled.
+        """Wait until admitted calls have settled.
 
         P2-3: the wait is deadline-bounded (``drain_timeout_s``) — a hung
         admitted call escalates to :class:`BackendOperationTimeout` instead of
         wedging the lifecycle transition forever. Control exceptions arriving
         during the drain are preserved and re-raised after it completes (the
         generation-gate discipline); the caller keeps the lifecycle lock.
+
+        ``include_reservations`` is accepted for compatibility with existing
+        private callers; every transition retires receipts itself under the
+        same lock that advances the lifecycle epoch, so only admitted calls
+        need to be drained here.
         """
+        del include_reservations
         if self._active_operation_threads.get(get_ident(), 0):
             raise RuntimeError(
                 "dupefilter lifecycle transition re-entered an active operation"
             )
         bounded_drain_wait(
             self._lifecycle_condition,
-            lambda: bool(
-                self._active_operations
-                or (
-                    include_reservations
-                    and (
-                        self._active_reservations
-                        or (include_legacy_reservations and self._legacy_reservations)
-                    )
-                )
-            ),
+            lambda: bool(self._active_operations),
             timeout_s=self._drain_timeout_s,
             operation="backend-dupefilter-quiescence-drain",
         )
@@ -680,9 +800,13 @@ class BackendDupeFilter:
             return False
         for index, candidate in enumerate(receipts):
             if candidate is reservation:
-                del receipts[index]
-                if not receipts:
-                    table.pop(request_id, None)
+                try:
+                    del receipts[index]
+                finally:
+                    # An asynchronous interruption after the delete must not
+                    # leave an empty deque keyed by a request id behind.
+                    if not receipts:
+                        table.pop(request_id, None)
                 return True
         return False
 
@@ -690,19 +814,52 @@ class BackendDupeFilter:
         self,
         reservation: _LegacyReservation,
     ) -> None:
+        # Release the admission-slot ownership before removing the receipt so
+        # an interruption cannot orphan a reserved slot owner behind a vanished
+        # receipt. Slot ownership is protected by the lifecycle lock (the only
+        # lock all ledger readers acquire), so removing this identity here
+        # cannot race a capacity check or convert an unrelated reservation.
+        if reservation.allowance_slot_reserved:
+            self._retry_allowance_slot_owners.discard(
+                self._legacy_reservation_slot_owner(reservation)
+            )
+            reservation.allowance_slot_reserved = False
         self._remove_receipt_from_table_locked(self._legacy_reservations, reservation)
         self._remove_receipt_from_table_locked(self._legacy_handoffs, reservation)
         request = reservation.request_ref()
         if request is not None and id(request) not in self._legacy_reservations:
-            self._pending_reservations.discard(request)
-        if reservation.allowance_slot_reserved:
-            # This counter is protected by the lifecycle lock.  It is deliberately
-            # not released through _retry_allowance_lock here: all retry-state
-            # operations use lifecycle -> retry lock order, never the reverse.
-            reservation.allowance_slot_reserved = False
-            if self._retry_allowance_slots_reserved:
-                self._retry_allowance_slots_reserved -= 1
+            self._discard_pending_request(request)
         self._lifecycle_condition.notify_all()
+
+    @staticmethod
+    def _legacy_reservation_slot_owner(reservation: _LegacyReservation) -> object:
+        """Return the stable identity that owns this receipt's admission slot."""
+        return reservation.intent if reservation.intent is not None else reservation
+
+    def _discard_pending_request(self, request: object) -> None:
+        """Drop a weak pending index entry, ignoring hostile weakref objects."""
+        try:
+            self._pending_reservations.discard(request)  # type: ignore[arg-type]
+        except TypeError:
+            # A non-weak-referenceable request was never indexed here.
+            pass
+
+    def _discard_retired_request(self, request: object) -> None:
+        """Drop a weak retired tombstone, ignoring hostile weakref objects."""
+        try:
+            self._legacy_retired_requests.discard(request)  # type: ignore[arg-type]
+        except TypeError:
+            # A non-weak-referenceable request cannot have a tombstone here.
+            pass
+
+    def _add_retired_request(self, request: object) -> None:
+        """Record a weak retired tombstone without failing hostile objects."""
+        try:
+            self._legacy_retired_requests.add(request)  # type: ignore[arg-type]
+        except TypeError:
+            # Without weakref support there is no GC-safe tombstone to retain;
+            # the retired receipt tables were still cleared by the caller.
+            pass
 
     def _legacy_request_collected(
         self,
@@ -711,6 +868,11 @@ class BackendDupeFilter:
     ) -> None:
         """Drop weak legacy receipt state when Scrapy releases its Request."""
         with self._lifecycle_condition:
+            # A stale pre-publish intent keyed by a dead request id can never be
+            # compensated by a live invocation; drop it with the other weak
+            # per-request state so it cannot accumulate or collide with a reused
+            # object id.
+            self._legacy_add_intents.pop(request_id, None)
             if request_ref() is not None:
                 retired = self._legacy_retired_requests
                 request = request_ref()
@@ -732,9 +894,10 @@ class BackendDupeFilter:
                             receipt.request_ref is request_ref
                             and receipt.allowance_slot_reserved
                         ):
+                            self._retry_allowance_slot_owners.discard(
+                                self._legacy_reservation_slot_owner(receipt)
+                            )
                             receipt.allowance_slot_reserved = False
-                            if self._retry_allowance_slots_reserved:
-                                self._retry_allowance_slots_reserved -= 1
                 if retained:
                     table[request_id] = retained
                 else:
@@ -772,11 +935,6 @@ class BackendDupeFilter:
                 ):
                     continue
                 return receipt
-        if not handoff_only and not pending_only:
-            # If a different thread owns every handoff, do not accidentally settle
-            # one of those receipts; the pending table remains a safe fallback only
-            # for a not-yet-consumed direct request_seen receipt.
-            return None
         return None
 
     def _new_legacy_reservation_locked(
@@ -786,6 +944,7 @@ class BackendDupeFilter:
         fingerprint_text: str,
         *,
         allowance_slot_reserved: bool,
+        intent: _PendingLegacyAddIntent | None = None,
     ) -> _LegacyReservation:
         """Register one weak legacy receipt without retaining the Request."""
         request_id = id(request)
@@ -800,19 +959,30 @@ class BackendDupeFilter:
         reservation = _LegacyReservation(
             fingerprint,
             self._reservation_epoch,
-            object(),
             request_ref,
             fingerprint_text,
             allowance_slot_reserved=allowance_slot_reserved,
+            intent=intent,
         )
         self._legacy_reservations.setdefault(request_id, deque()).append(reservation)
-        self._pending_reservations.add(request)
+        if allowance_slot_reserved and intent is None:
+            # Direct receipt construction (without a registered pre-publish
+            # intent) owns its admission slot by receipt identity.
+            self._retry_allowance_slot_owners.add(reservation)
+        try:
+            self._pending_reservations.add(request)
+        except TypeError:
+            # A non-weak-referenceable Request is still resolvable through the
+            # identity receipt table; it simply cannot join the weak index.
+            pass
         return reservation
 
     def _register_legacy_add_intent_locked(
         self,
         request: Request,
         encoded_fingerprint: bytes,
+        *,
+        intent: _PendingLegacyAddIntent | None = None,
     ) -> _PendingLegacyAddIntent:
         """Record one pre-publish legacy admission intent under the lifecycle lock.
 
@@ -821,8 +991,14 @@ class BackendDupeFilter:
         transactional owner intent: it gives the BaseException compensation the
         request identity and fingerprint needed to decide whether a marker may
         have been written without a receipt.
+
+        Callers may supply a pre-built ``intent`` already bound to a local
+        variable. An asynchronous interruption between publishing this entry and
+        returning the helper's result then still leaves the caller's local
+        reference non-``None`` so compensation can remove the entry.
         """
-        intent = _PendingLegacyAddIntent(encoded_fingerprint)
+        if intent is None:
+            intent = _PendingLegacyAddIntent(encoded_fingerprint)
         self._legacy_add_intents.setdefault(id(request), []).append(intent)
         return intent
 
@@ -831,27 +1007,34 @@ class BackendDupeFilter:
         request: Request,
         intent: _PendingLegacyAddIntent | None,
     ) -> None:
-        """Drop one published intent; its slot ownership has moved on.
+        """Drop one published intent from the admission-intent table.
 
-        Runs in the same lifecycle-lock section as the receipt publication, so
-        after this point a late interruption no longer compensates this
-        invocation: the published receipt (or, for admissions without a marker,
-        nothing) owns the recovery path.
+        Runs in the same lifecycle-lock section as the receipt publication.
+        The receipt references this same intent identity and therefore keeps
+        owning the admission slot recorded in ``_retry_allowance_slot_owners``;
+        only the pre-publish intent registration is removed.
         """
         if intent is None:
             return
-        intent.slot_reserved = False
-        intents = self._legacy_add_intents.get(id(request))
+        request_id = id(request)
+        intents = self._legacy_add_intents.get(request_id)
         if intents is None:
             return
         try:
             intents.remove(intent)
         except ValueError:
             # A lifecycle boundary already cleared the intent table; the
-            # admission-slot ownership was retired with that generation.
+            # admission-slot ownership was retired with that generation. Still
+            # repair an empty key left by an interrupted retirement.
+            if not intents:
+                self._legacy_add_intents.pop(request_id, None)
             return
+        except BaseException:
+            if not intents:
+                self._legacy_add_intents.pop(request_id, None)
+            raise
         if not intents:
-            del self._legacy_add_intents[id(request)]
+            self._legacy_add_intents.pop(request_id, None)
 
     def _emit_monitor(self, event: _MonitorEvent) -> None:
         """Dispatch one recorded hook outside locks and isolate ordinary errors."""
@@ -1110,17 +1293,24 @@ class BackendDupeFilter:
         )
 
         raw_strategy = settings.get("SCRAPY_DEDUP_STRATEGY", DedupeStrategy.SET.value)
-        if raw_strategy is None or raw_strategy == "":
-            raw_strategy = DedupeStrategy.SET.value
-        try:
-            strategy = DedupeStrategy(raw_strategy)
-        except ValueError as e:
+        if raw_strategy is None or (type(raw_strategy) is str and raw_strategy == ""):
+            strategy: DedupeStrategy | None = DedupeStrategy.SET
+        elif type(raw_strategy) is DedupeStrategy:
+            strategy = raw_strategy
+        elif type(raw_strategy) is str:
+            strategy = next(
+                (member for member in DedupeStrategy if member.value == raw_strategy),
+                None,
+            )
+        else:
+            strategy = None
+        if strategy is None:
             valid = ", ".join(repr(m.value) for m in DedupeStrategy)
             raise ConfigurationError(
-                f"Invalid SCRAPY_DEDUP_STRATEGY {raw_strategy!r}. Valid: {valid}.",
+                f"Invalid SCRAPY_DEDUP_STRATEGY. Valid: {valid}.",
                 setting_name="SCRAPY_DEDUP_STRATEGY",
-                setting_value=str(raw_strategy),
-            ) from e
+                setting_value=raw_strategy,
+            )
         manager = connection_manager if strategy is DedupeStrategy.SET else None
         manager_lease = None
         owns_manager = (
@@ -1139,6 +1329,11 @@ class BackendDupeFilter:
                 settings=backend_settings,
             )
             manager = manager_lease.manager
+            # Ownership of this internally acquired lease belongs to the
+            # dupefilter itself. ``owns_connection_manager`` only governs a
+            # caller-supplied manager; honoring False here would leak the
+            # acquire on close or factory rollback.
+            owns_manager = True
         membership_filter: MembershipFilter | None = None
         factory_failure: BaseException | None = None
         try:
@@ -1201,9 +1396,9 @@ class BackendDupeFilter:
                 settings,
                 "SCRAPY_DUPEFILTER_CLEAR_ON_OPEN",
             )
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise ConfigurationError(
-                    f"SCRAPY_DUPEFILTER_KEY must be a string, got {key!r}.",
+                    "SCRAPY_DUPEFILTER_KEY must be a string.",
                     setting_name="SCRAPY_DUPEFILTER_KEY",
                     setting_value=key,
                 )
@@ -1369,10 +1564,10 @@ class BackendDupeFilter:
                 if spider is self._opened_spider:
                     return
                 raise RuntimeError("dupefilter is already open for a different spider")
-            self._set_lifecycle_state_locked(_OPENING)
-            self._open_owner_token = open_owner
-            self._close_requested = False
             try:
+                self._set_lifecycle_state_locked(_OPENING)
+                self._open_owner_token = open_owner
+                self._close_requested = False
                 # Drain every call admitted before the opening boundary before
                 # retiring its local receipts.  Otherwise a request finishing
                 # between the reset and the wait could publish an old-generation
@@ -1394,34 +1589,44 @@ class BackendDupeFilter:
                 self._filter.open()
                 if self.clear_on_open:
                     self._filter.clear()
+            if self.clear_on_open:
+                with self._lifecycle_condition:
+                    # clear-on-open is a successful clear boundary, so retire all
+                    # pre-open receipts and local shadow state only after the
+                    # filter callback has completed.  The opening boundary already
+                    # advanced the epoch; avoid a second generation bump for the
+                    # successful clear while still dropping any local state
+                    # produced by setup.
+                    self._clear_retry_allowances(
+                        advance_epoch=False,
+                        clear_reservations=True,
+                    )
+            with self._lifecycle_condition:
+                if self._open_owner_token is not open_owner:
+                    raise RuntimeError("dupefilter open ownership changed")
+                self._opened_spider = spider
+                self._open_owner_token = None
+                self._set_lifecycle_state_locked(_OPEN)
+                self._lifecycle_condition.notify_all()
         except BaseException as exc:
             open_failure = exc
-
-        if open_failure is None and self.clear_on_open:
-            with self._lifecycle_condition:
-                # clear-on-open is a successful clear boundary, so retire all
-                # pre-open receipts and local shadow state only after the filter
-                # callback has completed.  The opening boundary already advanced
-                # the epoch; avoid a second generation bump for the successful
-                # clear while still dropping any local state produced by setup.
-                self._clear_retry_allowances(
-                    advance_epoch=False,
-                    clear_reservations=True,
-                )
 
         if open_failure is not None:
             cleanup_failed = False
             reserved = False
+            release_attempt_token = object()
             try:
                 with self._lifecycle_condition:
                     reserved = self._reserve_release_locked(
                         self._direct_release_owner,
                         get_ident(),
+                        attempt_token=release_attempt_token,
                         opening_owner=open_owner,
                     )
                 if reserved:
                     self._run_reserved_release()
             except BaseException:
+                self._abandon_unstarted_release(release_attempt_token)
                 cleanup_failed = True
             if cleanup_failed:
                 try:
@@ -1429,14 +1634,6 @@ class BackendDupeFilter:
                 except BaseException:
                     pass
             raise open_failure
-
-        with self._lifecycle_condition:
-            if self._open_owner_token is not open_owner:
-                raise RuntimeError("dupefilter open ownership changed")
-            self._opened_spider = spider
-            self._open_owner_token = None
-            self._set_lifecycle_state_locked(_OPEN)
-            self._lifecycle_condition.notify_all()
 
     def _open_authoritative_async(
         self,
@@ -1592,10 +1789,41 @@ class BackendDupeFilter:
     def release(self, owner_token: object, reason: str) -> None:
         """Retryably close for one exact owner without holding lifecycle locks."""
         del reason
-        with self._lifecycle_lock:
-            reserved = self._reserve_release_locked(owner_token, get_ident())
-        if reserved:
-            self._run_reserved_release()
+        attempt_token = object()
+        try:
+            with self._lifecycle_lock:
+                reserved = self._reserve_release_locked(
+                    owner_token,
+                    get_ident(),
+                    attempt_token=attempt_token,
+                )
+            if reserved:
+                self._run_reserved_release()
+        except BaseException:
+            self._abandon_unstarted_release(attempt_token)
+            raise
+
+    def _abandon_unstarted_release(self, attempt_token: object) -> None:
+        """Clear an interrupted reservation that never entered cleanup.
+
+        Once a release reservation is published, an interruption before
+        ``_close_locked`` starts would strand ``_release_in_progress``: retries
+        from the same thread treated themselves as re-entrant and other threads
+        were rejected as concurrent. Only the exact attempt that owns the
+        reservation may clear it; lifecycle state stays CLOSING so an authorized
+        owner can retry the close.
+        """
+        try:
+            with self._lifecycle_condition:
+                if self._release_attempt_token is not attempt_token:
+                    return
+                self._release_in_progress = False
+                self._release_thread_id = None
+                self._release_attempt_token = None
+                self._lifecycle_condition.notify_all()
+        except BaseException:
+            # Best effort while an outer control signal unwinds.
+            pass
 
     def _authorize_release_owner_alias(self, owner_token: object) -> None:
         """Authorize one composite owner to resume direct-owner cleanup.
@@ -1604,7 +1832,7 @@ class BackendDupeFilter:
         the supplied stable token access to this lifecycle's release reservation.
         """
         with self._lifecycle_lock:
-            if self._closed:
+            if self._lifecycle_state == _CLOSED:
                 return
             if any(alias is owner_token for alias in self._release_owner_aliases):
                 return
@@ -1628,23 +1856,25 @@ class BackendDupeFilter:
         owner_token: object,
         thread_id: int,
         *,
+        attempt_token: object,
         opening_owner: _MonitorFenceToken | None = None,
     ) -> bool:
         """Atomically stop admission and reserve one close attempt."""
         if self._lifecycle_state == _CLOSED:
             return False
+        clear_open_owner = False
         if self._lifecycle_state == _OPENING:
             open_owner = self._open_owner_token
             if opening_owner is not None and open_owner is opening_owner:
                 # A failed opener transfers its still-live transition directly to
                 # cleanup. No peer can observe an idle lifecycle between them.
-                self._open_owner_token = None
+                clear_open_owner = True
             elif open_owner is not None and open_owner.active:
                 raise RuntimeError("dupefilter open is already in progress")
             else:
                 # The opening frame has unwound without terminal publication.
                 # Reclaim package state for close without replaying filter.open().
-                self._open_owner_token = None
+                clear_open_owner = True
         if (
             self._lifecycle_transition_thread_id == thread_id
             and self._clear_in_progress
@@ -1652,20 +1882,33 @@ class BackendDupeFilter:
             raise RuntimeError("dupefilter close re-entered an active clear")
         if self._active_operation_threads.get(thread_id, 0):
             raise RuntimeError("dupefilter close re-entered an active operation")
-        if self._release_owner_token is None:
-            self._release_owner_token = owner_token
-        elif not self._release_owners_are_aliases(
-            self._release_owner_token, owner_token
+        if (
+            self._release_owner_token is not None
+            and not self._release_owners_are_aliases(
+                self._release_owner_token, owner_token
+            )
         ):
             raise RuntimeError("dupefilter close is owned by another caller")
         if self._release_in_progress:
             if self._release_thread_id == thread_id:
                 return False
             raise RuntimeError("dupefilter close is already in progress")
-        self._release_in_progress = True
-        self._release_thread_id = thread_id
-        self._close_requested = self._lifecycle_state == _CLEARING
+        # Publish the attempt token first so an interruption anywhere in this
+        # mutation block can be recognized and abandoned by the exact caller.
+        self._release_attempt_token = attempt_token
+        if clear_open_owner:
+            self._open_owner_token = None
+        if self._release_owner_token is None:
+            self._release_owner_token = owner_token
+        # Preserve a close request that was already recorded while a clear was
+        # in flight: a retried close can still be waiting on that same clear,
+        # which must not restore the pre-clear admission state when it ends.
+        self._close_requested = (
+            self._close_requested or self._lifecycle_state == _CLEARING
+        )
         self._opened_spider = None
+        self._release_thread_id = thread_id
+        self._release_in_progress = True
         self._set_lifecycle_state_locked(_CLOSING)
         self._lifecycle_condition.notify_all()
         return True
@@ -1678,6 +1921,7 @@ class BackendDupeFilter:
             with self._lifecycle_condition:
                 self._release_in_progress = False
                 self._release_thread_id = None
+                self._release_attempt_token = None
                 self._lifecycle_condition.notify_all()
 
     def _close_locked(self) -> None:
@@ -1748,12 +1992,15 @@ class BackendDupeFilter:
                 or self.connection_manager is None
                 or self._manager_released
             ):
-                self._close_requested = False
-                self._set_lifecycle_state_locked(_CLOSED)
-                # Terminal close has no future monitor dispatch. Drop retained
-                # Request references and invalidate any interrupted drainer.
+                # Release retained telemetry before publishing the terminal
+                # state. If clearing is interrupted, the lifecycle remains
+                # CLOSING so a retry can finish teardown; publishing CLOSED
+                # first would make later close calls idempotent no-ops while
+                # Request references stayed pinned in the FIFO.
                 self._monitor_events.clear()
                 self._monitor_drain_token = None
+                self._close_requested = False
+                self._set_lifecycle_state_locked(_CLOSED)
         if primary_error is not None:
             raise primary_error
 
@@ -1767,16 +2014,21 @@ class BackendDupeFilter:
                     "dupefilter lifecycle transition is already in progress"
                 )
             prior_state = self._lifecycle_state
-            self._set_lifecycle_state_locked(_CLEARING)
-            self._clear_in_progress = True
-            self._lifecycle_transition_thread_id = get_ident()
             succeeded = False
             try:
+                self._set_lifecycle_state_locked(_CLEARING)
+                self._clear_in_progress = True
+                self._lifecycle_transition_thread_id = get_ident()
                 self._wait_for_quiescence_locked(include_reservations=False)
             except BaseException:
                 self._clear_in_progress = False
                 self._lifecycle_transition_thread_id = None
-                self._set_lifecycle_state_locked(prior_state)
+                # A concurrent close request has already published CLOSING;
+                # restoring the pre-clear state here would reopen admission
+                # while close still owns the lifecycle.
+                self._set_lifecycle_state_locked(
+                    _CLOSING if self._close_requested else prior_state
+                )
                 self._lifecycle_condition.notify_all()
                 raise
 
@@ -1786,17 +2038,22 @@ class BackendDupeFilter:
             succeeded = True
         finally:
             with self._lifecycle_condition:
-                if succeeded:
-                    # Publish only after remote clear succeeds; every receipt from
-                    # the old epoch has already settled at this point.
-                    self._clear_retry_allowances()
-                self._clear_in_progress = False
-                self._lifecycle_transition_thread_id = None
-                if self._close_requested:
-                    self._set_lifecycle_state_locked(_CLOSING)
-                else:
-                    self._set_lifecycle_state_locked(prior_state)
-                self._lifecycle_condition.notify_all()
+                try:
+                    if succeeded:
+                        # Publish only after remote clear succeeds; every receipt from
+                        # the old epoch has already settled at this point.
+                        self._clear_retry_allowances()
+                finally:
+                    # Always leave the CLEARING transition even if local retirement
+                    # is interrupted; otherwise the filter can never admit or clear
+                    # again for the rest of the process.
+                    self._clear_in_progress = False
+                    self._lifecycle_transition_thread_id = None
+                    if self._close_requested:
+                        self._set_lifecycle_state_locked(_CLOSING)
+                    else:
+                        self._set_lifecycle_state_locked(prior_state)
+                    self._lifecycle_condition.notify_all()
 
     def log(self, request: Request, spider: Spider) -> None:
         """Log a filtered request.
@@ -1936,9 +2193,16 @@ class BackendDupeFilter:
                             # registration (see
                             # ``_compensate_interrupted_legacy_add_locked``),
                             # mirroring the transactional owner-intent protocol.
-                            legacy_add_intent = self._register_legacy_add_intent_locked(
+                            # Bind the caller local before publication so an
+                            # interruption across the helper return cannot leave
+                            # an unaddressable table entry behind.
+                            legacy_add_intent = _PendingLegacyAddIntent(
+                                encoded_fingerprint
+                            )
+                            self._register_legacy_add_intent_locked(
                                 request,
                                 encoded_fingerprint,
+                                intent=legacy_add_intent,
                             )
 
                     # The filter/backend callback is deliberately outside the lifecycle
@@ -1975,11 +2239,13 @@ class BackendDupeFilter:
                             reservation = None
                         elif not transactional:
                             if reservation_state is not None:
+                                assert legacy_add_intent is not None  # nosec B101
                                 self._new_legacy_reservation_locked(
                                     request,
                                     encoded_fingerprint,
                                     fingerprint,
                                     allowance_slot_reserved=legacy_slot_reserved,
+                                    intent=legacy_add_intent,
                                 )
                                 legacy_slot_reserved = False
                             self._retire_legacy_add_intent_locked(
@@ -2036,13 +2302,13 @@ class BackendDupeFilter:
 
         Args:
             request: The request to check.
-            intent: This invocation's pre-publish intent. ``slot_reserved`` is
-                maintained at every admission-slot ownership change so the
-                caller's BaseException compensation can decide exactly whether
-                a marker may have been written without a receipt.
+            intent: This invocation's pre-publish intent, which owns the
+                admission slot in the retry ledger until publication or release
+                so the caller's BaseException compensation can decide exactly
+                whether a marker may have been written without a receipt.
 
         Returns:
-            ``(seen, reservation_state, slot_reserved)`` for this invocation only.
+            ``(seen, reservation_state, slot_owned)`` for this invocation only.
         """
         del request
 
@@ -2055,8 +2321,7 @@ class BackendDupeFilter:
         # under the shared lock is the linearization point, so concurrent callers
         # cannot consume the same allowance twice. The underlying retained marker
         # makes every other caller a duplicate before and after that one retry.
-        if self._consume_retry_allowance(encoded_fingerprint):
-            intent.slot_reserved = True
+        if self._consume_retry_allowance(encoded_fingerprint, owner=intent):
             monitor_events.append(("on_dedup_miss", (fingerprint,)))
             return False, "allowance", True
 
@@ -2065,7 +2330,7 @@ class BackendDupeFilter:
         # previously durable marker remains a duplicate; an unseen item is
         # admitted without a marker and can therefore never become an
         # unreachable failed-work ghost.
-        if not self._reserve_retry_allowance_slot():
+        if not self._reserve_retry_allowance_slot(intent):
             if self._note_retry_allowance_backpressure():
                 diagnostics.append("retry_allowance_overflow")
             try:
@@ -2089,13 +2354,10 @@ class BackendDupeFilter:
             monitor_events.append(("on_dedup_miss", (fingerprint,)))
             return False, None, False
 
-        intent.slot_reserved = True
-
         try:
             added = self._filter.add(encoded_fingerprint)
         except NotImplementedError as exc:
-            self._release_retry_allowance_slot()
-            intent.slot_reserved = False
+            self._release_retry_allowance_slot(intent)
             raise RuntimeError(
                 "Configured backend does not support set/duplicate filtering; "
                 "use a backend with SetBackend or disable BackendDupeFilter."
@@ -2119,8 +2381,7 @@ class BackendDupeFilter:
             # full). ``FilterFull`` is caught by TYPE (not by string-matching the
             # message), so the cuckoo layer is free to reword its message without
             # silently disabling this guard.
-            self._release_retry_allowance_slot()
-            intent.slot_reserved = False
+            self._release_retry_allowance_slot(intent)
             self._handle_filter_full(fingerprint, monitor_events, diagnostics)
             return False, None, False
         except (BackendConnectionError, CircuitBreakerOpenError) as exc:
@@ -2139,21 +2400,25 @@ class BackendDupeFilter:
             # strictly better than crawl death. Distinct from the NotImplementedError
             # arm (unsupported backend, still raises RuntimeError) and the FilterFull
             # arm (filter at capacity).
-            self._release_retry_allowance_slot()
-            intent.slot_reserved = False
+            self._release_retry_allowance_slot(intent)
             self._handle_backend_error(fingerprint, exc, monitor_events, diagnostics)
             return False, None, False
         except BaseException:
             # A process-control interruption may land after the backend write
             # took effect but before ``add`` returns. The invocation's reserved
-            # admission slot is intentionally retained on the intent so the
-            # caller's BaseException compensation converts it into one
+            # admission slot is intentionally retained in the slot-owner ledger
+            # so the caller's BaseException compensation converts it into one
             # ``forget``-semantics retry allowance; releasing it here would
             # strand a possibly-written marker as a permanent ghost.
             raise
 
         # add() returns True when the item was newly added; a duplicate maps to False.
         seen = not added
+        if not added:
+            # No marker was written by this invocation; release its slot before
+            # building telemetry so an interruption here cannot be mistaken for
+            # a possibly-written marker by the outer compensation.
+            self._release_retry_allowance_slot(intent)
         # Memory historically emitted its at-cap signal inside ``add`` before the
         # outer miss hook, and skipped it for the duplicate early-return. Preserve
         # that cadence and ordering while deferring the callback outside the lock.
@@ -2165,11 +2430,7 @@ class BackendDupeFilter:
                 # Cuckoo's long-public ``capacity`` is physical slot count. Its
                 # configured target is the actionable monitoring denominator;
                 # other filters continue to use their existing capacity property.
-                cap = getattr(
-                    self._filter,
-                    "configured_capacity",
-                    getattr(self._filter, "capacity", None),
-                )
+                cap = self._filter_saturation_capacity()
                 saturation_event = (
                     "on_filter_saturation",
                     (len(self._filter), cap),
@@ -2188,9 +2449,6 @@ class BackendDupeFilter:
         # case was queued above to preserve its insertion-only event order.
         if not is_memory_filter and saturation_event is not None:
             monitor_events.append(saturation_event)
-        if not added:
-            self._release_retry_allowance_slot()
-            intent.slot_reserved = False
         return seen, "added" if added else None, added
 
     def _request_seen_for_scheduler_unlocked(
@@ -2232,11 +2490,7 @@ class BackendDupeFilter:
             if not isinstance(self._filter, MemoryMembershipFilter):
                 saturation = getattr(self._filter, "saturation", None)
                 if saturation is not None:
-                    capacity = getattr(
-                        self._filter,
-                        "configured_capacity",
-                        getattr(self._filter, "capacity", None),
-                    )
+                    capacity = self._filter_saturation_capacity()
                     monitor_events.append(
                         ("on_filter_saturation", (len(self._filter), capacity))
                     )
@@ -2279,11 +2533,7 @@ class BackendDupeFilter:
                         if not is_memory_filter or added:
                             saturation = getattr(self._filter, "saturation", None)
                             if saturation is not None:
-                                capacity = getattr(
-                                    self._filter,
-                                    "configured_capacity",
-                                    getattr(self._filter, "capacity", None),
-                                )
+                                capacity = self._filter_saturation_capacity()
                                 saturation_event = (
                                     "on_filter_saturation",
                                     (len(self._filter), capacity),
@@ -2421,42 +2671,63 @@ class BackendDupeFilter:
         """
         if intent is None:
             return
-        intents = self._legacy_add_intents.get(id(request))
+        request_id = id(request)
+        intents = self._legacy_add_intents.get(request_id)
         if intents is not None:
             try:
                 intents.remove(intent)
             except ValueError:
-                # A lifecycle boundary already cleared the intent table; the
-                # interrupted generation cannot own a live admission slot.
-                return
-            if not intents:
-                del self._legacy_add_intents[id(request)]
-        if not intent.slot_reserved:
+                # A lifecycle boundary already cleared the intent table, or the
+                # receipt-publication path retired this intent before its
+                # interruption. Repair an empty key that an interruption inside
+                # retirement could have left behind, then decide whether the
+                # invocation still owns an admission slot.
+                if not intents:
+                    self._legacy_add_intents.pop(request_id, None)
+                if intent not in self._retry_allowance_slot_owners:
+                    return
+            else:
+                if not intents:
+                    self._legacy_add_intents.pop(request_id, None)
+        if intent not in self._retry_allowance_slot_owners:
             # No marker could have been written by this invocation (volatile
             # hit, backpressured probe, degradation, or duplicate admission).
             return
-        receipt = self._legacy_reservation_for_request_locked(
-            request,
-            pending_only=True,
-        )
-        if (
-            receipt is not None
-            and receipt.fingerprint == intent.fingerprint
-            and receipt.allowance_slot_reserved
-        ):
-            # The receipt publication completed and already owns the slot; the
-            # scheduler's settle/forget path remains the recovery owner.
-            return
-        self._grant_retry_allowance(intent.fingerprint, reserved_slot=True)
+        for table in (self._legacy_reservations, self._legacy_handoffs):
+            for receipt in table.get(id(request), ()):
+                if receipt.intent is intent:
+                    # This invocation's own receipt publication completed and
+                    # shares the intent's slot ownership; the scheduler's
+                    # settle/forget path remains the recovery owner. A handoff
+                    # receipt has already moved out of the pending table, so
+                    # both tables must be checked.
+                    return
+        self._grant_retry_allowance(intent.fingerprint, owner=intent)
 
     def _discard_reservation(self, reservation: _DedupReservation) -> None:
-        """Forget one receipt without mutating membership state."""
-        if self._active_reservations.get(id(reservation)) is reservation:
-            del self._active_reservations[id(reservation)]
-        owner_reservation = self._reservations_by_owner.get(id(reservation.owner))
-        if owner_reservation is reservation:
-            del self._reservations_by_owner[id(reservation.owner)]
-        self._lifecycle_condition.notify_all()
+        """Forget one receipt without mutating membership state.
+
+        Repairs both index deletions across an asynchronous interruption before
+        propagating the signal so an aborted commit/rollback cannot leave a
+        strong owner intent referenced only by the secondary index.
+        """
+        reservation_id = id(reservation)
+        owner_id = id(reservation.owner)
+        failure: BaseException | None = None
+        for _attempt in range(2):
+            try:
+                if self._active_reservations.get(reservation_id) is reservation:
+                    del self._active_reservations[reservation_id]
+                if self._reservations_by_owner.get(owner_id) is reservation:
+                    del self._reservations_by_owner[owner_id]
+                self._lifecycle_condition.notify_all()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                continue
+            break
+        if failure is not None:
+            raise failure
 
     def consume_reservation(self, request: Request) -> bool:
         """Consume exactly one pending legacy receipt for ``request``.
@@ -2466,7 +2737,10 @@ class BackendDupeFilter:
         repeated or concurrent call cannot consume a sibling invocation's receipt.
         """
         with self._lifecycle_condition:
-            if request not in self._pending_reservations:
+            if (
+                request not in self._pending_reservations
+                and id(request) not in self._legacy_reservations
+            ):
                 return False
             reservation = self._legacy_reservation_for_request_locked(
                 request,
@@ -2474,22 +2748,56 @@ class BackendDupeFilter:
             )
             if reservation is None or reservation.epoch != self._reservation_epoch:
                 if id(request) not in self._legacy_reservations:
-                    self._pending_reservations.discard(request)
+                    self._discard_pending_request(request)
                 return False
-            self._remove_receipt_from_table_locked(
-                self._legacy_reservations,
-                reservation,
-            )
-            # A current scheduler handoff supersedes any old-generation tombstone
-            # for this Request; subsequent forget() calls now select this exact
-            # handoff rather than being conservatively ignored.
-            self._legacy_retired_requests.discard(request)
-            reservation.consumed = True
-            reservation.consumer_thread_id = get_ident()
-            self._legacy_handoffs.setdefault(id(request), deque()).append(reservation)
-            if id(request) not in self._legacy_reservations:
-                self._pending_reservations.discard(request)
-            self._lifecycle_condition.notify_all()
+            request_id = id(request)
+            was_retired = request in self._legacy_retired_requests
+            try:
+                reservation.consumed = True
+                reservation.consumer_thread_id = get_ident()
+                self._legacy_handoffs.setdefault(request_id, deque()).append(
+                    reservation
+                )
+                self._remove_receipt_from_table_locked(
+                    self._legacy_reservations,
+                    reservation,
+                )
+                # A current scheduler handoff supersedes any old-generation tombstone
+                # for this Request; subsequent forget() calls now select this exact
+                # handoff rather than being conservatively ignored.
+                self._discard_retired_request(request)
+                if request_id not in self._legacy_reservations:
+                    self._discard_pending_request(request)
+                self._lifecycle_condition.notify_all()
+            except BaseException:
+                # An interruption anywhere in the table move must leave the
+                # receipt selectable in the pending table instead of vanishing
+                # while its marker and admission-slot ownership remain live.
+                handoffs = self._legacy_handoffs.get(request_id)
+                if handoffs is not None:
+                    for index, candidate in enumerate(handoffs):
+                        if candidate is reservation:
+                            del handoffs[index]
+                            break
+                    if not handoffs:
+                        self._legacy_handoffs.pop(request_id, None)
+                reservation.consumed = False
+                reservation.consumer_thread_id = None
+                pending = self._legacy_reservations.get(request_id)
+                if pending is None or all(
+                    candidate is not reservation for candidate in pending
+                ):
+                    self._legacy_reservations.setdefault(
+                        request_id, deque()
+                    ).appendleft(reservation)
+                if was_retired:
+                    self._add_retired_request(request)
+                try:
+                    self._pending_reservations.add(request)
+                except TypeError:
+                    pass
+                self._lifecycle_condition.notify_all()
+                raise
             return True
 
     def settle_reservation(self, request: Request) -> bool:
@@ -2560,59 +2868,69 @@ class BackendDupeFilter:
                 return
             reservation.settling = True
 
-        with self._admit_operation("forget", reservation=reservation) as operation:
-            if operation is None:
-                return
-            retry_allowance_needed = False
-            try:
-                with self._filter_operation_scope(request):
-                    try:
-                        self._filter.remove(reservation.fingerprint)
-                    except NotImplementedError:
-                        retry_allowance_needed = True
-                    except (BackendConnectionError, CircuitBreakerOpenError) as exc:
-                        retry_allowance_needed = True
-                        self._handle_forget_backend_error(
-                            exc,
-                            pending_monitor_events,
-                            pending_diagnostics,
+        try:
+            with self._admit_operation("forget", reservation=reservation) as operation:
+                if operation is None:
+                    return
+                retry_allowance_needed = False
+                try:
+                    with self._filter_operation_scope(request):
+                        try:
+                            self._filter.remove(reservation.fingerprint)
+                        except NotImplementedError:
+                            retry_allowance_needed = True
+                        except (BackendConnectionError, CircuitBreakerOpenError) as exc:
+                            retry_allowance_needed = True
+                            self._handle_forget_backend_error(
+                                exc,
+                                pending_monitor_events,
+                                pending_diagnostics,
+                            )
+                        except BaseException:
+                            # A control interruption may occur after a remote remove
+                            # took effect or before it did.  Keep one retry path and
+                            # re-raise the control signal after the receipt is settled.
+                            retry_allowance_needed = True
+                            raise
+                finally:
+                    if retry_allowance_needed:
+                        # A receipt-owned slot makes this conversion exact and cannot
+                        # evict another failed-work allowance.
+                        self._grant_retry_allowance(
+                            reservation.fingerprint,
+                            reserved_slot=reservation.allowance_slot_reserved,
+                            reservation=reservation,
                         )
-                    except BaseException:
-                        # A control interruption may occur after a remote remove
-                        # took effect or before it did.  Keep one retry path and
-                        # re-raise the control signal after the receipt is settled.
-                        retry_allowance_needed = True
-                        raise
-            finally:
-                if retry_allowance_needed:
-                    # A receipt-owned slot makes this conversion exact and cannot
-                    # evict another failed-work allowance.
-                    self._grant_retry_allowance(
-                        reservation.fingerprint,
-                        reserved_slot=reservation.allowance_slot_reserved,
-                        reservation=reservation,
-                    )
-                with self._lifecycle_condition:
-                    self._remove_legacy_reservation_locked(reservation)
-                    drain_token, should_warn_overflow = (
-                        self._queue_monitor_events_unlocked(
-                            request,
-                            pending_monitor_events,
+                    with self._lifecycle_condition:
+                        self._remove_legacy_reservation_locked(reservation)
+                        drain_token, should_warn_overflow = (
+                            self._queue_monitor_events_unlocked(
+                                request,
+                                pending_monitor_events,
+                            )
                         )
-                    )
+        finally:
+            # A control interruption during admission (or inside the settlement
+            # path before the receipt was removed) must not leave the selected
+            # receipt permanently skipped as ``settling``; otherwise the marker
+            # would remain unreachable to a retry of ``forget``.
+            with self._lifecycle_condition:
+                if reservation.settling:
+                    reservation.settling = False
+                    self._lifecycle_condition.notify_all()
         self._emit_continuation_diagnostics(pending_diagnostics)
         self._dispatch_queued_monitor_events(drain_token, should_warn_overflow)
 
-    def _reserve_retry_allowance_slot(self) -> bool:
-        """Reserve bounded recovery capacity before adding a legacy marker."""
+    def _reserve_retry_allowance_slot(self, owner: object) -> bool:
+        """Reserve bounded recovery capacity owned by ``owner`` before adding."""
         with self._lifecycle_condition:
             with self._retry_allowance_lock:
                 if (
-                    len(self._retry_allowances) + self._retry_allowance_slots_reserved
+                    len(self._retry_allowances) + len(self._retry_allowance_slot_owners)
                     >= self._retry_allowance_limit
                 ):
                     return False
-                self._retry_allowance_slots_reserved += 1
+                self._retry_allowance_slot_owners.add(owner)
                 return True
 
     def _note_retry_allowance_backpressure(self) -> bool:
@@ -2624,15 +2942,14 @@ class BackendDupeFilter:
                 self._retry_allowance_overflow_warned = True
                 return True
 
-    def _release_retry_allowance_slot_locked(self) -> None:
+    def _release_retry_allowance_slot_locked(self, owner: object) -> None:
         """Release a pre-admission slot while the lifecycle lock is held."""
-        if self._retry_allowance_slots_reserved:
-            self._retry_allowance_slots_reserved -= 1
+        self._retry_allowance_slot_owners.discard(owner)
 
-    def _release_retry_allowance_slot(self) -> None:
-        """Release a pre-admission slot outside filter callbacks."""
+    def _release_retry_allowance_slot(self, owner: object) -> None:
+        """Release one exact pre-admission slot outside filter callbacks."""
         with self._lifecycle_condition:
-            self._release_retry_allowance_slot_locked()
+            self._release_retry_allowance_slot_locked(owner)
 
     def _grant_retry_allowance(
         self,
@@ -2640,10 +2957,14 @@ class BackendDupeFilter:
         *,
         reserved_slot: bool = False,
         reservation: _LegacyReservation | None = None,
+        owner: object | None = None,
     ) -> bool:
         """Insert one exact recovery allowance without evicting another.
 
-        A reserved slot is normally carried by the legacy receipt.  The
+        A reserved slot is owned by one exact identity (the pre-publish intent
+        or, for direct receipt construction, the receipt itself). Ownership is
+        removed in the same locked section that inserts the allowance so an
+        interruption cannot decrement an unrelated reservation. The
         ``reserved_slot=False`` path is retained for older/custom callers; when
         the ledger is full it refuses admission and leaves the underlying marker
         untouched rather than silently forgetting how to recover it.
@@ -2652,27 +2973,41 @@ class BackendDupeFilter:
         inserted = False
         with self._lifecycle_condition:
             with self._retry_allowance_lock:
+                owners = self._retry_allowance_slot_owners
+                slot_owner = owner
+                if slot_owner is None and reservation is not None:
+                    slot_owner = self._legacy_reservation_slot_owner(reservation)
+                owns_slot = slot_owner is not None and slot_owner in owners
+                if slot_owner is None and reserved_slot:
+                    owns_slot = True
                 if fingerprint in self._retry_allowances:
                     self._retry_allowances.move_to_end(fingerprint)
-                    if reserved_slot:
-                        # Clear the receipt flag while the same lifecycle lock still
-                        # owns the slot conversion.  Otherwise a concurrent request
-                        # can reserve the just-released counter and the later receipt
-                        # cleanup would decrement that unrelated reservation.
+                    if owns_slot:
+                        if slot_owner is not None:
+                            owners.discard(slot_owner)
                         if reservation is not None:
                             reservation.allowance_slot_reserved = False
-                        self._release_retry_allowance_slot_locked()
                     return True
-                if reserved_slot:
-                    # The receipt-owned slot is the admission guarantee; it is
-                    # converted atomically and cannot collide with another grant.
+                if owns_slot:
+                    # The owned slot is the admission guarantee; convert it to an
+                    # allowance without consulting (or evicting) another entry.
+                    try:
+                        if slot_owner is not None:
+                            owners.remove(slot_owner)
+                        self._retry_allowances[fingerprint] = None
+                    except BaseException:
+                        if (
+                            slot_owner is not None
+                            and slot_owner not in owners
+                            and fingerprint not in self._retry_allowances
+                        ):
+                            owners.add(slot_owner)
+                        raise
                     if reservation is not None:
                         reservation.allowance_slot_reserved = False
-                    self._release_retry_allowance_slot_locked()
-                    self._retry_allowances[fingerprint] = None
                     inserted = True
                 elif (
-                    len(self._retry_allowances) + self._retry_allowance_slots_reserved
+                    len(self._retry_allowances) + len(owners)
                     >= self._retry_allowance_limit
                 ):
                     if not self._retry_allowance_overflow_warned:
@@ -2691,16 +3026,32 @@ class BackendDupeFilter:
                 pass
         return inserted
 
-    def _consume_retry_allowance(self, fingerprint: bytes) -> bool:
-        """Atomically consume at most one allowance for ``fingerprint``."""
+    def _consume_retry_allowance(
+        self,
+        fingerprint: bytes,
+        owner: object | None = None,
+    ) -> bool:
+        """Atomically consume at most one allowance for ``fingerprint``.
+
+        The consuming invocation becomes the new slot owner before the allowance
+        is removed, so an interruption leaves either the original allowance or
+        the reserved slot (which compensation can convert back), never neither.
+        """
         with self._lifecycle_condition:
             with self._retry_allowance_lock:
                 if fingerprint not in self._retry_allowances:
                     return False
-                del self._retry_allowances[fingerprint]
+                slot_owner = owner if owner is not None else object()
+                owners = self._retry_allowance_slot_owners
+                try:
+                    owners.add(slot_owner)
+                    del self._retry_allowances[fingerprint]
+                except BaseException:
+                    if fingerprint in self._retry_allowances:
+                        owners.discard(slot_owner)
+                    raise
                 # The matching request now owns the recovery slot until its queue
                 # handoff is settled or forget() re-arms the allowance.
-                self._retry_allowance_slots_reserved += 1
                 return True
 
     def _clear_retry_allowances(
@@ -2709,32 +3060,53 @@ class BackendDupeFilter:
         advance_epoch: bool = True,
         clear_reservations: bool = True,
     ) -> None:
-        """Reset retry state and optionally retire the current dedup epoch."""
+        """Reset retry state and optionally retire the current dedup epoch.
+
+        Every step here is idempotent. If an asynchronous interruption lands
+        partway through retirement, a bounded repair attempt completes the
+        destructive boundary before the original signal is re-raised; leaving
+        half-retired receipts alive while admission resumes would let a late
+        settlement mutate a replacement generation.
+        """
         with self._lifecycle_condition:
-            with self._retry_allowance_lock:
-                self._retry_allowances.clear()
-                # Reset the one-shot advisory latch alongside the bounded ledger so
-                # a close->open cycle can report backpressure again.
-                self._retry_allowance_overflow_warned = False
-            self._retry_allowance_slots_reserved = 0
-            if clear_reservations:
-                for table in (self._legacy_reservations, self._legacy_handoffs):
-                    for receipts in table.values():
-                        for receipt in receipts:
-                            request = receipt.request_ref()
-                            if request is not None:
-                                self._legacy_retired_requests.add(request)
-                self._pending_reservations.clear()
-                self._active_reservations.clear()
-                self._reservations_by_owner.clear()
-                self._legacy_reservations.clear()
-                self._legacy_handoffs.clear()
-                self._legacy_add_intents.clear()
-                self._volatile_fingerprints.clear()
-                self._volatile_fingerprint_overflow_warned = False
-            if advance_epoch:
-                self._reservation_epoch += 1
-            self._lifecycle_condition.notify_all()
+            target_epoch = self._reservation_epoch + (1 if advance_epoch else 0)
+            primary_error: BaseException | None = None
+            for _attempt in range(2):
+                try:
+                    with self._retry_allowance_lock:
+                        self._retry_allowances.clear()
+                        # Reset the one-shot advisory latch alongside the bounded
+                        # ledger so a close->open cycle can report backpressure
+                        # again.
+                        self._retry_allowance_overflow_warned = False
+                    self._retry_allowance_slot_owners.clear()
+                    if clear_reservations:
+                        for table in (
+                            self._legacy_reservations,
+                            self._legacy_handoffs,
+                        ):
+                            for receipts in table.values():
+                                for receipt in receipts:
+                                    request = receipt.request_ref()
+                                    if request is not None:
+                                        self._add_retired_request(request)
+                        self._pending_reservations.clear()
+                        self._active_reservations.clear()
+                        self._reservations_by_owner.clear()
+                        self._legacy_reservations.clear()
+                        self._legacy_handoffs.clear()
+                        self._legacy_add_intents.clear()
+                        self._volatile_fingerprints.clear()
+                        self._volatile_fingerprint_overflow_warned = False
+                    self._reservation_epoch = target_epoch
+                    self._lifecycle_condition.notify_all()
+                except BaseException as exc:
+                    if primary_error is None:
+                        primary_error = exc
+                    continue
+                break
+            if primary_error is not None:
+                raise primary_error
 
     def _handle_filter_full(
         self,

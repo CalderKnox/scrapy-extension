@@ -52,14 +52,21 @@ if TYPE_CHECKING:
 
 def _require_finite(value: object, name: str) -> float:
     """Return a finite numeric value or reject it before it enters queue state."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be finite, got {value!r}")
     try:
-        normalized = float(value)
-    except (OverflowError, TypeError, ValueError) as e:
-        raise ValueError(f"{name} must be finite, got {value!r}") from e
+        valid = not isinstance(value, bool) and isinstance(value, (int, float))
+    except Exception:
+        valid = False
+    if not valid:
+        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+    typed_value = cast("int | float", value)
+    try:
+        normalized = float(typed_value)
+    except Exception:
+        raise ValueError(
+            f"{name} must be finite, got <{type(value).__name__}>"
+        ) from None
     if not math.isfinite(normalized):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
     return normalized
 
 
@@ -164,6 +171,27 @@ class DelayQueueStrategy(QueueStrategy):
         """
         self._monitor = monitor
 
+    def _emit_delay_depth(self, held: int) -> None:
+        """Best-effort ``queue/delay_depth`` gauge update.
+
+        The monitor callback is extension code: ordinary failures are isolated
+        so a completed queue transition is never falsified by telemetry. Only
+        the fallback debug logger is isolated from process-control exceptions
+        as well, matching the strategy's push/drain contract.
+        """
+        delay_depth_hook_failed = False
+        try:
+            self._monitor.on_delay_depth(held)
+        except Exception:  # noqa: BLE001 — monitor must never crash queue state
+            delay_depth_hook_failed = True
+        if delay_depth_hook_failed:
+            try:
+                logger.debug("on_delay_depth hook raised")
+            except BaseException:
+                # This is fallback telemetry after state is already published.
+                # A diagnostic handler must not turn success into failure.
+                pass
+
     def push(
         self,
         queue_name: str,
@@ -204,20 +232,9 @@ class DelayQueueStrategy(QueueStrategy):
             held = len(self._holding)
         # Risk 3: emit the held-depth gauge so operators can alert before the
         # in-process delay heap grows unbounded (held-delay state is lost on
-        # crash). No-op under NullMonitor; BLE001-guarded so a misbehaving
-        # monitor cannot crash the push path.
-        delay_depth_hook_failed = False
-        try:
-            self._monitor.on_delay_depth(held)
-        except Exception:  # noqa: BLE001 — monitor must never crash push
-            delay_depth_hook_failed = True
-        if delay_depth_hook_failed:
-            try:
-                logger.debug("on_delay_depth hook raised")
-            except BaseException:
-                # This is fallback telemetry after the held item is already published.
-                # A diagnostic handler must not turn the successful push into a failure.
-                pass
+        # crash). No-op under NullMonitor; isolated so a misbehaving monitor
+        # cannot crash the push path.
+        self._emit_delay_depth(held)
         self._warn_over_cap_once(held)
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
@@ -269,18 +286,7 @@ class DelayQueueStrategy(QueueStrategy):
                     (ready_at, next(self._seq), item, normalized_priority),
                 )
                 held = len(self._holding)
-            delay_depth_hook_failed = False
-            try:
-                self._monitor.on_delay_depth(held)
-            except Exception:  # noqa: BLE001 — monitor must never crash push
-                delay_depth_hook_failed = True
-            if delay_depth_hook_failed:
-                try:
-                    logger.debug("on_delay_depth hook raised")
-                except BaseException:
-                    # This is fallback telemetry after the held item is already published.
-                    # A diagnostic handler must not turn the successful push into a failure.
-                    pass
+            self._emit_delay_depth(held)
             self._warn_over_cap_once(held)
 
         return _PreparedQueuePush.local(
@@ -429,18 +435,7 @@ class DelayQueueStrategy(QueueStrategy):
         # R25-D: emit on drain so queue/delay_depth can fall — pre-fix the gauge was
         # push-only and pegged at peak, unable to reflect a drained heap (so an
         # operator's max-held alert could never clear).
-        delay_depth_hook_failed = False
-        try:
-            self._monitor.on_delay_depth(held)
-        except Exception:  # noqa: BLE001 - monitor must not break the drain path
-            delay_depth_hook_failed = True
-        if delay_depth_hook_failed:
-            try:
-                logger.debug("on_delay_depth hook raised")
-            except BaseException:
-                # The held-to-live transfer already completed; fallback telemetry must
-                # not report that successful drain as a failure.
-                pass
+        self._emit_delay_depth(held)
 
     def queue_len(self, queue_name: str) -> int:
         """Return live-queue length plus held-item count.
@@ -472,17 +467,7 @@ class DelayQueueStrategy(QueueStrategy):
             self._connection_manager.get_queue_backend().clear_queue(queue_name)
             self._holding.clear()
         # R25-D: emit 0 so the gauge clears on an explicit flush (was push-only).
-        delay_depth_hook_failed = False
-        try:
-            self._monitor.on_delay_depth(0)
-        except Exception:  # noqa: BLE001 - monitor must not break clear()
-            delay_depth_hook_failed = True
-        if delay_depth_hook_failed:
-            try:
-                logger.debug("on_delay_depth hook raised")
-            except BaseException:
-                # The explicit clear already completed; fallback telemetry is best effort.
-                pass
+        self._emit_delay_depth(0)
 
     def close(self) -> None:
         """Release resources, warning about any held (delayed) items.
@@ -509,6 +494,9 @@ class DelayQueueStrategy(QueueStrategy):
                 # The terminal state is already committed; warning handlers are
                 # advisory and must not revive held work or make close fail.
                 pass
+            # The discarded held items no longer exist; clear the gauge so an
+            # operator alert cannot stay pegged after shutdown cleanup.
+            self._emit_delay_depth(0)
 
     def snapshot(self) -> bytes | None:
         """Serialize the holding heap for restart recovery (initiative #3).
@@ -571,12 +559,12 @@ class DelayQueueStrategy(QueueStrategy):
             now = _require_finite(self._clock(), "clock value")
             downtime = 0.0
             if version == 2:
-                snapshot_wall_time = float(data["snapshot_wall_time"])
-                current_wall_time = float(self._wall_clock())
-                if not math.isfinite(snapshot_wall_time) or not math.isfinite(
-                    current_wall_time
-                ):
-                    raise ValueError("wall clock is not finite")
+                snapshot_wall_time = _require_finite(
+                    data["snapshot_wall_time"], "snapshot_wall_time"
+                )
+                current_wall_time = _require_finite(
+                    self._wall_clock(), "wall clock value"
+                )
                 downtime = max(0.0, current_wall_time - snapshot_wall_time)
 
             recovered_entries: list[tuple[float, float, int, bytes, float]] = []
@@ -594,12 +582,10 @@ class DelayQueueStrategy(QueueStrategy):
                 else:
                     # v1 absolute monotonic deadlines are due immediately after a
                     # restart; retain their order as a secondary sort key.
-                    original_deadline = _require_finite(
-                        float(entry["ready_at"]), "ready_at"
-                    )
+                    original_deadline = _require_finite(entry["ready_at"], "ready_at")
                     ready_at = now
                 item = base64.b64decode(entry["item_b64"], validate=True)
-                priority = _require_finite(float(entry["priority"]), "priority")
+                priority = _require_finite(entry["priority"], "priority")
                 recovered_entries.append(
                     (ready_at, original_deadline, input_order, item, priority)
                 )
@@ -635,6 +621,9 @@ class DelayQueueStrategy(QueueStrategy):
                 self._holding = previous_holding
                 self._seq = previous_seq
                 raise
+        # Restored held items are live again (or an existing heap was cleared);
+        # publish the recovered depth so the gauge reflects the new heap.
+        self._emit_delay_depth(len(rebuilt))
         if recovered_entries:
             try:
                 logger.info(

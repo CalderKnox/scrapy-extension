@@ -6,7 +6,11 @@ import pytest
 from scrapy import Request
 
 from scrapy_extension.backends.circuit_breaker import CircuitBreakerOpenError
-from scrapy_extension.exceptions import BackendConnectionError
+from scrapy_extension.exceptions import (
+    BackendConnectionError,
+    BackendError,
+    BackendOperationTimeout,
+)
 from scrapy_extension.queue.queue import BackendQueue
 from scrapy_extension.schedule.scheduler import BackendScheduler
 
@@ -16,6 +20,8 @@ from scrapy_extension.schedule.scheduler import BackendScheduler
     [
         BackendConnectionError("depth unavailable"),
         CircuitBreakerOpenError("redis-queue"),
+        BackendError("backend unavailable"),
+        BackendOperationTimeout("queue_len", 1.0),
     ],
 )
 @pytest.mark.parametrize("paused", [False, True])
@@ -37,3 +43,42 @@ def test_depth_failure_still_pops_ready_request(
     assert scheduler.next_request() is ready
     queue.pop.assert_called_once_with(timeout=0)
     assert scheduler._backpressure_paused is paused
+
+
+@pytest.mark.parametrize(
+    "pop_error",
+    [
+        BackendError("backend unavailable"),
+        BackendOperationTimeout("pop", 1.0),
+    ],
+)
+def test_next_request_degrades_on_base_backend_error_from_pop(
+    pop_error: Exception,
+) -> None:
+    """Every BackendError subclass is a transient empty poll, not a crash."""
+    scheduler = BackendScheduler(connection_manager=MagicMock())
+    queue = MagicMock(spec=BackendQueue)
+    queue.pop.side_effect = pop_error
+    scheduler._queue = queue
+
+    assert scheduler.next_request() is None
+    queue.pop.assert_called_once_with(timeout=0)
+
+
+@pytest.mark.parametrize(
+    "depth_error",
+    [
+        BackendError("backend unavailable"),
+        BackendOperationTimeout("queue_len", 1.0),
+    ],
+)
+def test_has_pending_requests_stays_conservative_on_base_backend_error(
+    depth_error: Exception,
+) -> None:
+    """An unavailable queue depth never reports idle for any BackendError."""
+    scheduler = BackendScheduler(connection_manager=MagicMock())
+    queue = MagicMock(spec=BackendQueue)
+    queue.__len__.side_effect = depth_error
+    scheduler._queue = queue
+
+    assert scheduler.has_pending_requests() is True

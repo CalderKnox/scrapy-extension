@@ -66,14 +66,21 @@ DEFAULT_TICKS_PER_SECOND: float = 1.0
 
 def _finite_number(value: object, name: str) -> float:
     """Normalize a numeric input without accepting bool or non-finite values."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be finite, got {value!r}")
     try:
-        normalized = float(value)
-    except (OverflowError, TypeError, ValueError) as e:
-        raise ValueError(f"{name} must be finite, got {value!r}") from e
+        valid = not isinstance(value, bool) and isinstance(value, (int, float))
+    except Exception:
+        valid = False
+    if not valid:
+        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+    typed_value = cast("int | float", value)
+    try:
+        normalized = float(typed_value)
+    except Exception:
+        raise ValueError(
+            f"{name} must be finite, got <{type(value).__name__}>"
+        ) from None
     if not math.isfinite(normalized):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
     return normalized
 
 
@@ -454,13 +461,33 @@ class TimeWheelQueueStrategy(QueueStrategy):
                 (self._last_tick + 1 + offset) % self._wheel_size
                 for offset in range(span)
             }
+            exact_slots = {
+                slot
+                for slot in slots_to_scan
+                if type(self._wheel[slot]) is deque
+                and type(self._wheel_sequences[slot]) is deque
+            }
             for slot in slots_to_scan:
                 dq = self._wheel[slot]
                 sequences = self._wheel_sequences[slot]
-                for index in range(len(dq)):
-                    ready_at, item, priority = dq[index]
+                # Subscripting a deque walks from the nearer end, so an
+                # indexed scan of one large slot is O(k^2). Keep the O(1)
+                # head subscription (custom defensive containers observe
+                # reads), then walk the remaining entries linearly.
+                if dq:
+                    entries_iter = itertools.chain(
+                        ((dq[0], sequences[0]),),
+                        zip(
+                            itertools.islice(dq, 1, None),
+                            itertools.islice(sequences, 1, None),
+                            strict=True,
+                        ),
+                    )
+                else:
+                    entries_iter = ()
+                for index, (entry, sequence) in enumerate(entries_iter):
+                    ready_at, item, priority = entry
                     if ready_at <= now:
-                        sequence = sequences[index]
                         wheel_origin[(slot, sequence)] = index
                         candidates.append(
                             (
@@ -472,77 +499,123 @@ class TimeWheelQueueStrategy(QueueStrategy):
                                 priority,
                             )
                         )
-            for ready_at, sequence, item, priority in self._overflow:
-                if ready_at <= now:
-                    candidates.append(
-                        (ready_at, sequence, "overflow", -1, item, priority)
-                    )
+            overflow_heap = self._overflow
+            overflow_stack = [0] if overflow_heap else []
+            while overflow_stack:
+                overflow_index = overflow_stack.pop()
+                ready_at, sequence, item, priority = overflow_heap[overflow_index]
+                if ready_at > now:
+                    # A min-heap guarantees the root of every subtree is its
+                    # smallest element, so no descendant can be due either.
+                    continue
+                candidates.append((ready_at, sequence, "overflow", -1, item, priority))
+                left = overflow_index * 2 + 1
+                right = left + 1
+                if left < len(overflow_heap):
+                    overflow_stack.append(left)
+                if right < len(overflow_heap):
+                    overflow_stack.append(right)
             candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
 
-            for ready_at, sequence, source, slot, item, priority in candidates:
-                if source == "wheel":
-                    dq = self._wheel[slot]
-                    sequences = self._wheel_sequences[slot]
-                    origin = wheel_origin.get((slot, sequence))
-                    if origin is None:
-                        continue
-                    removed = removed_origins.get(slot)
-                    entry_index = origin - (
-                        bisect.bisect_left(removed, origin) if removed else 0
-                    )
-                    if (
-                        entry_index >= len(sequences)
-                        or sequences[entry_index] != sequence
-                    ):
-                        # A prior candidate can only remove its own entry; this
-                        # guard keeps a defensive custom container from replaying
-                        # an already-settled candidate.
-                        continue
-                    entry_count = len(dq)
-                    sequence_count = len(sequences)
-                    try:
-                        qb.push(queue_name, item, priority)
-                        del dq[entry_index]
-                        del sequences[entry_index]
-                    except BaseException:
-                        # The backend push is the transfer boundary.  If local
-                        # bookkeeping is interrupted after that boundary, roll
-                        # back the local mutation so a retry still owns exactly
-                        # the same item and sequence pair.  (An ambiguous backend
-                        # push remains conservatively retryable, as before.)
-                        if len(dq) < entry_count:
-                            dq.insert(entry_index, (ready_at, item, priority))
-                        if len(sequences) < sequence_count:
-                            sequences.insert(entry_index, sequence)
-                        raise
+            # Slot minima are derived state: defer recomputation until every
+            # candidate has been settled so draining k due entries from one
+            # slot stays linear, not O(k^2) from rescanning the slot per item.
+            # Recomputing in `finally` still refreshes the cache when a backend
+            # publish fails part-way through the batch.
+            touched_slots: set[int] = set()
+            # Exact-deque slots defer their deletions to one final rebuild so a
+            # scrambled same-slot drain is O(k) instead of O(k^2) deque shifts.
+            settled_origins: dict[int, set[int]] = {}
+            try:
+                for ready_at, sequence, source, slot, item, priority in candidates:
+                    if source == "wheel":
+                        dq = self._wheel[slot]
+                        sequences = self._wheel_sequences[slot]
+                        origin = wheel_origin.get((slot, sequence))
+                        if origin is None:
+                            continue
+                        if slot in exact_slots:
+                            touched_slots.add(slot)
+                            qb.push(queue_name, item, priority)
+                            settled_origins.setdefault(slot, set()).add(origin)
+                            continue
+                        removed = removed_origins.get(slot)
+                        entry_index = origin - (
+                            bisect.bisect_left(removed, origin) if removed else 0
+                        )
+                        if (
+                            entry_index >= len(sequences)
+                            or sequences[entry_index] != sequence
+                        ):
+                            # A prior candidate can only remove its own entry; this
+                            # guard keeps a defensive custom container from replaying
+                            # an already-settled candidate.
+                            continue
+                        touched_slots.add(slot)
+                        entry_count = len(dq)
+                        sequence_count = len(sequences)
+                        try:
+                            qb.push(queue_name, item, priority)
+                            del dq[entry_index]
+                            del sequences[entry_index]
+                        except BaseException:
+                            # The backend push is the transfer boundary.  If local
+                            # bookkeeping is interrupted after that boundary, roll
+                            # back the local mutation so a retry still owns exactly
+                            # the same item and sequence pair.  (An ambiguous backend
+                            # push remains conservatively retryable, as before.)
+                            if len(dq) < entry_count:
+                                dq.insert(entry_index, (ready_at, item, priority))
+                            if len(sequences) < sequence_count:
+                                sequences.insert(entry_index, sequence)
+                            raise
+                        else:
+                            recorded = removed_origins.setdefault(slot, [])
+                            recorded.insert(
+                                bisect.bisect_left(recorded, origin), origin
+                            )
                     else:
-                        recorded = removed_origins.setdefault(slot, [])
-                        recorded.insert(bisect.bisect_left(recorded, origin), origin)
-                    finally:
-                        self._recompute_slot_min_deadline(slot)
-                else:
-                    # Heap ordering is the same (ready_at, sequence) order as the
-                    # merged list, so every remaining overflow candidate is its
-                    # root when reached.  Leave it in place until push succeeds.
-                    # A defensively malformed heap must not strand a ready
-                    # non-root candidate until a later drain: settle it in
-                    # merged order by removing the exact tuple instead of
-                    # trusting root-ness (sequence is unique per entry).
-                    candidate = (ready_at, sequence, item, priority)
-                    if self._overflow and self._overflow[0] == candidate:
+                        # Heap ordering is the same (ready_at, sequence) order as the
+                        # merged list, so every remaining overflow candidate is its
+                        # root when reached.  Leave it in place until push succeeds.
+                        # A defensively malformed heap must not strand a ready
+                        # non-root candidate until a later drain: settle it in
+                        # merged order by removing the exact tuple instead of
+                        # trusting root-ness (sequence is unique per entry).
+                        candidate = (ready_at, sequence, item, priority)
+                        if self._overflow and self._overflow[0] == candidate:
+                            qb.push(queue_name, item, priority)
+                            heapq.heappop(self._overflow)
+                            continue
+                        try:
+                            entry_index = self._overflow.index(candidate)
+                        except ValueError:
+                            # A prior candidate can only remove its own entry; this
+                            # guard keeps a replayed candidate from double-push.
+                            continue
                         qb.push(queue_name, item, priority)
-                        heapq.heappop(self._overflow)
+                        del self._overflow[entry_index]
+                        heapq.heapify(self._overflow)
+                self._last_tick = now_tick
+            finally:
+                for exact_slot in exact_slots:
+                    settled = settled_origins.get(exact_slot)
+                    if not settled:
                         continue
-                    try:
-                        entry_index = self._overflow.index(candidate)
-                    except ValueError:
-                        # A prior candidate can only remove its own entry; this
-                        # guard keeps a replayed candidate from double-push.
-                        continue
-                    qb.push(queue_name, item, priority)
-                    del self._overflow[entry_index]
-                    heapq.heapify(self._overflow)
-            self._last_tick = now_tick
+                    exact_dq = self._wheel[exact_slot]
+                    exact_sequences = self._wheel_sequences[exact_slot]
+                    self._wheel[exact_slot] = deque(
+                        entry
+                        for index, entry in enumerate(exact_dq)
+                        if index not in settled
+                    )
+                    self._wheel_sequences[exact_slot] = deque(
+                        sequence
+                        for index, sequence in enumerate(exact_sequences)
+                        if index not in settled
+                    )
+                for touched_slot in touched_slots:
+                    self._recompute_slot_min_deadline(touched_slot)
 
     # ------------------------------------------------------------------ len/clear
 
@@ -699,21 +772,21 @@ class TimeWheelQueueStrategy(QueueStrategy):
                 now = self._clock_now()
                 downtime = 0.0
                 if version == 2:
-                    snapshot_wall_time = float(data["snapshot_wall_time"])
-                    current_wall_time = float(self._wall_clock())
-                    if not math.isfinite(snapshot_wall_time) or not math.isfinite(
-                        current_wall_time
-                    ):
-                        raise ValueError("wall clock is not finite")
+                    snapshot_wall_time = _finite_number(
+                        data["snapshot_wall_time"], "snapshot_wall_time"
+                    )
+                    current_wall_time = _finite_number(
+                        self._wall_clock(), "wall clock value"
+                    )
                     downtime = max(0.0, current_wall_time - snapshot_wall_time)
 
                 def restored_timing(entry: dict[str, Any]) -> tuple[float, float]:
                     if not isinstance(entry, dict):
                         raise ValueError("invalid timing entry")
                     if version == 1:
-                        old_ready_at = float(entry.get("ready_at", now))
-                        if not math.isfinite(old_ready_at):
-                            raise ValueError("legacy ready time is not finite")
+                        old_ready_at = _finite_number(
+                            entry.get("ready_at", now), "ready_at"
+                        )
                         return now, old_ready_at
                     remaining = _finite_number(entry["remaining"], "remaining")
                     if remaining < 0:
@@ -735,9 +808,7 @@ class TimeWheelQueueStrategy(QueueStrategy):
                 for entry_order, entry in enumerate(all_entries):
                     ready_at, original_deadline = restored_timing(entry)
                     item = base64.b64decode(entry["item_b64"], validate=True)
-                    priority = float(entry["priority"])
-                    if not math.isfinite(priority):
-                        raise ValueError("priority is not finite")
+                    priority = _finite_number(entry["priority"], "priority")
                     raw_sequence = entry.get("sequence")
                     sequence: int | None = None
                     if raw_sequence is not None:

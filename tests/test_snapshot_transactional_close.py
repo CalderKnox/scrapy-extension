@@ -379,7 +379,7 @@ def test_close_control_error_is_not_replaced_by_publication_failure(
     strategy.begin_close.side_effect = control_error
     queue = _queue_with_storage(strategy, storage)
     publication_error = RuntimeError("publication failed")
-    queue._publish_close_attempt = MagicMock(return_value=publication_error)  # type: ignore[method-assign]
+    queue._publish_close_attempt = MagicMock(side_effect=publication_error)  # type: ignore[method-assign]
 
     with pytest.raises(type(control_error)) as exc_info:
         queue.close()
@@ -401,7 +401,7 @@ def test_initial_close_control_error_is_not_replaced_by_publication_failure() ->
     queue = _queue_with_storage(strategy, storage)
     queue._operation_gate = _InterruptingExitCondition()
     publication_error = RuntimeError("publication failed")
-    queue._publish_close_attempt = MagicMock(return_value=publication_error)  # type: ignore[method-assign]
+    queue._publish_close_attempt = MagicMock(side_effect=publication_error)  # type: ignore[method-assign]
 
     with pytest.raises(_CustomControlFlow) as exc_info:
         queue.close()

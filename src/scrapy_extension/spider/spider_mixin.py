@@ -82,6 +82,8 @@ class _ComponentConstruction:
     owner_thread_id: int
     done: threading.Event = field(default_factory=threading.Event)
     invalidated: bool = False
+    claimed_queue: str | None = None
+    previous_claim: str | None = None
 
 
 @dataclass(slots=True)
@@ -92,7 +94,6 @@ class _BackendSetupAttempt:
     owner_thread_id: int
     manager: Any | None = None
     lease: Any | None = None
-    acquired: bool = False
     invalidated: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -227,7 +228,6 @@ class BackendSpiderMixin(Spider):
         self._orphan_leases: list[Any] = []
         self._orphan_managers: list[Any] = []
         self._close_wait_operation: Deferred[Any] | None = None
-        self._close_wait_owner_thread_id: int | None = None
         self._close_wait_finishing = False
         # Every operation is retained by identity. A named slot is unsafe here:
         # two signal/getter callbacks may overlap, and replacing the first
@@ -371,7 +371,6 @@ class BackendSpiderMixin(Spider):
                 acquired_here = True
                 attempt.manager = manager
                 attempt.lease = ConnectionManager._adopt_latest_legacy_lease(manager)
-                attempt.acquired = True
             # All extension callbacks are deliberately outside _lifecycle_lock.
             from scrapy.settings import Settings
 
@@ -565,6 +564,47 @@ class BackendSpiderMixin(Spider):
             )
         self._consumer_queue_name = queue_name
 
+    def _release_consumer_queue_claim_locked(
+        self,
+        construction: _ComponentConstruction,
+        queue_name: str | None,
+        previous_claim: str | None,
+    ) -> None:
+        """Roll back a failed construction's logical consumer-queue claim.
+
+        The lock must be held. A claim owned by another active construction or by
+        an already-published queue/scheduler is retained; otherwise the binding
+        returns to its pre-construction value so a failed getter remains
+        retryable with any valid queue name.
+        """
+        if queue_name is None or construction.claimed_queue != queue_name:
+            return
+        construction.claimed_queue = None
+        construction.previous_claim = None
+        if self._consumer_queue_name != queue_name:
+            return
+        other_claims = [
+            other
+            for other in self._component_constructions.values()
+            if other is not construction and other.claimed_queue == queue_name
+        ]
+        published_queue = self._queue is not None and self._queue_name == queue_name
+        published_scheduler = self._scheduler is not None and (
+            getattr(self._scheduler, "queue_key", None) == queue_name
+        )
+        if published_queue or published_scheduler:
+            return
+        if other_claims:
+            # Hand this construction's pre-claim value to every still-active
+            # claimant whose baseline was this claim. The last failing overlap
+            # therefore restores the true pre-overlap binding instead of the
+            # intermediate claim installed by an earlier overlapping attempt.
+            for other in other_claims:
+                if other.previous_claim == queue_name:
+                    other.previous_claim = previous_claim
+            return
+        self._consumer_queue_name = previous_claim
+
     def _connect_signals(self) -> None:
         """Connect Scrapy signals for backend lifecycle management.
 
@@ -578,30 +618,57 @@ class BackendSpiderMixin(Spider):
             return
 
         signal_manager = crawler.signals
-        if self._signal_leases:
-            if all(lease.manager is signal_manager for lease in self._signal_leases):
-                return
-            previous_signal_managers = {lease.manager for lease in self._signal_leases}
-            for previous_signal_manager in previous_signal_managers:
-                self._disconnect_lifecycle_signals(previous_signal_manager, strict=True)
-        elif self._signals_connected:
-            if self._connected_signals is signal_manager:
-                return
-            # Compatibility with state created by older callers that only set the
-            # aggregate fields. Materialize exact leases before disconnecting.
-            previous_signal_manager = self._connected_signals
-            if previous_signal_manager is not None:
-                self._disconnect_lifecycle_signals(
-                    previous_signal_manager,
-                    strict=True,
-                )
+        with self._lifecycle_lock:
+            existing_leases = tuple(self._signal_leases)
+        if (
+            not existing_leases
+            and self._signals_connected
+            and self._connected_signals is signal_manager
+        ):
+            return
+        previous_signal_managers = {lease.manager for lease in existing_leases}
+        if self._connected_signals is not None:
+            if not existing_leases and not self._signals_connected:
+                pass
+            else:
+                # A legacy aggregate field may name a dispatcher that has no
+                # exact lease (or already has exact leases for a replacement
+                # manager). Disconnect it before publishing new leases.
+                previous_signal_managers.add(self._connected_signals)
+        previous_signal_managers.discard(signal_manager)
+        for previous_signal_manager in previous_signal_managers:
+            self._disconnect_lifecycle_signals(
+                previous_signal_manager,
+                strict=True,
+            )
 
         handlers = (
             (self._on_spider_opened, signals.spider_opened),
             (self._on_spider_closed, signals.spider_closed),
         )
+        # A prior registration rollback may have removed only the exact leases it
+        # could disconnect, leaving siblings registered. Reconnect any handler
+        # that no longer has an exact lease instead of treating the surviving
+        # lease as proof that the whole pair is still connected.
+        pending_handlers = tuple(
+            (handler, signal)
+            for handler, signal in handlers
+            if not any(
+                lease.manager is signal_manager
+                and (lease.handler is handler or lease.handler == handler)
+                and lease.signal is signal
+                for lease in existing_leases
+            )
+        )
+        if not pending_handlers:
+            with self._lifecycle_lock:
+                if any(
+                    lease.manager is signal_manager for lease in self._signal_leases
+                ):
+                    self._connected_signals = signal_manager
+                    self._signals_connected = True
         registration_failure: BaseException | None = None
-        for handler, signal in handlers:
+        for handler, signal in pending_handlers:
             lease = _LifecycleSignalLease(signal_manager, handler, signal)
             with self._lifecycle_lock:
                 self._signal_leases.append(lease)
@@ -679,7 +746,9 @@ class BackendSpiderMixin(Spider):
                     )
                 )
             ]
-            if not leases and not self._signal_leases:
+            if not leases and not any(
+                lease.manager is signal_manager for lease in self._signal_leases
+            ):
                 leases = [
                     _LifecycleSignalLease(signal_manager, handler, signal)
                     for handler, signal in (
@@ -715,7 +784,10 @@ class BackendSpiderMixin(Spider):
                         if existing is not lease
                     ]
                     if (
-                        not self._signal_leases
+                        not any(
+                            existing.manager is signal_manager
+                            for existing in self._signal_leases
+                        )
                         and self._connected_signals is signal_manager
                     ):
                         self._connected_signals = None
@@ -741,6 +813,11 @@ class BackendSpiderMixin(Spider):
         if spider is not self:
             return None
         with self._lifecycle_lock:
+            if self._close_in_progress:
+                # Teardown owns the manager generation. Scheduling a connect here
+                # would race the parent release, which has already passed its
+                # async-operation fence.
+                return None
             manager = self._connection_manager
             if manager is not None and reactor_is_running():
                 # Registration and scheduling are one lifecycle transaction. The
@@ -907,7 +984,7 @@ class BackendSpiderMixin(Spider):
         )
         selected_type = getattr(selected_type, "value", selected_type)
         same_backend = selected_type in (None, self._backend_type_name())
-        return bool(same_backend and not (nested_override or global_nested_override))
+        return same_backend and not (nested_override or global_nested_override)
 
     def _mixin_queue_key(self) -> str:
         """Return a resolved project/spider queue key or an explicit override."""
@@ -1000,15 +1077,6 @@ class BackendSpiderMixin(Spider):
             and self._connection_manager is manager
             and not self._close_in_progress
         )
-
-    def _construction_is_current(
-        self,
-        construction: _ComponentConstruction,
-        manager: Any,
-    ) -> bool:
-        """Check publication authority without invoking a component callback."""
-        with self._lifecycle_lock:
-            return self._construction_is_current_locked(construction, manager)
 
     def _finish_component_construction(
         self,
@@ -1211,13 +1279,21 @@ class BackendSpiderMixin(Spider):
         kind: str,
         candidate: Any,
         reason: str,
-    ) -> None:
-        """Close one unpublished candidate and retain failures for retry."""
+        *,
+        on_settled: Callable[[], None] | None = None,
+    ) -> bool:
+        """Close one unpublished candidate and retain failures for retry.
+
+        Returns whether the optional settlement callback owns reservation
+        release (it already ran synchronously or a real close observer accepted
+        it). A rejected observer returns False so the caller can release its
+        reservation while cleanup stays reachable through close_backend().
+        """
         self._retain_orphan_candidate(kind, candidate)
         with self._lifecycle_lock:
             pending = self._orphan_candidate_operations.get(id(candidate))
         if pending is not None:
-            return
+            return False
         operation, immediate_error, succeeded = self._start_component_close(
             kind,
             candidate,
@@ -1226,17 +1302,27 @@ class BackendSpiderMixin(Spider):
         if operation is not None:
             with self._lifecycle_lock:
                 self._orphan_candidate_operations[id(candidate)] = operation
+            cleanup_settled = False
 
             def finish(outcome: Any) -> Any:
+                nonlocal cleanup_settled
+                if cleanup_settled:
+                    return outcome
+                cleanup_settled = True
                 self._finish_orphan_candidate_close(kind, candidate, outcome)
                 self._release_orphan_leases()
+                if on_settled is not None:
+                    on_settled()
                 return outcome
 
+            observed = False
             try:
                 operation.addBoth(finish)
+                observed = True
             except BaseException:
                 try:
                     operation.addBoth(finish)
+                    observed = True
                 except BaseException:
                     pass
             # Construction's primary exception is already being raised; the
@@ -1245,7 +1331,7 @@ class BackendSpiderMixin(Spider):
                 operation.addErrback(lambda _failure: None)
             except BaseException:
                 pass
-            return
+            return observed or cleanup_settled
         self._capture_candidate_leases(candidate)
         if succeeded:
             self._remove_orphan_candidate(candidate)
@@ -1254,6 +1340,10 @@ class BackendSpiderMixin(Spider):
             # reachable for the next composite close pass.
             pass
         self._release_orphan_leases()
+        if on_settled is not None:
+            on_settled()
+            return True
+        return False
 
     def _start_release_operation(
         self,
@@ -1370,26 +1460,6 @@ class BackendSpiderMixin(Spider):
                     existing
                     for existing in self._orphan_leases
                     if existing is not lease
-                ]
-        return primary_error
-
-    def _release_orphan_managers(self) -> BaseException | None:
-        """Retry managers whose setup rollback lost its first close attempt."""
-        primary_error: BaseException | None = None
-        with self._lifecycle_lock:
-            managers = tuple(self._orphan_managers)
-        for manager in managers:
-            try:
-                manager.close()
-            except BaseException as exc:
-                if primary_error is None:
-                    primary_error = exc
-                continue
-            with self._lifecycle_lock:
-                self._orphan_managers = [
-                    existing
-                    for existing in self._orphan_managers
-                    if existing is not manager
                 ]
         return primary_error
 
@@ -1534,6 +1604,17 @@ class BackendSpiderMixin(Spider):
                         self._orphan_candidate_failures.pop(id(owner), None)
                     self._capture_candidate_leases(owner)
                     self._remove_orphan_candidate(owner)
+                    with self._lifecycle_lock:
+                        known_leases = {
+                            id(entry)
+                            for phase_type, _kind, entry in phases
+                            if phase_type == "lease"
+                        }
+                        phases.extend(
+                            ("lease", "", lease)
+                            for lease in self._orphan_leases
+                            if id(lease) not in known_leases
+                        )
                 advance()
                 return
 
@@ -1546,11 +1627,19 @@ class BackendSpiderMixin(Spider):
                     owner,
                 )
             if operation is not None:
-                operation.addCallbacks(
-                    lambda value: finish_phase(phase, value),
-                    lambda failure: finish_phase(phase, failure),
-                )
-                operation.addErrback(lambda _failure: None)
+                success = lambda value: finish_phase(phase, value)
+                failure = lambda error: finish_phase(phase, error)
+                try:
+                    operation.addCallbacks(success, failure)
+                except BaseException:
+                    try:
+                        operation.addCallbacks(success, failure)
+                    except BaseException as exc:
+                        finish_phase(phase, TwistedFailure(exc))
+                try:
+                    operation.addErrback(lambda _failure: None)
+                except BaseException:
+                    pass
                 return
             remember(immediate_error)
             if succeeded:
@@ -1635,6 +1724,8 @@ class BackendSpiderMixin(Spider):
                     raise RuntimeError("queue construction was invalidated by close")
                 previous_claim = self._consumer_queue_name
                 self._claim_consumer_queue(name)
+                construction.claimed_queue = name
+                construction.previous_claim = previous_claim
 
             factory_settings = self._component_settings()
             uses_shared_manager = self._queue_factory_uses_shared_manager(
@@ -1708,15 +1799,22 @@ class BackendSpiderMixin(Spider):
                     self._queue = candidate
                     self._queue_name = name
                     candidate = None
-                self._finish_component_construction(construction)
+                    # Release waiters only after publication; the invalidated
+                    # path below retains the reservation until candidate cleanup
+                    # registers or settles so close cannot release the manager
+                    # while factory teardown still uses it.
+                    self._finish_component_construction(construction)
             if valid:
                 assert self._queue is not None
                 return self._queue
             raise RuntimeError("queue construction completed after close")
         except BaseException:
             with self._lifecycle_lock:
-                if previous_claim is not None and self._consumer_queue_name == name:
-                    self._consumer_queue_name = previous_claim
+                self._release_consumer_queue_claim_locked(
+                    construction,
+                    name,
+                    construction.previous_claim,
+                )
             cleanup_pending = False
             close_parent_after_cleanup = False
             authoritative_cleanup: Deferred[Any] | None = None
@@ -1739,9 +1837,13 @@ class BackendSpiderMixin(Spider):
                     )
                     if authoritative_cleanup is not None:
                         cleanup_pending = True
+                        factory_cleanup_settled = False
 
                         def finish_factory_cleanup(result: Any) -> Any:
-                            nonlocal close_parent_after_cleanup
+                            nonlocal close_parent_after_cleanup, factory_cleanup_settled
+                            if factory_cleanup_settled:
+                                return None
+                            factory_cleanup_settled = True
                             # The getter's construction error is authoritative. A
                             # failed cleanup remains consumed here, while the
                             # construction reservation is held until the scheduler
@@ -1767,8 +1869,12 @@ class BackendSpiderMixin(Spider):
                         except BaseException:
                             try:
                                 authoritative_cleanup.addBoth(finish_factory_cleanup)
-                            except BaseException:
-                                pass
+                            except BaseException as exc:
+                                # An unobservable cleanup cannot fence the
+                                # construction reservation forever. Treat it like
+                                # a cleanup failure so resources stay reachable
+                                # for the close retry and waiters are released.
+                                finish_factory_cleanup(TwistedFailure(exc))
                     elif had_snapshot_manager and not construction.invalidated:
                         close_parent_after_cleanup = True
                 except BaseException:
@@ -1915,21 +2021,41 @@ class BackendSpiderMixin(Spider):
                 if valid:
                     self._dupefilter = candidate
                     candidate = None
-                self._finish_component_construction(construction)
+                    # Waiters are released only after publication. Invalidated
+                    # candidates retain the reservation through disposal setup so
+                    # close cannot observe an empty orphan set and release the
+                    # shared manager against an in-flight cleanup.
+                    self._finish_component_construction(construction)
             if valid:
                 assert self._dupefilter is not None
                 return self._dupefilter
             raise RuntimeError("dupefilter construction completed after close")
         except BaseException:
+            cleanup_pending = False
             if candidate is not None:
-                self._dispose_invalidated_candidate(
+                cleanup_claimed = False
+
+                def finish_dupefilter_cleanup() -> None:
+                    nonlocal cleanup_claimed
+                    if cleanup_claimed:
+                        return
+                    cleanup_claimed = True
+                    self._finish_component_construction(construction)
+                    if construction.invalidated:
+                        self._request_close_after_construction()
+
+                cleanup_pending = self._dispose_invalidated_candidate(
                     "dupefilter",
                     candidate,
                     "mixin-dupefilter-factory-failed",
+                    on_settled=finish_dupefilter_cleanup,
                 )
-            self._finish_component_construction(construction)
-            if construction.invalidated:
-                self._request_close_after_construction()
+                if not cleanup_pending:
+                    finish_dupefilter_cleanup()
+            else:
+                self._finish_component_construction(construction)
+                if construction.invalidated:
+                    self._request_close_after_construction()
             raise
 
     def _resolve_scheduler_dupefilter(self, settings: Any) -> Any:
@@ -1965,6 +2091,7 @@ class BackendSpiderMixin(Spider):
 
         manager, construction = reserved
         candidate: BackendScheduler | None = None
+        queue_name: str | None = None
         previous_claim: str | None = None
         cleanup_pending = False
         try:
@@ -1976,13 +2103,14 @@ class BackendSpiderMixin(Spider):
                     )
                 previous_claim = self._consumer_queue_name
                 self._claim_consumer_queue(queue_name)
+                construction.claimed_queue = queue_name
+                construction.previous_claim = previous_claim
             crawler = getattr(self, "crawler", None)
             factory_settings = self._component_settings()
             factory_kwargs: dict[str, Any] = {
                 "spider_name": self.name,
                 "queue_key": queue_name,
                 "stats": crawler_late_attr(crawler, "stats"),
-                "dupefilter": self._resolve_scheduler_dupefilter(factory_settings),
             }
             if self._queue_factory_uses_shared_manager(factory_settings):
                 factory_kwargs.update(
@@ -1993,6 +2121,20 @@ class BackendSpiderMixin(Spider):
             candidate = BackendScheduler.from_settings(
                 factory_settings, **factory_kwargs
             )
+            # Resolve/attach the dupefilter only after the scheduler factory has
+            # validated its settings. If that validation raises, no dupefilter
+            # acquire has been created for this failed construction. Once the
+            # candidate exists, any later failure closes it and its owned filter.
+            dupefilter = self._resolve_scheduler_dupefilter(factory_settings)
+            authorize = getattr(
+                candidate,
+                "_authorize_dupefilter_release_owner",
+                None,
+            )
+            if dupefilter is not None and callable(authorize):
+                authorize(dupefilter)
+            candidate.dupefilter = dupefilter
+            candidate._owns_dupefilter = dupefilter is not None
             scheduler_monitor = BackendScheduler._resolve_monitor_for_spider(
                 self,
                 backpressure_threshold=candidate._monitor_backpressure_threshold,
@@ -2006,16 +2148,22 @@ class BackendSpiderMixin(Spider):
                 if valid:
                     self._scheduler = candidate
                     candidate = None
-                self._finish_component_construction(construction)
+                    # Invalidated candidates keep the reservation until their
+                    # orphan cleanup settles below; releasing it here would let a
+                    # fenced close skip the not-yet-registered orphan and release
+                    # the shared manager during candidate teardown.
+                    self._finish_component_construction(construction)
             if valid:
                 assert self._scheduler is not None
                 return self._scheduler
             raise RuntimeError("scheduler construction completed after close")
         except BaseException:
-            if previous_claim is not None:
-                with self._lifecycle_lock:
-                    if self._consumer_queue_name == queue_name:
-                        self._consumer_queue_name = previous_claim
+            with self._lifecycle_lock:
+                self._release_consumer_queue_claim_locked(
+                    construction,
+                    queue_name,
+                    construction.previous_claim,
+                )
             if candidate is not None:
                 self._retain_orphan_candidate("scheduler", candidate)
                 try:
@@ -2026,8 +2174,13 @@ class BackendSpiderMixin(Spider):
                     )
                     if authoritative is not None:
                         cleanup_pending = True
+                        candidate_cleanup_settled = False
 
                         def finish_candidate_cleanup(result: Any) -> Any:
+                            nonlocal candidate_cleanup_settled
+                            if candidate_cleanup_settled:
+                                return None
+                            candidate_cleanup_settled = True
                             self._capture_candidate_leases(candidate)
                             if isinstance(result, TwistedFailure):
                                 # Keep the unpublished scheduler reachable. Its
@@ -2048,8 +2201,8 @@ class BackendSpiderMixin(Spider):
                         except BaseException:
                             try:
                                 authoritative.addBoth(finish_candidate_cleanup)
-                            except BaseException:
-                                pass
+                            except BaseException as exc:
+                                finish_candidate_cleanup(TwistedFailure(exc))
                     else:
                         self._capture_candidate_leases(candidate)
                         self._remove_orphan_candidate(candidate)
@@ -2083,31 +2236,73 @@ class BackendSpiderMixin(Spider):
         wait_operation = _submit_thread(wait_for_construction)
         gate: Deferred[Any] = Deferred()
         remaining = len(operations) + 1
+        wait_settled = False
+        settled_operations: set[int] = set()
 
-        def settle_gate(_outcome: Any) -> Any:
-            nonlocal remaining
+        def settle_operation(operation: Any) -> Any:
+            def settle(_outcome: Any) -> Any:
+                nonlocal remaining
+                # Attaching a callback can register it and still raise; the
+                # caller retries once. Decrement only once per operation so a
+                # duplicate registration cannot satisfy the fence early.
+                if id(operation) in settled_operations:
+                    return None
+                settled_operations.add(id(operation))
+                remaining -= 1
+                if remaining == 0 and not gate.called:
+                    gate.callback(None)
+                return None
+
+            return settle
+
+        def settle_wait(outcome: Any) -> Any:
+            nonlocal remaining, wait_settled
+            if wait_settled:
+                return None
+            wait_settled = True
+            if isinstance(outcome, TwistedFailure):
+                # The wait worker was rejected (or failed), so the construction
+                # fence was never established. Fail the gate instead of treating
+                # the wait as satisfied and closing under an active construction.
+                if not gate.called:
+                    gate.errback(outcome)
+                return None
             remaining -= 1
             if remaining == 0 and not gate.called:
                 gate.callback(None)
             return None
 
+        observation_failure: BaseException | None = None
         try:
-            wait_operation.addBoth(settle_gate)
+            wait_operation.addBoth(settle_wait)
         except BaseException:
             try:
-                wait_operation.addBoth(settle_gate)
-            except BaseException:
-                if wait_operation.called:
-                    settle_gate(None)
+                wait_operation.addBoth(settle_wait)
+            except BaseException as exc:
+                if getattr(wait_operation, "called", False):
+                    wait_result = getattr(wait_operation, "result", None)
+                    if isinstance(wait_result, TwistedFailure):
+                        settle_wait(wait_result)
+                    else:
+                        settle_wait(None)
+                else:
+                    observation_failure = exc
         for operation in operations:
+            settle = settle_operation(operation)
             try:
-                operation.addBoth(settle_gate)
+                operation.addBoth(settle)
             except BaseException:
                 try:
-                    operation.addBoth(settle_gate)
-                except BaseException:
-                    if operation.called:
-                        settle_gate(None)
+                    operation.addBoth(settle)
+                except BaseException as exc:
+                    if getattr(operation, "called", False):
+                        settle(None)
+                    elif observation_failure is None:
+                        observation_failure = exc
+        if observation_failure is not None and not gate.called:
+            # An unobservable operation cannot fence teardown; fail the gate so
+            # close state is released for a retry instead of wedging forever.
+            gate.errback(observation_failure)
         composite: Deferred[Any] = Deferred()
         public = bounded_deferred(
             composite,
@@ -2116,10 +2311,15 @@ class BackendSpiderMixin(Spider):
         )
         with self._lifecycle_lock:
             self._close_wait_operation = gate
-            self._close_wait_owner_thread_id = current_thread
             self._close_deferred = public
 
+        finish_started = False
+
         def finish_wait(outcome: Any) -> Any:
+            nonlocal finish_started
+            if finish_started:
+                return None
+            finish_started = True
             with self._lifecycle_lock:
                 if self._close_wait_operation is gate:
                     # Keep the close reservation held while the real teardown is
@@ -2128,12 +2328,17 @@ class BackendSpiderMixin(Spider):
                     # and close_backend().
                     self._close_wait_operation = None
                     self._close_wait_finishing = True
+                    # The continuation runs on whichever thread Twisted invokes
+                    # it (normally the reactor), which may differ from the
+                    # thread that reserved the fence. Transfer ownership here so
+                    # the recursive close_backend() below claims teardown rather
+                    # than returning its own caller-facing Deferred.
+                    self._close_owner_thread_id = threading.get_ident()
             if isinstance(outcome, TwistedFailure):
                 with self._lifecycle_lock:
                     self._close_wait_finishing = False
                     self._close_in_progress = False
                     self._close_owner_thread_id = None
-                    self._close_wait_owner_thread_id = None
                     if self._close_deferred is public:
                         self._close_deferred = None
                 if not composite.called:
@@ -2149,7 +2354,6 @@ class BackendSpiderMixin(Spider):
             finally:
                 with self._lifecycle_lock:
                     self._close_wait_finishing = False
-                    self._close_wait_owner_thread_id = None
                     if isinstance(inner, Deferred) and self._close_in_progress:
                         # close_backend() may have installed a narrower internal
                         # public view; the construction fence remains the caller's
@@ -2475,7 +2679,7 @@ class BackendSpiderMixin(Spider):
                                     failed: Deferred[Any] = Deferred()
                                     failed.errback(exc)
                                     return failed
-                            return cast(Deferred[Any], result)
+                            return result
 
                     dupefilter_error: BaseException | None = None
                     dupefilter_ordinary_error = False
@@ -3055,7 +3259,13 @@ class BackendSpiderMixin(Spider):
                     # consume the late authoritative branch after it has mirrored
                     # its outcome so a timeout/failure cannot become unhandled.
                     authoritative_result.addErrback(lambda _failure: None)
-                self._close_deferred = public_result
+                with self._lifecycle_lock:
+                    if self._close_in_progress:
+                        # If the authoritative operation was already settled, its
+                        # observer reset the reservation before this assignment.
+                        # Publishing a completed Deferred as the active close would
+                        # hand peers a stale result during a later teardown.
+                        self._close_deferred = public_result
                 return public_result
             return result
         finally:

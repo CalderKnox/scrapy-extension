@@ -11,9 +11,10 @@ from __future__ import annotations
 __all__ = ["StorageStrategyType", "create_storage_strategy"]
 
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from scrapy_extension.exceptions import ConfigurationError
+from scrapy_extension.exceptions.base import _looks_sensitive_text
 from scrapy_extension.storage.strategies.base import StorageStrategy
 from scrapy_extension.storage.strategies.batched import (
     DEFAULT_BATCH_THRESHOLD,
@@ -22,7 +23,32 @@ from scrapy_extension.storage.strategies.batched import (
 from scrapy_extension.storage.strategies.passthrough import (
     PassthroughStorageStrategy,
 )
-from scrapy_extension.utils._config import parse_int_setting
+from scrapy_extension.utils._config import parse_float_setting, parse_int_setting
+
+
+def _safe_storage_strategy_value_repr(value: object) -> str:
+    """Render a rejected lookup value without invoking hostile methods."""
+    if type(value) is str:
+        if len(value) > 128 or _looks_sensitive_text(value):
+            return "<redacted>"
+        return repr(value)
+    if type(value) is int:
+        try:
+            rendered = str(value)
+        except ValueError:
+            return "<large integer>"
+        return rendered if len(rendered) <= 128 else "<large integer>"
+    if type(value) in (bool, float, type(None)):
+        return repr(value)
+    return "<redacted>"
+
+
+def _invalid_storage_strategy_message(cls: Any, value: object) -> str:
+    valid = ", ".join(repr(member.value) for member in cls)
+    return (
+        f"{_safe_storage_strategy_value_repr(value)} is not a valid {cls.__name__}. "
+        f"Valid: {valid}."
+    )
 
 
 class StorageStrategyType(str, Enum):
@@ -39,8 +65,21 @@ class StorageStrategyType(str, Enum):
 
     @classmethod
     def _missing_(cls, value: object) -> StorageStrategyType:
-        valid = ", ".join(repr(m.value) for m in cls)
-        raise ValueError(f"{value!r} is not a valid {cls.__name__}. Valid: {valid}.")
+        raise ValueError(_invalid_storage_strategy_message(cls, value))
+
+
+def _safe_storage_strategy_type_new(cls: Any, value: object) -> StorageStrategyType:
+    """Resolve exact value lookups without CPython Enum's ``value!r`` path."""
+    if type(value) is cls:
+        return cast(StorageStrategyType, value)
+    if type(value) is str:
+        member = cls._value2member_map_.get(value)
+        if member is not None:
+            return cast(StorageStrategyType, member)
+    raise ValueError(_invalid_storage_strategy_message(cls, value))
+
+
+StorageStrategyType.__new__ = _safe_storage_strategy_type_new  # type: ignore[method-assign]
 
 
 def create_storage_strategy(name: str, **opts: Any) -> StorageStrategy:
@@ -57,16 +96,23 @@ def create_storage_strategy(name: str, **opts: Any) -> StorageStrategy:
     Raises:
         ConfigurationError: If ``name`` is not a known storage strategy.
     """
+    if type(name) is not str:
+        raise ConfigurationError(
+            f"Unknown storage strategy: {_safe_storage_strategy_value_repr(name)}. "
+            f"Valid: {', '.join(repr(m.value) for m in StorageStrategyType)}.",
+            setting_name="storage_strategy",
+            setting_value=None,
+        )
     try:
         strategy_type = StorageStrategyType(name)
-    except ValueError as e:
+    except ValueError:
         msg = (
-            f"Unknown storage strategy: {name!r}. Valid: "
-            f"{', '.join(repr(m.value) for m in StorageStrategyType)}."
+            f"Unknown storage strategy: {_safe_storage_strategy_value_repr(name)}. "
+            f"Valid: {', '.join(repr(m.value) for m in StorageStrategyType)}."
         )
         raise ConfigurationError(
             msg, setting_name="storage_strategy", setting_value=name
-        ) from e
+        ) from None
 
     if strategy_type is StorageStrategyType.PASSTHROUGH:
         return PassthroughStorageStrategy()
@@ -91,11 +137,16 @@ def create_storage_strategy(name: str, **opts: Any) -> StorageStrategy:
             )
         max_buffer_age_s = opts.get("max_buffer_age_s")
         if max_buffer_age_s is not None:
-            kwargs["max_buffer_age_s"] = max_buffer_age_s
+            kwargs["max_buffer_age_s"] = parse_float_setting(
+                max_buffer_age_s,
+                "max_buffer_age_s",
+                minimum=0.0,
+                minimum_exclusive=True,
+            )
         monitor = opts.get("monitor")
         if monitor is not None:
             kwargs["monitor"] = monitor
         return BatchedStorageStrategy(**kwargs)
     raise ConfigurationError(  # pragma: no cover
-        f"Unknown storage strategy: {strategy_type!r}"
+        "Unknown storage strategy."
     )

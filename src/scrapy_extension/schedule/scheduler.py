@@ -23,7 +23,6 @@ from twisted.internet.threads import deferToThread
 from twisted.python.failure import Failure as TwistedFailure
 
 from scrapy_extension.backends.base import BackendType
-from scrapy_extension.backends.circuit_breaker import CircuitBreakerOpenError
 from scrapy_extension.backends.connectors import (
     _CONNECTION_MANAGER_SCOPE_KEY,
     _CONSUMER_SCOPED_BACKENDS,
@@ -35,9 +34,7 @@ from scrapy_extension.backends.connectors import (
 from scrapy_extension.backends.registry import has_capability
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
-    BackendConnectionError,
     BackendError,
-    BackendOperationTimeout,
     ConfigurationError,
     QueueError,
     SerializationError,
@@ -47,7 +44,10 @@ from scrapy_extension.queue.snapshot import (
     DEFAULT_SNAPSHOT_CHUNK_BYTES,
     DEFAULT_SNAPSHOT_MAX_BYTES,
 )
-from scrapy_extension.queue.strategies.base import _QueueAckToken
+from scrapy_extension.queue.strategies.base import (
+    QueueStrategy,
+    _QueueAckToken,
+)
 from scrapy_extension.utils._config import (
     get_bool_setting,
     parse_int_setting,
@@ -167,6 +167,29 @@ _LIFECYCLE_CLOSED = "closed"
 _EnqueueDiagnostic = tuple[str, str, str | None]
 
 
+def _discard_failure(_failure: Any) -> None:
+    """Consume one nested failure view; callers retain the authoritative chain."""
+    return None
+
+
+def _consume_deferred_failure(deferred: Any) -> None:
+    """Attach a best-effort terminal failure consumer without escaping.
+
+    A provider Deferred may reject one or every observer registration even
+    after an accepted worker owns a fence, settlement, or delivery token.
+    Retry once like the other provider-boundary attachments, then treat this
+    diagnostic consumer as best-effort so a rejected observer cannot abort the
+    surrounding lifecycle chain.
+    """
+    try:
+        deferred.addErrback(_discard_failure)
+    except BaseException:
+        try:
+            deferred.addErrback(_discard_failure)
+        except BaseException:
+            pass
+
+
 def _push_queue_with_durability(
     queue: object,
     request: Request,
@@ -228,15 +251,16 @@ class _DeferredReplacementAckGroup:
     def _settle_source(self, *, negative: bool) -> None:
         """Settle outside the group lock and retain async authority until done."""
         if reactor_is_running():
+            log_message = (
+                "Failed to nack source after errback output failure"
+                if negative
+                else "Failed to ack source message after errback replacements committed"
+            )
             try:
                 ordered = self._scheduler._settle_token_async_ordered(
                     self._source_token,
                     negative=negative,
-                    log_message=(
-                        "Failed to nack source after errback output failure"
-                        if negative
-                        else "Failed to ack source message after errback replacements committed"
-                    ),
+                    log_message=log_message,
                 )
             except BaseException:
                 with self._lock:
@@ -247,8 +271,6 @@ class _DeferredReplacementAckGroup:
                     self._settlement_in_progress = False
                 return
             operation, _bounded = ordered
-            with self._lock:
-                self._settlement_operation = operation
 
             def settled_success(_value: Any) -> Any:
                 with self._lock:
@@ -260,17 +282,45 @@ class _DeferredReplacementAckGroup:
                             self._terminal = True
                 return _value
 
-            def settled_failure(failure: Any) -> Any:
+            def settled_failure(_failure: Any) -> None:
                 with self._lock:
                     if self._settlement_operation is operation:
                         self._settlement_operation = None
                         self._settlement_in_progress = False
-                return failure
+                # This group is the operation's sole settlement observer, so
+                # consume the authoritative failure here; otherwise a rejected
+                # trailing observer registration could leave it unhandled.
+                return None
+
+            with self._lock:
+                self._settlement_operation = operation
 
             # The adapter may return an already-fired Deferred. No group mutex is
             # held while registering callbacks that can run synchronously.
-            operation.addCallbacks(settled_success, settled_failure)
-            operation.addErrback(lambda _failure: None)
+            try:
+                operation.addCallbacks(settled_success, settled_failure)
+            except BaseException:
+                try:
+                    operation.addCallbacks(settled_success, settled_failure)
+                except BaseException:
+                    # A provider Deferred may reject every observer registration
+                    # even though the adapter accepted the broker transition.
+                    # Its outcome is unknowable here: retain the source for broker
+                    # redelivery and retire the group so no late child commit or
+                    # abort can issue a second ack/nack transition.
+                    with self._lock:
+                        if self._settlement_operation is operation:
+                            self._settlement_operation = None
+                            self._settlement_in_progress = False
+                        self._pending.clear()
+                        self._terminal = True
+                    self._scheduler._record_stat(
+                        "scheduler/nack_error" if negative else "scheduler/ack_error"
+                    )
+                    try:
+                        logger.error(log_message)
+                    except BaseException:
+                        pass
             return
 
         try:
@@ -400,10 +450,25 @@ class _BackendDownloadFailureErrback:
             self._finish_failure(request, failure)
             raise
         if isinstance(result, Deferred):
-            result.addCallbacks(
-                lambda value: self._finish_success(request, value),
-                lambda error: self._finish_failure(request, error),
-            )
+
+            def finish_success(value: Any) -> Any:
+                return self._finish_success(request, value)
+
+            def finish_failure(error: Any) -> Any:
+                return self._finish_failure(request, error)
+
+            try:
+                result.addCallbacks(finish_success, finish_failure)
+            except BaseException:
+                try:
+                    result.addCallbacks(finish_success, finish_failure)
+                except BaseException:
+                    # A provider Deferred may reject every observer even though
+                    # the user errback accepted the failure. Settle the source
+                    # conservatively (broker redelivery) instead of escaping
+                    # while leaving its delivery token retained indefinitely.
+                    self._finish_failure(request, failure)
+                    return result
             return result
         if isawaitable(result):
             return self._finish_awaitable(request, result)
@@ -472,6 +537,11 @@ class _BackendDownloadFailureErrback:
         child = group.new_child()
         if child is not None:
             replacement.meta[BACKEND_ACK_TOKEN_META_KEY] = child
+        elif existing is source_token:
+            # The group has already settled the source (ack or nack); a later
+            # replacement copied before the token was moved must not carry that
+            # settled token into the queue and settle the source a second time.
+            replacement.meta.pop(BACKEND_ACK_TOKEN_META_KEY, None)
 
     def _transfer_request(self, request: Request, replacement: Request) -> Request:
         """Transfer one source delivery to a replacement request commit token."""
@@ -781,11 +851,7 @@ class BackendScheduler:
         self._queue_terminal = False
         self._terminal_queue_error: BaseException | None = None
         self._dupefilter_release_owner = object()
-        if dupefilter is not None:
-            if _backend_dupefilter_lifecycle(dupefilter) is not None:
-                dupefilter._authorize_release_owner_alias(  # noqa: SLF001
-                    self._dupefilter_release_owner
-                )
+        self._authorize_dupefilter_release_owner(dupefilter)
         # A scheduler owns one ConnectionManager acquire and is therefore a
         # single-lifecycle object. Serializing open/close prevents concurrent
         # callers from replacing a live queue or releasing its manager midway
@@ -814,6 +880,23 @@ class BackendScheduler:
         # same delivery must not start a second broker call while the first
         # worker is still running (response_received ack vs spider_error nack).
         self._settlement_claims: set[Any] = set()
+
+    def _authorize_dupefilter_release_owner(self, dupefilter: Any | None) -> None:
+        """Authorize this scheduler's stable release token for one bundled filter.
+
+        ``__init__`` authorizes a supplied filter, while ``from_crawler`` adopts
+        the filter produced by ``DUPEFILTER_CLASS.from_crawler`` after the
+        scheduler is already constructed. Both paths must register the scheduler
+        owner token so retrying a bundled-filter cleanup that previously reserved
+        release under the filter's direct owner is not rejected as a foreign
+        caller.
+        """
+        if dupefilter is None:
+            return
+        if _backend_dupefilter_lifecycle(dupefilter) is not None:
+            dupefilter._authorize_release_owner_alias(  # noqa: SLF001
+                self._dupefilter_release_owner
+            )
 
     @classmethod
     def from_settings(
@@ -1103,9 +1186,15 @@ class BackendScheduler:
                 snapshot_connection_manager=snapshot_connection_manager,
                 owns_snapshot_connection_manager=snapshot_manager_owned,
                 owns_connection_manager=(
-                    owns_connection_manager
-                    if owns_connection_manager is not None
-                    else True
+                    # A lease acquired by this factory is always ours to release,
+                    # even when a caller disables ownership for a supplied manager.
+                    True
+                    if manager_lease is not None
+                    else (
+                        owns_connection_manager
+                        if owns_connection_manager is not None
+                        else True
+                    )
                 ),
                 connection_manager_lease=manager_lease,
                 snapshot_connection_manager_lease=snapshot_manager_lease,
@@ -1118,7 +1207,7 @@ class BackendScheduler:
 
         assert factory_failure is not None
         release_failures: list[str] = []
-        if snapshot_manager_lease is not None:
+        if snapshot_manager_lease is not None and snapshot_manager_owned:
             try:
                 release_manager_acquire(snapshot_manager_lease, exact=True)
             except BaseException:
@@ -1271,7 +1360,10 @@ class BackendScheduler:
         entirely. Surface either case so operators choose it deliberately.
         """
         # Strategies that override pop_with_ack thread the MQ token — no warning.
-        if "pop_with_ack" in type(queue_strategy).__dict__:
+        # Resolve through the MRO so subclasses that inherit a backend-threading
+        # override are not misdiagnosed as bypassing it.
+        pop_with_ack = getattr_static(type(queue_strategy), "pop_with_ack", None)
+        if pop_with_ack is not None and pop_with_ack is not QueueStrategy.pop_with_ack:
             return
         if isinstance(backend_type, ConnectionManager):
             manager = backend_type
@@ -1331,6 +1423,7 @@ class BackendScheduler:
                 dupefilter_cls = load_object(dupefilter_path)
                 scheduler.dupefilter = dupefilter_cls.from_crawler(crawler)
                 scheduler._owns_dupefilter = True
+                scheduler._authorize_dupefilter_release_owner(scheduler.dupefilter)
             return scheduler
         except BaseException as exc:
             factory_failure = exc
@@ -1420,8 +1513,20 @@ class BackendScheduler:
                     pass
             return None
 
-        observed = result.addErrback(consume_failure)
-        observed.addErrback(lambda _failure: None)
+        try:
+            observed = result.addErrback(consume_failure)
+        except BaseException:
+            try:
+                observed = result.addErrback(consume_failure)
+            except BaseException:
+                # The cleanup outcome is unobservable. Release any owned
+                # factory managers rather than leaving the acquire stranded.
+                try:
+                    self._force_factory_manager_release()
+                except BaseException:
+                    pass
+                return
+        _consume_deferred_failure(observed)
 
     def _rollback_factory_failure(self) -> None:
         """Retryably unwind an unpublished scheduler after crawler wiring fails."""
@@ -1447,7 +1552,7 @@ class BackendScheduler:
             if public is not None and public is not authority:
                 # A timeout view has no owner once the factory returns. Its
                 # failure is advisory; the authoritative abort below owns retry.
-                public.addErrback(lambda _failure: None)
+                _consume_deferred_failure(public)
             self._observe_factory_cleanup(
                 authority,
                 on_failure=lambda _abort_failure: self._force_factory_manager_release(),
@@ -1463,7 +1568,7 @@ class BackendScheduler:
             authority = result
         public = result if isinstance(result, Deferred) else None
         if public is not None and public is not authority:
-            public.addErrback(lambda _failure: None)
+            _consume_deferred_failure(public)
         self._observe_factory_cleanup(authority, on_failure=lossy_abort)
 
     @staticmethod
@@ -1546,7 +1651,7 @@ class BackendScheduler:
                         isinstance(bounded_open, Deferred)
                         and bounded_open is not open_result
                     ):
-                        bounded_open.addErrback(lambda _failure: None)
+                        _consume_deferred_failure(bounded_open)
                 elif reactor_is_running() and lifecycle is not None:
                     # A plugin may intentionally replace the private adapter. The
                     # bundled capability still fences its synchronous hook off the
@@ -1581,6 +1686,16 @@ class BackendScheduler:
         def finish_after_dupefilter(_ignored: Any = None) -> Any:
             """Run warm-up and return its authoritative operation, not its view."""
             nonlocal warmup_public_view
+            if (
+                self._owns_dupefilter
+                and self.dupefilter is not None
+                and not self._dupefilter_released
+            ):
+                # The filter open has already succeeded here. Recording ownership
+                # now keeps a later warm-up submission retry from invoking the
+                # filter's open() hook a second time.
+                with self._lifecycle_lock:
+                    self._dupefilter_open = True
             if not reactor_is_running():
                 with self._lifecycle_lock:
                     close_requested = self._open_close_requested
@@ -1689,7 +1804,7 @@ class BackendScheduler:
                         except BaseException:
                             failed: Deferred[Any] = Deferred()
                             failed.errback(exc)
-                            finish_result.addErrback(lambda _failure: None)
+                            _consume_deferred_failure(finish_result)
                             return failed
                     return finish_result
                 return publish_success(finish_result)
@@ -1720,7 +1835,7 @@ class BackendScheduler:
                     operation._reactor_callback_failure = True  # type: ignore[attr-defined]
                     failed: Deferred[Any] = Deferred()
                     failed.errback(exc)
-                    operation.addErrback(lambda _failure: None)
+                    _consume_deferred_failure(operation)
                     return failed
             if opening_authority is not None:
                 # The generic-open public stage transitions to this bounded warm-up
@@ -1736,7 +1851,7 @@ class BackendScheduler:
                     and not generic_public_signal.called
                 ):
                     generic_public_signal.callback(None)
-                operation.addErrback(lambda _failure: None)
+                _consume_deferred_failure(operation)
             return operation
 
         if isinstance(open_result, Deferred):
@@ -1783,7 +1898,7 @@ class BackendScheduler:
                 except BaseException:
                     failed: Deferred[Any] = Deferred()
                     failed.errback(exc)
-                    open_result.addErrback(lambda _failure: None)
+                    _consume_deferred_failure(open_result)
                     return failed
             try:
                 authoritative.addBoth(bridge_open_authority)
@@ -1807,7 +1922,7 @@ class BackendScheduler:
             # The public generic/warm-up views are separate Deferreds. Consume
             # this private chain's terminal Failure after it has bridged both
             # close authority and the caller-facing signal.
-            authoritative.addErrback(lambda _failure: None)
+            _consume_deferred_failure(authoritative)
             # If no close owner exists, DeferredList consumes only the gate's late
             # Failure. A close attached before settlement remains authoritative and
             # uses _opening_failure to preserve the original open error.
@@ -1868,7 +1983,7 @@ class BackendScheduler:
             # only after the cleanup chain has published the public result.  Without
             # this observer a generic dupefilter failure is reported again as an
             # unhandled Deferred during GC.
-            generic_public_signal.addErrback(lambda _failure: None)
+            _consume_deferred_failure(generic_public_signal)
             return public_open_result
 
         open_error = None
@@ -1881,7 +1996,7 @@ class BackendScheduler:
                     timeout=self._reactor_io_timeout,
                     operation="scheduler connection warm-up",
                 )
-                result.addErrback(lambda _failure: None)
+                _consume_deferred_failure(result)
         except BaseException as exc:
             open_error = exc
         if open_error is not None:
@@ -1926,13 +2041,14 @@ class BackendScheduler:
             ):
                 return None
         _validate_key_name(spider.name, field_name="spider.name")
-        if self._project_name == DEFAULT_PROJECT_NAME:
-            self._project_name = project_name_from_spider(spider)
-        _validate_key_name(self._project_name, field_name="project_name")
+        project_name = self._project_name
+        if project_name == DEFAULT_PROJECT_NAME:
+            project_name = project_name_from_spider(spider)
+        _validate_key_name(project_name, field_name="project_name")
         queue_key = resolve_identity_template(
             self._queue_key_template,
             spider_name=spider.name,
-            project_name=self._project_name,
+            project_name=project_name,
         )
         _validate_key_name(queue_key, field_name="queue_key")
         if (
@@ -1961,7 +2077,7 @@ class BackendScheduler:
                 connection_manager=self.connection_manager,
                 queue_name=queue_key,
                 spider=spider,
-                project_name=self._project_name,
+                project_name=project_name,
                 allow_cross_spider=self._allow_cross_spider,
                 queue_strategy=self._queue_strategy,
                 max_item_bytes=self._queue_max_item_bytes,
@@ -1986,7 +2102,10 @@ class BackendScheduler:
                     or self._lifecycle_state != _LIFECYCLE_OPENING
                 ):
                     return None
-                # OPEN is the first success publication.
+                # OPEN is the first success publication. Commit the derived
+                # identity only here so a failed or retried open cannot carry a
+                # previous spider's project into a later generation.
+                self._project_name = project_name
                 self._lifecycle_state = _LIFECYCLE_OPEN
                 # Publish the settled opening barrier with OPEN, before the
                 # diagnostic logger below can re-enter close().  Otherwise a logger
@@ -2016,7 +2135,7 @@ class BackendScheduler:
                     failed: Deferred[Any] = Deferred()
                     failed._reactor_callback_failure = True  # type: ignore[attr-defined]
                     failed.errback(exc)
-                    operation.addErrback(lambda _failure: None)
+                    _consume_deferred_failure(operation)
                     return failed
             if getattr(operation, "_reactor_submission_failure", None) == "thread":
                 result._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
@@ -2181,9 +2300,30 @@ class BackendScheduler:
             return False
         return True
 
+    def _discard_settled_pending_settlements_locked(self) -> None:
+        """Drop completed workers whose completion observer was rejected.
+
+        A provider Deferred may reject the completion observer entirely yet
+        settle later. Once it has truly finished, retaining it would keep a
+        strong reference until close (and let the post-barrier re-entry observe
+        an already-fired DeferredList forever). Caller holds
+        ``_settlement_lock``.
+        """
+        for existing in tuple(self._pending_settlements):
+            try:
+                operation_done = existing.called and not existing.paused
+            except BaseException:
+                operation_done = False
+            if operation_done:
+                self._pending_settlements.discard(existing)
+
     def _track_authoritative_settlement(self, operation: Deferred[Any]) -> None:
         """Retain one worker operation until its backend call really completes."""
         with self._settlement_lock:
+            # Opportunistically reclaim already-settled operations whose
+            # observer attachment was doubly rejected, bounding the registry
+            # during long crawls rather than waiting for close.
+            self._discard_settled_pending_settlements_locked()
             self._pending_settlements.add(operation)
 
         def complete(result: Any) -> Any:
@@ -2227,15 +2367,7 @@ class BackendScheduler:
         def success(_value: Any) -> bool:
             return True
 
-        bounded._scheduler_public_failed = False  # type: ignore[attr-defined]
-        bounded._scheduler_timed_out = False  # type: ignore[attr-defined]
-
-        def failure(failure_value: Any) -> bool:
-            bounded._scheduler_public_failed = True  # type: ignore[attr-defined]
-            if isinstance(failure_value, TwistedFailure) and failure_value.check(
-                BackendOperationTimeout
-            ):
-                bounded._scheduler_timed_out = True  # type: ignore[attr-defined]
+        def failure(_failure: Any) -> bool:
             self._record_stat(
                 "scheduler/nack_error" if negative else "scheduler/ack_error"
             )
@@ -2262,10 +2394,7 @@ class BackendScheduler:
                     failed.errback(exc)
                 except BaseException:
                     pass
-                try:
-                    bounded.addErrback(lambda _failure: None)
-                except BaseException:
-                    pass
+                _consume_deferred_failure(bounded)
                 public = failed
         return operation, public
 
@@ -2300,10 +2429,12 @@ class BackendScheduler:
         if on_authoritative_success is not None:
 
             def authoritative_success(value: Any) -> Any:
-                if not getattr(bounded, "_scheduler_public_failed", False) or getattr(
-                    bounded, "_scheduler_timed_out", False
-                ):
-                    on_authoritative_success()
+                # The public view is diagnostic: any failure on it (timeout,
+                # timer-setup, caller-cancellation, or a decoupled backend
+                # error) cannot erase a confirmed authoritative broker
+                # settlement. Leaving the claim/token behind would permanently
+                # prevent a later signal from settling the delivery.
+                on_authoritative_success()
                 return value
 
             try:
@@ -2320,7 +2451,7 @@ class BackendScheduler:
         # The authoritative failure is already represented by the bounded view's
         # one diagnostic callback. Consume only this worker chain's late failure;
         # callers still receive the public timeout/failure Deferred. A public
-        # timeout must not release the claim: the worker may still succeed.
+        # timeout must release the claim only once the worker actually fails.
         def consume_authoritative_failure(_failure: Any) -> None:
             if on_authoritative_failure is not None:
                 try:
@@ -2410,14 +2541,27 @@ class BackendScheduler:
     def _pending_settlement_barrier(self) -> Deferred[Any] | None:
         """Wait for all authoritative source settlements before queue teardown."""
         with self._settlement_lock:
+            # Harvest settled operations whose completion observer was rejected
+            # so the post-barrier re-entry cannot observe an already-fired
+            # DeferredList forever (and recurse instead of closing the queue).
+            self._discard_settled_pending_settlements_locked()
             pending = tuple(self._pending_settlements)
         if not pending:
             return None
+
+        def harvest_settled(_results: Any) -> None:
+            # A worker that was in flight when the barrier was built has no
+            # completion observer to remove it after settling. Release the
+            # registry reference once the barrier proves it truly finished.
+            with self._settlement_lock:
+                self._discard_settled_pending_settlements_locked()
+            return None
+
         return DeferredList(
             pending,
             fireOnOneErrback=False,
             consumeErrors=True,
-        ).addCallback(lambda _results: None)
+        ).addCallback(harvest_settled)
 
     def _nack_token(self, token: Any, *, log_message: str) -> bool:
         """Best-effort nack of one explicit token, returning settlement success."""
@@ -2617,7 +2761,7 @@ class BackendScheduler:
                     and public_result is not authoritative_result
                 ):
                     # A distinct bounded public view has its own failure callback.
-                    authoritative_result.addErrback(lambda _failure: None)
+                    _consume_deferred_failure(authoritative_result)
                 assert public_result is not None
                 return public_result
             except BaseException:
@@ -2756,7 +2900,7 @@ class BackendScheduler:
                     except BaseException:
                         failed: Deferred[Any] = Deferred()
                         failed.errback(exc)
-                        worker.addErrback(lambda _failure: None)
+                        _consume_deferred_failure(worker)
                         return self._bound_close_operation(
                             failed,
                             operation_name="scheduler queue close",
@@ -2792,7 +2936,6 @@ class BackendScheduler:
         lossy: bool,
     ) -> Deferred[Any] | None:
         """Release signals, filters, and managers after queue quiescence."""
-        del lossy
         # Every following handle remains authoritative until its provider confirms
         # release. A failing pass leaves CLOSING and a later call resumes here.
         if self._signal_leases:
@@ -2815,6 +2958,17 @@ class BackendScheduler:
             self._connected_signals = None
             self._connected_ack_signal_handlers = None
             self._signals_connected = False
+
+        # A signal that fired while the off-reactor queue close was in flight can
+        # have registered a new authoritative settlement after the earlier barrier
+        # snapshot. Signals are now disconnected, so drain that final generation
+        # before releasing the dupefilter and manager handles its worker may use.
+        pending_settlements = self._pending_settlement_barrier()
+        if pending_settlements is not None:
+            return _chain_lifecycle_result(
+                pending_settlements,
+                lambda _ignored: self._close_after_queue(reason, lossy=lossy),
+            )
 
         if (
             self._owns_dupefilter
@@ -2864,7 +3018,7 @@ class BackendScheduler:
                         isinstance(bounded_close, Deferred)
                         and bounded_close is not operation
                     ):
-                        bounded_close.addErrback(lambda _failure: None)
+                        _consume_deferred_failure(bounded_close)
 
                     def finish_backend_dupefilter_close(_ignored: Any) -> Any:
                         self._dupefilter_released = True
@@ -2881,7 +3035,7 @@ class BackendScheduler:
                         except BaseException:
                             callback_failed: Deferred[Any] = Deferred()
                             callback_failed.errback(exc)
-                            operation.addErrback(lambda _failure: None)
+                            _consume_deferred_failure(operation)
                             return callback_failed
                     return cast(Deferred[Any], result)
                 if reactor_is_running():
@@ -2898,12 +3052,10 @@ class BackendScheduler:
                     def finish_fallback_dupefilter_close(_ignored: Any) -> Any:
                         self._dupefilter_released = True
                         self._dupefilter_open = False
-                        # Already running on a worker thread, so release the
-                        # manager synchronously and publish CLOSED without
-                        # submitting another worker.
-                        self._release_managers()
-                        self._publish_closed(reason)
-                        return None
+                        # deferToThread callbacks execute on the reactor thread;
+                        # keep manager release off-reactor through the normal
+                        # finish path instead of blocking here.
+                        return self._finish_close_after_dupefilter(reason)
 
                     try:
                         return operation.addCallback(finish_fallback_dupefilter_close)
@@ -2915,7 +3067,7 @@ class BackendScheduler:
                         except BaseException:
                             fallback_callback_failed: Deferred[Any] = Deferred()
                             fallback_callback_failed.errback(exc)
-                            operation.addErrback(lambda _failure: None)
+                            _consume_deferred_failure(operation)
                             return fallback_callback_failed
                 if lifecycle.uses_release_hook:
                     self.dupefilter.release(self._dupefilter_release_owner, reason)
@@ -2939,7 +3091,7 @@ class BackendScheduler:
                             except BaseException:
                                 direct_callback_failed: Deferred[Any] = Deferred()
                                 direct_callback_failed.errback(exc)
-                                close_result.addErrback(lambda _failure: None)
+                                _consume_deferred_failure(close_result)
                                 return direct_callback_failed
             else:
                 # Generic Scrapy dupefilters receive the standard close(reason)
@@ -2962,7 +3114,7 @@ class BackendScheduler:
                         except BaseException:
                             generic_callback_failed: Deferred[Any] = Deferred()
                             generic_callback_failed.errback(exc)
-                            close_result.addErrback(lambda _failure: None)
+                            _consume_deferred_failure(close_result)
                             return generic_callback_failed
             self._dupefilter_released = True
             self._dupefilter_open = False
@@ -3042,7 +3194,7 @@ class BackendScheduler:
                 except BaseException:
                     failed: Deferred[Any] = Deferred()
                     failed.errback(exc)
-                    operation.addErrback(lambda _failure: None)
+                    _consume_deferred_failure(operation)
                     return failed
 
         self._release_managers()
@@ -3263,6 +3415,16 @@ class BackendScheduler:
                         preserve_primary=False,
                         deferred_diagnostics=deferred_diagnostics,
                     )
+                elif dedup_reserved:
+                    # A legacy filter already recorded the fingerprint before
+                    # consume_reservation failed. Compensate it before the
+                    # fallback push: if that push also fails, retaining the
+                    # marker would turn a transient backend error into permanent
+                    # URL loss.
+                    self._rollback_dupefilter_reservation(
+                        request,
+                        deferred_diagnostics=deferred_diagnostics,
+                    )
                 # Dedup-backend outage: degrade to enqueue (don't lose the URL),
                 # attribute to the dedup-error stat. The fallback push itself moves
                 # below the handler so its diagnostic code cannot inherit this raw
@@ -3316,17 +3478,25 @@ class BackendScheduler:
             # owner intent bookkeeping; the queue item remains authoritative and
             # the original signal remains observable to the caller.
             post_commit_push = False
-            if (
-                phase == "push"
-                and _static_declaration_rank(
-                    queue,
-                    "_consume_post_commit_push",
-                )
-                is not None
-            ):
-                consume_commit = getattr(queue, "_consume_post_commit_push")
-                if callable(consume_commit):
-                    post_commit_push = bool(consume_commit())
+            if phase == "push":
+                # The marker hook is extension code invoked while a primary
+                # process-control exception is unwinding. A hook failure must not
+                # replace that exception or skip the cleanup below; treat an
+                # unreadable marker as uncommitted so the reservation is rolled
+                # back instead of becoming a ghost duplicate.
+                try:
+                    if (
+                        _static_declaration_rank(
+                            queue,
+                            "_consume_post_commit_push",
+                        )
+                        is not None
+                    ):
+                        consume_commit = getattr(queue, "_consume_post_commit_push")
+                        if callable(consume_commit):
+                            post_commit_push = consume_commit()
+                except BaseException:
+                    post_commit_push = False
             try:
                 if post_commit_push:
                     if settle_legacy_reservation is not None and dedup_reserved:
@@ -3605,12 +3775,7 @@ class BackendScheduler:
                 # crash or stall — matches has_pending_requests' error handling.
                 try:
                     depth = len(queue)
-                except (
-                    QueueError,
-                    NotImplementedError,
-                    BackendConnectionError,
-                    CircuitBreakerOpenError,
-                ):
+                except (BackendError, NotImplementedError):
                     depth = None
                 if depth is not None:
                     # _resume_at defaults to _pause_at in __init__, so it is non-None
@@ -3647,7 +3812,7 @@ class BackendScheduler:
                 "Failed to deserialize queued request",
                 "scheduler/deserialization_errors",
             )
-        except (QueueError, BackendConnectionError, CircuitBreakerOpenError):
+        except BackendError:
             fallback_diagnostic = ("Failed to get next request", None)
 
         if fallback_diagnostic is not None:
@@ -3672,12 +3837,7 @@ class BackendScheduler:
         """
         try:
             return len(self) > 0
-        except (
-            NotImplementedError,
-            QueueError,
-            BackendConnectionError,
-            CircuitBreakerOpenError,
-        ):
+        except (NotImplementedError, BackendError):
             pass
 
         # The length failure has unwound before the diagnostic handler is invoked,

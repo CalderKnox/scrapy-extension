@@ -132,12 +132,10 @@ class BatchedStorageStrategy(StorageStrategy):
         """
         # R21-D: NaN bypasses plain comparison guards (nan < 1 and nan <= 0 are both
         # False) — reject non-finite values explicitly. Mirrors delay.py
-        # _require_finite / time_wheel.py _finite_number.
-        if (
-            isinstance(threshold, bool)
-            or not isinstance(threshold, int)
-            or not math.isfinite(threshold)
-        ):
+        # _require_finite / time_wheel.py _finite_number. Exact-type checks keep
+        # bool and int subclasses out, and avoid float conversion of unbounded
+        # integers (``math.isfinite(10**400)`` raises OverflowError).
+        if type(threshold) is not int:
             msg = f"threshold must be a finite int >= 1, got {threshold!r}"
             raise ValueError(msg)
         if threshold < 1:
@@ -145,17 +143,34 @@ class BatchedStorageStrategy(StorageStrategy):
             raise ValueError(msg)
         if max_pending is None:
             max_pending = 2 * threshold
-        if isinstance(max_pending, bool) or not isinstance(max_pending, int):
+        if type(max_pending) is not int:
             msg = f"max_pending must be an int >= threshold, got {max_pending!r}"
             raise ValueError(msg)
         if max_pending < threshold:
             msg = f"max_pending must be >= threshold ({threshold}), got {max_pending}"
             raise ValueError(msg)
-        if max_buffer_age_s is not None and (
-            not math.isfinite(max_buffer_age_s) or max_buffer_age_s <= 0
-        ):
-            msg = f"max_buffer_age_s must be > 0 (and finite), got {max_buffer_age_s!r}"
-            raise ValueError(msg)
+        if max_buffer_age_s is not None:
+            if type(max_buffer_age_s) not in (int, float):
+                msg = (
+                    "max_buffer_age_s must be > 0 (and finite), "
+                    f"got {max_buffer_age_s!r}"
+                )
+                raise ValueError(msg)
+            try:
+                normalized_age = float(max_buffer_age_s)
+            except (OverflowError, ValueError):
+                msg = (
+                    "max_buffer_age_s must be > 0 (and finite), "
+                    f"got {max_buffer_age_s!r}"
+                )
+                raise ValueError(msg) from None
+            if not math.isfinite(normalized_age) or normalized_age <= 0:
+                msg = (
+                    "max_buffer_age_s must be > 0 (and finite), "
+                    f"got {max_buffer_age_s!r}"
+                )
+                raise ValueError(msg)
+            max_buffer_age_s = normalized_age
         self.threshold = threshold
         self.max_buffer_age_s = max_buffer_age_s
         self.max_pending = max_pending
@@ -165,6 +180,11 @@ class BatchedStorageStrategy(StorageStrategy):
         # so admission, ``pending``, and monitor depth retain a hard total bound.
         self._in_flight_count = 0
         self._lock = threading.Lock()
+        # Serializes publication of the gauge so a preempted store cannot emit a
+        # stale depth after a newer flush outcome has already been published.
+        # Re-entrant so a monitor callback that re-enters the strategy on its
+        # own thread cannot deadlock.
+        self._depth_lock = threading.RLock()
         # Serializes the complete snapshot/write/requeue transaction. The buffer
         # lock alone cannot make close wait for a threshold flush after that flush
         # has detached its batch and started writing outside _lock.
@@ -238,6 +258,17 @@ class BatchedStorageStrategy(StorageStrategy):
                 # it must not interrupt a synchronous store or the age-flush daemon.
                 pass
 
+    def _publish_pending_depth(self) -> None:
+        """Publish the current backlog, ordered against concurrent publications.
+
+        Reading the pending count and invoking the monitor under a dedicated
+        publication lock prevents a store thread preempted before its emission
+        from later overwriting a newer flush outcome with a stale depth. The
+        monitor itself is still called outside ``_lock``.
+        """
+        with self._depth_lock:
+            self._emit_buffer_depth(self.pending)
+
     def _emit_error(self, operation: str, error: Exception) -> None:
         """Publish an error without allowing telemetry to stop retry processing."""
         monitor_failed = False
@@ -287,16 +318,36 @@ class BatchedStorageStrategy(StorageStrategy):
                 # run. In particular, a full strategy never waits for ``_flush_lock``
                 # merely to discover that it cannot accept another record.
                 raise StorageBackpressureError(operation="store")
-            self._buffer.append((storage_backend, key, value, ttl))
-            if self._oldest_ts is None:
-                self._oldest_ts = time.monotonic()
-            depth = self._pending_locked()
+            previous_len = len(self._buffer)
+            previous_oldest = self._oldest_ts
+            oldest_needed = previous_oldest is None
+            new_oldest = time.monotonic() if oldest_needed else previous_oldest
+            try:
+                self._buffer.append((storage_backend, key, value, ttl))
+                if oldest_needed:
+                    self._oldest_ts = new_oldest
+            except BaseException:
+                # Roll back the admission as one publication: a control signal
+                # between the append and oldest-timestamp assignment must not
+                # leave an untimed entry (which the age flusher would never see)
+                # or a half-admitted record.
+                try:
+                    if len(self._buffer) > previous_len:
+                        del self._buffer[previous_len:]
+                except BaseException:
+                    pass
+                if oldest_needed:
+                    try:
+                        self._oldest_ts = previous_oldest
+                    except BaseException:
+                        pass
+                raise
             if len(self._buffer) >= self.threshold:
                 flush_now = True
         # on_buffer_depth is a no-op under NullMonitor; emit outside the lock and
         # guard it so a misbehaving monitor can never crash the store path
         # (matches the BLE001-guard convention used across the codebase).
-        self._emit_buffer_depth(depth)
+        self._publish_pending_depth()
         self._ensure_flusher()
         if flush_now:
             self._flush()
@@ -333,10 +384,26 @@ class BatchedStorageStrategy(StorageStrategy):
         drain. Close records the first such exception, completes its bounded drain
         attempt, then re-raises that original control exception.
         """
-        with self._lock:
-            self._closed = True
-        self._stop.set()
         primary_error: BaseException | None = None
+        with self._lock:
+            if not self._closed:
+                try:
+                    self._closed = True
+                except BaseException:
+                    # Roll back the admission fence if its publication is
+                    # interrupted so a later retry still sees the pre-close
+                    # lifecycle; no drain/stop transition has started yet.
+                    try:
+                        self._closed = False
+                    except BaseException:
+                        pass
+                    raise
+        try:
+            self._stop.set()
+        except BaseException as error:
+            # A control failure while signalling shutdown must not skip the
+            # bounded drain below; close still reports the original error.
+            primary_error = error
         deadline = time.monotonic() + _CLOSE_DRAIN_DEADLINE_S
         flusher = self._flusher
         if flusher is not None and flusher.is_alive():
@@ -499,10 +566,19 @@ class BatchedStorageStrategy(StorageStrategy):
     def _flush_serialized(self) -> None:
         """Run one flush while the caller owns ``_flush_lock``."""
         with self._lock:
-            batch = list(self._buffer)
-            self._buffer = []
-            self._oldest_ts = None  # buffer drained; age resets on next append
-            self._in_flight_count += len(batch)
+            previous_buffer = self._buffer
+            previous_oldest = self._oldest_ts
+            previous_in_flight = self._in_flight_count
+            batch = list(previous_buffer)
+            try:
+                self._buffer = []
+                self._oldest_ts = None  # buffer drained; age resets on next append
+                self._in_flight_count = previous_in_flight + len(batch)
+            except BaseException:
+                self._restore_flush_state(
+                    previous_buffer, previous_oldest, previous_in_flight
+                )
+                raise
         for i, (storage_backend, key, value, ttl) in enumerate(batch):
             try:
                 storage_backend.store(key, value, ttl=ttl)
@@ -512,7 +588,7 @@ class BatchedStorageStrategy(StorageStrategy):
                 # KeyboardInterrupt/SystemExit the caller still receives the control
                 # signal, but the unattempted tail must not have been silently lost.
                 # At-least-once: no silent loss.
-                requeued_depth = self._requeue_tail(batch[i:])
+                self._recover_snapshot_tail(batch[i:])
                 try:
                     logger.warning(
                         "batched flush partial: %d/%d items written, %d re-enqueued",
@@ -525,7 +601,7 @@ class BatchedStorageStrategy(StorageStrategy):
                     # its retry tail is safely restored.
                     pass
                 try:
-                    self._emit_buffer_depth(requeued_depth)
+                    self._publish_pending_depth()
                 except BaseException:
                     # This telemetry follows safe requeue while the backend failure is
                     # active; neither monitor nor diagnostic code may replace it.
@@ -534,20 +610,27 @@ class BatchedStorageStrategy(StorageStrategy):
             # This entry is known durable before observability runs. Release exactly
             # one admission slot under the same lock that protects the buffer so a
             # concurrent caller can use it without violating the total cap.
-            self._release_persisted_entry()
-            store_monitor_failed = False
             try:
-                self._monitor.on_store(key)
-            except Exception:  # noqa: BLE001 - persistence already succeeded
-                store_monitor_failed = True
+                self._release_persisted_entry()
+                store_monitor_failed = False
+                try:
+                    self._monitor.on_store(key)
+                except Exception:  # noqa: BLE001 - persistence already succeeded
+                    store_monitor_failed = True
             except BaseException:
                 # This item is already durable, but its remaining snapshot tail has
-                # not yet been attempted.  Preserve precisely that tail before
-                # honoring a control exception from the monitor.  Do not requeue the
-                # current item: retrying it would convert a successful write into an
-                # avoidable duplicate.
-                if i + 1 < len(batch):
-                    self._requeue_tail(batch[i + 1 :])
+                # not yet been attempted. Preserve precisely that tail before honoring
+                # a control exception (or an interrupted release) from this point.
+                # Do not requeue the current item: retrying it would convert a
+                # successful write into an avoidable duplicate.
+                self._recover_snapshot_tail(batch[i + 1 :])
+                try:
+                    # Publish the post-recovery backlog before the exception unwinds;
+                    # neither monitor nor diagnostic code may replace the causal
+                    # failure.
+                    self._publish_pending_depth()
+                except BaseException:
+                    pass
                 raise
             if store_monitor_failed:
                 # The ordinary monitor failure has unwound before diagnostics run;
@@ -561,9 +644,27 @@ class BatchedStorageStrategy(StorageStrategy):
                     # ignored.
                     pass
         if batch:
-            with self._lock:
-                remaining_depth = self._pending_locked()
-            self._emit_buffer_depth(remaining_depth)
+            self._publish_pending_depth()
+
+    def _restore_flush_state(
+        self,
+        previous_buffer: list[_BufferedEntry],
+        previous_oldest: float | None,
+        previous_in_flight: int,
+    ) -> None:
+        """Best-effort rollback of a failed buffer-state publication."""
+        try:
+            self._buffer = previous_buffer
+        except BaseException:
+            pass
+        try:
+            self._oldest_ts = previous_oldest
+        except BaseException:
+            pass
+        try:
+            self._in_flight_count = previous_in_flight
+        except BaseException:
+            pass
 
     def _release_persisted_entry(self) -> None:
         """Release one in-flight admission slot after a durable backend write."""
@@ -581,17 +682,79 @@ class BatchedStorageStrategy(StorageStrategy):
             tail_size = len(tail)
             if tail_size > self._in_flight_count:  # pragma: no cover - invariant guard
                 raise RuntimeError("batched storage in-flight accounting underflow")
-            tail.extend(self._buffer)
-            self._buffer = tail
-            # The tail remains outstanding, but changes ownership from the snapshot
-            # to the retry buffer. Decrementing in-flight before returning preserves
-            # the total (buffer + in-flight) count under the lock.
-            self._in_flight_count -= tail_size
-            # Re-enqueued tail's oldest is approximately now (per-item timestamps
-            # aren't tracked), giving retries a fresh conservative age budget.
-            if self._buffer:
-                self._oldest_ts = time.monotonic()
-            return self._pending_locked()
+            previous_buffer = self._buffer
+            previous_oldest = self._oldest_ts
+            previous_in_flight = self._in_flight_count
+            new_buffer = list(tail)
+            new_buffer.extend(previous_buffer)
+            new_in_flight = previous_in_flight - tail_size
+            new_oldest = previous_oldest
+            if new_buffer:
+                # Re-enqueued tail's oldest is approximately now (per-item timestamps
+                # aren't tracked), giving retries a fresh conservative age budget. If
+                # concurrent stores populated ``_buffer`` while the flush was detached,
+                # preserve their earlier timestamp so the configured age bound is not
+                # extended by the duration of the failed flush.
+                new_oldest = (
+                    previous_oldest if previous_oldest is not None else time.monotonic()
+                )
+            try:
+                self._buffer = new_buffer
+                if new_buffer:
+                    self._oldest_ts = new_oldest
+                self._in_flight_count = new_in_flight
+            except BaseException:
+                self._restore_flush_state(
+                    previous_buffer, previous_oldest, previous_in_flight
+                )
+                raise
+            return len(new_buffer) + new_in_flight
+
+    def _requeue_snapshot_tail(self, tail: list[_BufferedEntry]) -> int:
+        """Return an unattempted snapshot tail to ``_buffer`` atomically.
+
+        Only one flush owns ``_flush_lock`` at a time, so every entry still
+        counted in ``_in_flight_count`` belongs to this snapshot. Moving the
+        remaining tail back to ``_buffer`` therefore clears the whole in-flight
+        count, which also reconciles a release interrupted after its write.
+        """
+        with self._lock:
+            previous_buffer = self._buffer
+            previous_oldest = self._oldest_ts
+            previous_in_flight = self._in_flight_count
+            tail_size = len(tail)
+            if tail_size > previous_in_flight:  # pragma: no cover - invariant guard
+                raise RuntimeError("batched storage in-flight accounting underflow")
+            new_buffer = list(tail)
+            new_buffer.extend(previous_buffer)
+            new_oldest = previous_oldest
+            if new_buffer:
+                new_oldest = (
+                    previous_oldest if previous_oldest is not None else time.monotonic()
+                )
+            try:
+                self._buffer = new_buffer
+                if new_buffer:
+                    self._oldest_ts = new_oldest
+                self._in_flight_count = 0
+            except BaseException:
+                self._restore_flush_state(
+                    previous_buffer, previous_oldest, previous_in_flight
+                )
+                raise
+            return len(new_buffer)
+
+    def _recover_snapshot_tail(self, tail: list[_BufferedEntry]) -> int:
+        """Publish a recovery tail, retrying once after an interrupted publication.
+
+        The retry consumes a one-shot injected/manual publication failure while
+        preserving the originally active backend or monitor exception; a second
+        failure propagates after rollback instead of silently losing the tail.
+        """
+        try:
+            return self._requeue_snapshot_tail(tail)
+        except BaseException:
+            return self._requeue_snapshot_tail(tail)
 
     def _ensure_flusher(self) -> None:
         """Start the age-based background flusher (Risk 2), exactly once.
@@ -625,14 +788,19 @@ class BatchedStorageStrategy(StorageStrategy):
             # Assign + start inside the lock so the guard (``_flusher is not None``)
             # check above is atomic with the assignment — concurrent stores can't
             # each pass the guard and each start a flusher.
-            self._flusher = flusher
             try:
+                self._flusher = flusher
                 flusher.start()
             except BaseException:
                 # A failed start never creates a usable worker. Roll back the
                 # provisional reference while the guard lock is held so a later store
-                # can safely retry with a fresh thread.
-                self._flusher = None
+                # can safely retry with a fresh thread. A publication interruption
+                # after ``_flusher`` was assigned must not leave a dead object
+                # permanently blocking the retry.
+                try:
+                    self._flusher = None
+                except BaseException:
+                    pass
                 raise
 
     def _next_age_wait_interval(self, age: float) -> float:

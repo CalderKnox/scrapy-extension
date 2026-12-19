@@ -39,6 +39,7 @@ __all__ = [
 import base64
 import json
 import logging
+import sys
 import threading
 from collections import deque
 from typing import TYPE_CHECKING, Literal
@@ -106,13 +107,28 @@ class RingBufferQueueStrategy(QueueStrategy):
                 is not one of the allowed values.
         """
         super().__init__(connection_manager)
-        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+        try:
+            valid_capacity = type(capacity) is int
+        except Exception:
+            valid_capacity = False
+        if not valid_capacity or capacity < 1:
             raise ValueError(
-                f"capacity must be >= 1 (positive integer), got {capacity!r}"
+                "capacity must be >= 1 (positive integer), "
+                f"got <{type(capacity).__name__}>"
             )
-        if full_policy not in ("reject", "drop_oldest", "block"):
+        if capacity > sys.maxsize:
             raise ValueError(
-                f"full_policy must be one of 'reject', 'drop_oldest', 'block'; got {full_policy!r}"
+                f"capacity must be <= {sys.maxsize} (positive integer), "
+                f"got <{type(capacity).__name__}>"
+            )
+        if type(full_policy) is not str or full_policy not in (
+            "reject",
+            "drop_oldest",
+            "block",
+        ):
+            raise ValueError(
+                "full_policy must be one of 'reject', 'drop_oldest', 'block'; "
+                f"got <{type(full_policy).__name__}>"
             )
         self._capacity = capacity
         self._full_policy = full_policy
@@ -125,6 +141,10 @@ class RingBufferQueueStrategy(QueueStrategy):
 
     def bind(self, queue_name: str) -> None:
         """Bind this in-process buffer to one logical queue."""
+        if type(queue_name) is not str:
+            raise ValueError(
+                f"queue_name must be a string, got <{type(queue_name).__name__}>"
+            )
         self._bind_single_queue(queue_name)
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
@@ -178,12 +198,31 @@ class RingBufferQueueStrategy(QueueStrategy):
                         operation="push",
                     )
                 if self._full_policy == "drop_oldest":
-                    # Stage the complete replacement off to the side.  Mutating
-                    # the live deque first (popleft, counter increment, append)
-                    # can lose the resident item when append raises MemoryError
-                    # or a process-control signal arrives between those steps.
-                    # Neither allocation nor append below touches live state; the
-                    # two plain attribute assignments publish one replacement.
+                    if type(self._buffer) is deque:
+                        # O(1) production path with the same rollback and
+                        # publication-boundary fault-injection contract as the
+                        # staged-copy path below (kept for deque subclasses).
+                        previous_dropped = self._dropped
+                        old_item = self._buffer.popleft()
+                        appended = False
+                        try:
+                            self._buffer.append(item)
+                            appended = True
+                            self._buffer = self._buffer
+                            self._dropped = previous_dropped + 1
+                        except BaseException:
+                            try:
+                                if appended:
+                                    self._buffer.pop()
+                                self._buffer.appendleft(old_item)
+                            except BaseException:
+                                pass
+                            raise
+                        return
+                    # Stage the complete replacement off to the side for custom
+                    # deque subclasses. Mutating a subclass instance first can
+                    # lose the resident item when its overridden append raises;
+                    # neither allocation nor append below touches live state.
                     replacement = type(self._buffer)(self._buffer)
                     replacement.popleft()
                     replacement.append(item)
@@ -200,8 +239,14 @@ class RingBufferQueueStrategy(QueueStrategy):
                         self._buffer = replacement
                         self._dropped = dropped
                     except BaseException:
-                        self._buffer = previous_buffer
-                        self._dropped = previous_dropped
+                        for attempt in range(3):
+                            try:
+                                self._buffer = previous_buffer
+                                self._dropped = previous_dropped
+                                break
+                            except BaseException:
+                                if attempt == 2:
+                                    break
                         raise
                     return
                 # block — wait for a pop to free a slot. Loop re-checks capacity
@@ -305,6 +350,9 @@ class RingBufferQueueStrategy(QueueStrategy):
         if state is None:
             return
         restore_failed = False
+        restored_buffer: deque[bytes] = deque()
+        total_item_count = 0
+        truncated_count = 0
         try:
             data = json.loads(state.decode("utf-8"))
             if (
@@ -315,24 +363,35 @@ class RingBufferQueueStrategy(QueueStrategy):
                 or not isinstance(data.get("items"), list)
             ):
                 raise ValueError("invalid ring buffer snapshot")
-            decoded = [
-                base64.b64decode(entry, validate=True) for entry in data["items"]
-            ]
+            if "capacity" in data:
+                raw_capacity = data["capacity"]
+                if (
+                    type(raw_capacity) is not int
+                    or raw_capacity < 1
+                    or raw_capacity > sys.maxsize
+                ):
+                    raise ValueError("invalid capacity")
             snapshot_dropped = data.get("dropped", 0)
-            if (
-                isinstance(snapshot_dropped, bool)
-                or not isinstance(snapshot_dropped, int)
-                or snapshot_dropped < 0
-            ):
+            if type(snapshot_dropped) is not int or snapshot_dropped < 0:
                 raise ValueError("invalid dropped count")
-            if len(decoded) > self._capacity:
-                decoded = decoded[len(decoded) - self._capacity :]
+            raw_items = data["items"]
+            # Validate every entry (including the oldest prefix that will be
+            # truncated below) while retaining at most ``capacity`` decoded
+            # items, so a large over-capacity snapshot cannot multiply memory.
+            for entry in raw_items:
+                if type(entry) is not str:
+                    raise ValueError("invalid ring buffer item")
+                decoded_item = base64.b64decode(entry, validate=True)
+                if len(restored_buffer) >= self._capacity:
+                    restored_buffer.popleft()
+                restored_buffer.append(decoded_item)
+            total_item_count = len(raw_items)
+            truncated_count = max(0, total_item_count - self._capacity)
         except Exception:
             restore_failed = True
         if restore_failed:
             raise QueueStrategyRestoreError()
 
-        restored_buffer = deque(decoded)
         with self._not_full:
             previous_buffer = self._buffer
             previous_dropped = self._dropped
@@ -344,15 +403,32 @@ class RingBufferQueueStrategy(QueueStrategy):
                 self._buffer = restored_buffer
                 self._dropped = snapshot_dropped
             except BaseException:
-                self._buffer = previous_buffer
-                self._dropped = previous_dropped
+                for attempt in range(3):
+                    try:
+                        self._buffer = previous_buffer
+                        self._dropped = previous_dropped
+                        break
+                    except BaseException:
+                        if attempt == 2:
+                            break
                 raise
             self._not_full.notify_all()
-        if decoded:
+        if truncated_count:
+            try:
+                logger.warning(
+                    "RingBufferQueueStrategy restore: snapshot held %d item(s) "
+                    "but capacity is %d; truncated the OLDEST %d item(s).",
+                    total_item_count,
+                    self._capacity,
+                    truncated_count,
+                )
+            except BaseException:
+                pass
+        if restored_buffer:
             try:
                 logger.info(
                     "RingBufferQueueStrategy restore: recovered %d item(s) from snapshot.",
-                    len(decoded),
+                    len(restored_buffer),
                 )
             except BaseException:
                 pass

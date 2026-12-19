@@ -14,15 +14,39 @@ __all__ = ["CuckooMembershipFilter"]
 import hashlib
 import math
 import random
+from threading import RLock
 from typing import NoReturn
 
 from scrapy_extension.dupefilter.filters.base import FilterFull, MembershipFilter
 
 _SHA256_DIGEST_BYTES = hashlib.sha256().digest_size
+_INDEX_DOMAIN = b"scrapy-extension:cuckoo-index:v1\x00"
+# A process can host multiple spiders/filters. Bound the estimated bucket table
+# plus configured-capacity fingerprint payload at 128 MiB so configuration
+# mistakes fail before the bucket list can exhaust the process.
+_MAX_FILTER_BYTES = 128 * 1024 * 1024
+# Approximate CPython storage per bucket: outer-list pointer (8) plus a
+# four-item list object (88). Each stored fingerprint adds a bytes header (33)
+# plus its payload. These estimates are deliberately conservative.
+_BUCKET_OVERHEAD_BYTES = 8 + 88
+_FINGERPRINT_OVERHEAD_BYTES = 33
+_TARGET_LOAD_NUMERATOR = 17
+_TARGET_LOAD_DENOMINATOR = 20
 
 
 class _CuckooFingerprintSizeError(ValueError):
     """The requested false-positive rate exceeds the SHA-256 digest budget."""
+
+
+class _CuckooAllocationError(ValueError):
+    """The requested Cuckoo sizing exceeds the process-safe allocation budget."""
+
+
+def _format_int_value(value: int) -> str:
+    """Render an integer for a validation error without huge conversions."""
+    if value.bit_length() > 128:
+        return "<large integer>"
+    return str(value)
 
 
 class CuckooMembershipFilter(MembershipFilter):
@@ -61,11 +85,24 @@ class CuckooMembershipFilter(MembershipFilter):
             error_rate: Target false-positive probability at ``capacity`` items.
 
         Raises:
+            TypeError: If capacity is not an integer or error_rate is not a float.
             ValueError: If capacity is not positive, error_rate is not finite and
-                inside (0, 1), or its fingerprint would exceed SHA-256's 32 bytes.
+                inside (0, 1), its fingerprint would exceed SHA-256's 32 bytes, or
+                the estimated table exceeds the 128 MiB memory budget.
         """
+        if type(capacity) is not int:
+            raise TypeError(
+                f"capacity must be a positive integer, got {type(capacity).__name__}"
+            )
         if capacity <= 0:
-            raise ValueError(f"capacity must be a positive integer, got {capacity}")
+            raise ValueError(
+                "capacity must be a positive integer, got "
+                f"{_format_int_value(capacity)}"
+            )
+        if type(error_rate) is not float:
+            raise TypeError(
+                f"error_rate must be a float, got {type(error_rate).__name__}"
+            )
         if not math.isfinite(error_rate) or not 0.0 < error_rate < 1.0:
             raise ValueError(
                 "error_rate must be finite and in the open interval (0, 1), "
@@ -88,20 +125,40 @@ class CuckooMembershipFilter(MembershipFilter):
             )
         self._configured_capacity = capacity
         # Size buckets for ~85% load, rounded up to a power of two so the
-        # two-index xor scheme can mask with (m - 1).
-        ideal = math.ceil(capacity / b / self._TARGET_LOAD)
+        # two-index xor scheme can mask with (m - 1). Integer arithmetic avoids
+        # converting a hostile-size capacity to float and preserves exact
+        # boundary behavior above 2**53.
+        denominator = b * _TARGET_LOAD_NUMERATOR
+        ideal = (capacity * _TARGET_LOAD_DENOMINATOR + denominator - 1) // denominator
+        max_buckets = _MAX_FILTER_BYTES // _BUCKET_OVERHEAD_BYTES
+        if ideal > max_buckets:
+            self._raise_allocation_error(_MAX_FILTER_BYTES + 1)
         m = 2
         while m < ideal:
             m <<= 1
+        estimated_bytes = m * _BUCKET_OVERHEAD_BYTES + capacity * (
+            _FINGERPRINT_OVERHEAD_BYTES + self._fp_len
+        )
+        if estimated_bytes > _MAX_FILTER_BYTES:
+            self._raise_allocation_error(estimated_bytes)
         self._num_buckets = m
         self._buckets: list[list[bytes]] = [[] for _ in range(m)]
         self._count = 0
+        self._lock = RLock()
         # random.Random drives only the cuckoo-kick eviction slot
         # selection, a non-cryptographic choice. Switching to ``secrets`` would
         # change the distribution and subtly alter the filter's false-positive
         # behavior without any security benefit — fingerprints are keyed by
         # SHA-256, not by this RNG.
         self._rng = random.Random()  # noqa: S311  # nosec B311
+
+    @staticmethod
+    def _raise_allocation_error(required_bytes: int) -> NoReturn:
+        """Raise a bounded-allocation error without allocating buckets."""
+        raise _CuckooAllocationError(
+            f"capacity/error_rate pair requires at least {required_bytes} bytes, "
+            f"exceeding the {_MAX_FILTER_BYTES}-byte memory budget"
+        )
 
     @property
     def num_buckets(self) -> int:
@@ -159,7 +216,19 @@ class CuckooMembershipFilter(MembershipFilter):
         if fp == b"\x00" * self._fp_len:
             # Zero is the empty-slot sentinel; nudge to a nonzero value.
             fp = b"\x01" + fp[1:]
-        i1 = int.from_bytes(digest[8:16], "big") & (self._num_buckets - 1)
+        if self._fp_len <= 8:
+            # The fingerprint uses bytes [0, 8), disjoint from this slice.
+            i1 = int.from_bytes(digest[8:16], "big") & (self._num_buckets - 1)
+        else:
+            # Longer fingerprints consume the rest of the digest. A separate
+            # domain-separated hash keeps the bucket index independent of the
+            # fingerprint so the false-positive bound still holds.
+            index_hasher = hashlib.sha256()
+            index_hasher.update(_INDEX_DOMAIN)
+            index_hasher.update(item)
+            i1 = int.from_bytes(index_hasher.digest()[:8], "big") & (
+                self._num_buckets - 1
+            )
         return fp, i1
 
     def _hash_fp(self, fp: bytes) -> int:
@@ -201,12 +270,13 @@ class CuckooMembershipFilter(MembershipFilter):
         """
         fp, i1 = self._fingerprint(item)
         i2 = self._alt_index(i1, fp)
-        buckets = self._buckets
-        if fp in buckets[i1] or fp in buckets[i2]:
-            return False
-        if self._insert(fp, i1, i2):
-            self._count += 1
-            return True
+        with self._lock:
+            buckets = self._buckets
+            if fp in buckets[i1] or fp in buckets[i2]:
+                return False
+            if self._insert(fp, i1, i2):
+                self._count += 1
+                return True
         raise FilterFull(
             f"Cuckoo filter is full (capacity reached, {self._num_buckets} buckets); "
             f"increase capacity or use a different dedup strategy"
@@ -282,8 +352,9 @@ class CuckooMembershipFilter(MembershipFilter):
         """
         fp, i1 = self._fingerprint(item)
         i2 = self._alt_index(i1, fp)
-        buckets = self._buckets
-        return fp in buckets[i1] or fp in buckets[i2]
+        with self._lock:
+            buckets = self._buckets
+            return fp in buckets[i1] or fp in buckets[i2]
 
     def __len__(self) -> int:
         """Return the number of distinct items recorded.
@@ -291,12 +362,14 @@ class CuckooMembershipFilter(MembershipFilter):
         Returns:
             Count of successfully inserted fingerprints still present.
         """
-        return self._count
+        with self._lock:
+            return self._count
 
     def clear(self) -> None:
         """Reset the filter to empty."""
-        self._buckets = [[] for _ in range(self._num_buckets)]
-        self._count = 0
+        with self._lock:
+            self._buckets = [[] for _ in range(self._num_buckets)]
+            self._count = 0
 
     def remove(self, item: bytes) -> NoReturn:
         """Reject item-level deletion without mutating the filter.

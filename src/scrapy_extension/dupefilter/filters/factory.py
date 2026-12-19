@@ -11,7 +11,8 @@ __all__ = ["DedupeStrategy", "build_membership_filter"]
 
 import logging
 from enum import Enum
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.dupefilter.filters.base import MembershipFilter
 from scrapy_extension.dupefilter.filters.bloom_filter import BloomMembershipFilter
@@ -22,6 +23,7 @@ from scrapy_extension.dupefilter.filters.memory_filter import (
 )
 from scrapy_extension.dupefilter.filters.set_filter import SetMembershipFilter
 from scrapy_extension.exceptions import ConfigurationError
+from scrapy_extension.exceptions.base import _looks_sensitive_text
 
 if TYPE_CHECKING:
     from scrapy_extension.backends.connectors import ConnectionManager
@@ -32,6 +34,30 @@ logger = logging.getLogger(__name__)
 # when many dupefilters are constructed (multi-spider process). Tests reset
 # this to verify the warn-once contract from a clean slate.
 _warned: set[DedupeStrategy] = set()
+# Serialize the warn-once test-and-set; never hold this lock while logging.
+_warned_lock = Lock()
+
+
+def _safe_strategy_value_repr(value: object) -> str:
+    """Render a rejected lookup value without invoking hostile methods."""
+    if type(value) is str:
+        if len(value) > 128 or _looks_sensitive_text(value):
+            return "<redacted>"
+        return repr(value)
+    if type(value) is int:
+        return str(value) if value.bit_length() <= 128 else "<large integer>"
+    if type(value) in {bool, float, type(None)}:
+        return repr(value)
+    return "<redacted>"
+
+
+def _invalid_dedupe_strategy_message(cls: Any, value: object) -> str:
+    """Build the stable invalid-value diagnostic for DedupeStrategy lookups."""
+    valid = ", ".join(repr(member.value) for member in cls)
+    return (
+        f"{_safe_strategy_value_repr(value)} is not a valid {cls.__name__}. "
+        f"Valid: {valid}."
+    )
 
 
 class DedupeStrategy(str, Enum):
@@ -51,8 +77,27 @@ class DedupeStrategy(str, Enum):
 
     @classmethod
     def _missing_(cls, value: object) -> DedupeStrategy:
-        valid = ", ".join(repr(m.value) for m in cls)
-        raise ValueError(f"{value!r} is not a valid {cls.__name__}. Valid: {valid}.")
+        raise ValueError(_invalid_dedupe_strategy_message(cls, value))
+
+
+def _safe_dedupe_strategy_new(cls: Any, value: object) -> DedupeStrategy:
+    """Resolve exact value lookups without CPython Enum's ``value!r`` path.
+
+    ``Enum.__new__`` formats the rejected value with ``repr`` even after
+    ``_missing_`` raises, so a caller-defined object could execute code or
+    raise an unrelated exception through ``__repr__`` before the redacted
+    ``ValueError`` is published.
+    """
+    if type(value) is cls:
+        return cast(DedupeStrategy, value)
+    if type(value) is str:
+        member = cls._value2member_map_.get(value)
+        if member is not None:
+            return cast(DedupeStrategy, member)
+    raise ValueError(_invalid_dedupe_strategy_message(cls, value))
+
+
+DedupeStrategy.__new__ = _safe_dedupe_strategy_new  # type: ignore[method-assign]
 
 
 # Per-process strategies whose state is invisible to other workers. The library
@@ -78,9 +123,10 @@ def _warn_per_process_scope(strategy: DedupeStrategy) -> None:
     """
     if strategy not in _PER_PROCESS_STRATEGIES:
         return
-    if strategy in _warned:
-        return
-    _warned.add(strategy)
+    with _warned_lock:
+        if strategy in _warned:
+            return
+        _warned.add(strategy)
     # This is an advisory after the warn-once state transition. A broken log
     # handler must not prevent a valid filter from being constructed.
     try:
@@ -136,7 +182,14 @@ def build_membership_filter(
         ConfigurationError: If ``strategy`` is not a known DedupeStrategy, if
             ``strict`` is True and ``strategy`` is per-process, or if the
             ``set`` strategy is selected without a connection manager.
+        TypeError: If ``strict`` is not a bool.
     """
+    if type(strategy) is not DedupeStrategy:
+        raise ConfigurationError(
+            f"Unknown dedup strategy: {_safe_strategy_value_repr(strategy)}"
+        )
+    if type(strict) is not bool:
+        raise TypeError(f"strict must be a bool, got {type(strict).__name__}")
     if strict and strategy in _PER_PROCESS_STRATEGIES:
         raise ConfigurationError(
             f"Dedup strategy {strategy.value!r} is per-process — its state is not "
@@ -147,7 +200,6 @@ def build_membership_filter(
             setting_name="SCRAPY_DEDUP_STRATEGY",
             setting_value=strategy.value,
         )
-    _warn_per_process_scope(strategy)
     if strategy is DedupeStrategy.SET:
         if connection_manager is None:
             raise ConfigurationError(
@@ -155,17 +207,20 @@ def build_membership_filter(
                 setting_name="SCRAPY_DEDUP_STRATEGY",
                 setting_value=strategy.value,
             )
-        return SetMembershipFilter(connection_manager, key)
-    if strategy is DedupeStrategy.MEMORY:
-        return MemoryMembershipFilter(maxsize=memory_maxsize)
-    if strategy is DedupeStrategy.BLOOM:
-        return BloomMembershipFilter(
+        result: MembershipFilter = SetMembershipFilter(connection_manager, key)
+    elif strategy is DedupeStrategy.MEMORY:
+        result = MemoryMembershipFilter(maxsize=memory_maxsize)
+    elif strategy is DedupeStrategy.BLOOM:
+        result = BloomMembershipFilter(
             capacity=bloom_capacity, error_rate=bloom_error_rate
         )
-    if strategy is DedupeStrategy.CUCKOO:
-        return CuckooMembershipFilter(
+    elif strategy is DedupeStrategy.CUCKOO:
+        result = CuckooMembershipFilter(
             capacity=cuckoo_capacity, error_rate=cuckoo_error_rate
         )
-    raise ConfigurationError(
-        f"Unknown dedup strategy: {strategy!r}"
-    )  # pragma: no cover
+    else:  # pragma: no cover - exact DedupeStrategy validation above
+        raise ConfigurationError(
+            f"Unknown dedup strategy: {_safe_strategy_value_repr(strategy)}"
+        )
+    _warn_per_process_scope(strategy)
+    return result

@@ -112,6 +112,10 @@ _EMPTY_SNAPSHOT_TOMBSTONE_MARKER = b"1"
 #: this request — correct across concurrency and manager replacement.
 BACKEND_ACK_TOKEN_META_KEY = "_backend_ack_token"  # noqa: S105  # nosec B105
 
+#: Transient scheduler controls excluded from persisted envelopes and dropped
+#: from wire payloads before a live request is returned.
+_TRANSIENT_META_KEYS = frozenset({BACKEND_ACK_TOKEN_META_KEY, "delay", "source"})
+
 #: Version marker separating current base64 bodies from legacy raw UTF-8 bodies.
 _BODY_CODEC_FIELD = "_scrapy_extension_body_codec"
 _BODY_CODEC_BASE64_V1 = "base64-v1"
@@ -257,10 +261,12 @@ class BackendQueue:
         self.connection_manager = connection_manager
         self.queue_name = queue_name
         self._spider = spider
+        if project_name is not None and type(project_name) is not str:
+            raise ValueError("project_name must be a string.")
         self._project_name = project_name or project_name_from_spider(spider)
         self._allow_cross_spider = allow_cross_spider
         self.max_item_bytes = max_item_bytes
-        self.depth_sample_every = max(1, int(depth_sample_every))
+        self.depth_sample_every = max(1, depth_sample_every)
         self._pop_rate_window_s = pop_rate_window_s
         self._wall_clock = wall_clock
         if snapshot_owner is not None:
@@ -285,31 +291,29 @@ class BackendQueue:
         resolved_snapshot_max_bytes = (
             _MAX_SNAPSHOT_BYTES if snapshot_max_bytes is None else snapshot_max_bytes
         )
-        resolved_snapshot_chunk_bytes = (
-            min(snapshot_chunk_bytes, resolved_snapshot_max_bytes)
-            if snapshot_max_bytes is None
-            else snapshot_chunk_bytes
-        )
-        self._snapshot_max_bytes = resolved_snapshot_max_bytes
-        self._snapshot_chunk_bytes = resolved_snapshot_chunk_bytes
-        minimum_snapshot_chunk_bytes = (
-            (resolved_snapshot_max_bytes + MAX_SNAPSHOT_CHUNKS - 1)
-            // MAX_SNAPSHOT_CHUNKS
-            if isinstance(resolved_snapshot_max_bytes, int)
-            and not isinstance(resolved_snapshot_max_bytes, bool)
-            else 1
-        )
+        resolved_snapshot_chunk_bytes = snapshot_chunk_bytes
         if (
-            isinstance(resolved_snapshot_max_bytes, bool)
-            or not isinstance(resolved_snapshot_max_bytes, int)
+            type(resolved_snapshot_max_bytes) is not int
             or resolved_snapshot_max_bytes < 1
-            or isinstance(resolved_snapshot_chunk_bytes, bool)
-            or not isinstance(resolved_snapshot_chunk_bytes, int)
-            or resolved_snapshot_chunk_bytes < minimum_snapshot_chunk_bytes
+            or type(resolved_snapshot_chunk_bytes) is not int
+        ):
+            raise ValueError("Invalid snapshot size limits.")
+        if (
+            snapshot_max_bytes is None
+            and resolved_snapshot_chunk_bytes > resolved_snapshot_max_bytes
+        ):
+            resolved_snapshot_chunk_bytes = resolved_snapshot_max_bytes
+        minimum_snapshot_chunk_bytes = (
+            resolved_snapshot_max_bytes + MAX_SNAPSHOT_CHUNKS - 1
+        ) // MAX_SNAPSHOT_CHUNKS
+        if (
+            resolved_snapshot_chunk_bytes < minimum_snapshot_chunk_bytes
             or resolved_snapshot_chunk_bytes > resolved_snapshot_max_bytes
             or resolved_snapshot_chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES
         ):
             raise ValueError("Invalid snapshot size limits.")
+        self._snapshot_max_bytes = resolved_snapshot_max_bytes
+        self._snapshot_chunk_bytes = resolved_snapshot_chunk_bytes
         self._strategy: QueueStrategy = (
             queue_strategy
             if queue_strategy is not None
@@ -463,10 +467,20 @@ class BackendQueue:
         request_class = request_dict.get("_class")
         if request_class is not None and request_class not in _REQUEST_CLASSES:
             raise ValueError(f"Unsupported queued request class: {request_class!r}")
-
-        body_value = None
-        if request.body:
-            body_value = base64.b64encode(request.body).decode("ascii")
+        # Mirror the pop-side dunder/empty rejection so push fails fast instead
+        # of enqueueing a payload that can only be rejected (and poison-dropped)
+        # during deserialization.
+        for field in ("callback", "errback"):
+            method_name = request_dict.get(field)
+            if isinstance(method_name, str):
+                if method_name.startswith("__"):
+                    raise ValueError(
+                        f"Request {field} {method_name!r} must not be a dunder method"
+                    )
+                if not method_name:
+                    raise ValueError(
+                        f"Request {field} must not be an empty method name"
+                    )
 
         # Strip transient scheduler controls from the serialized meta. Ack tokens
         # are opaque and often non-JSON-serializable; delay/source are consumed by
@@ -475,9 +489,7 @@ class BackendQueue:
         # push consumes delay/source from the live request after serialization, and
         # the live ack token remains available to the response signal handlers.
         serialized_meta = {
-            k: v
-            for k, v in request.meta.items()
-            if k not in {BACKEND_ACK_TOKEN_META_KEY, "delay", "source"}
+            k: v for k, v in request.meta.items() if k not in _TRANSIENT_META_KEYS
         }
 
         # ``Headers.to_unicode_dict`` joins repeated values with commas. That is
@@ -488,8 +500,18 @@ class BackendQueue:
             name.decode("ascii"): list(values)
             for name, values in request.headers.items()
         }
-        request_dict["body"] = body_value
         request_dict["meta"] = serialized_meta
+        # Push/pop parity: never enqueue a request whose own fields are
+        # deterministically rejected as malformed wire types during pop (for
+        # example a bool priority or non-boolean dont_filter accepted by Scrapy's
+        # permissive Request constructor). Body is still raw bytes here; it is
+        # base64-encoded only after validation passes.
+        self._validate_request_dict(request_dict)
+
+        body_value = None
+        if request.body:
+            body_value = base64.b64encode(request.body).decode("ascii")
+        request_dict["body"] = body_value
         spider_name = getattr(self._spider, "name", None)
         if isinstance(spider_name, str) and spider_name:
             request_dict[_ENVELOPE_PROJECT_FIELD] = self._project_name
@@ -527,14 +549,7 @@ class BackendQueue:
         Raises:
             SerializationError: If the request cannot be serialized.
         """
-        try:
-            self._push_with_durability(request, priority)
-        except Exception as error:
-            # Mirror the pop seam (R144 P2-4): count data-plane failures as
-            # ``errors/push``; deserialization failures keep their own signal.
-            if not isinstance(error, SerializationError):
-                self._notify_operation_error("push", error)
-            raise
+        self._push_with_durability(request, priority)
 
     # Preserve the stable public hook identity so scheduler dispatch cannot
     # bypass a direct class-level monkeypatch of ``BackendQueue.push``.
@@ -577,11 +592,19 @@ class BackendQueue:
                 self._end_operation()
             self._emit_push_monitor(priority)
             return result
-        except BaseException:
+        except BaseException as error:
             if contexts[-1]:
                 post_commit_interruption = True
                 if _preserve_post_commit_marker:
                     self._operation_context.post_commit_push = True
+            # Mirror the pop seam (R144 P2-4) at this shared commit boundary:
+            # the scheduler invokes this method directly, so counting push
+            # failures here covers both entrypoints exactly once. Deserialization
+            # failures keep their own redacted monitor signal.
+            if isinstance(error, Exception) and not isinstance(
+                error, SerializationError
+            ):
+                self._notify_operation_error("push", error)
             raise
         finally:
             contexts.pop()
@@ -594,7 +617,13 @@ class BackendQueue:
         """Execute an admitted push operation."""
         replacement_ack_token = request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
         raw_delay = request.meta.get("delay", 0.0)
-        if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
+        try:
+            delay_type_valid = not isinstance(raw_delay, bool) and isinstance(
+                raw_delay, (int, float)
+            )
+        except Exception:
+            delay_type_valid = False
+        if not delay_type_valid:
             error = QueueError(
                 "Invalid queue delay "
                 f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
@@ -607,10 +636,12 @@ class BackendQueue:
         delay_error: Exception | None = None
         try:
             delay = float(raw_delay or 0.0)
-        except (OverflowError, TypeError, ValueError) as caught_error:
+        except Exception as caught_error:
             # Finish this exception suite before acknowledging/logging the rejected
             # replacement. Either hook can be application-provided and must not
-            # observe the conversion failure through ``sys.exc_info()``.
+            # observe the conversion failure through ``sys.exc_info()``. Catch the
+            # full Exception range because a numeric subclass hook (__float__,
+            # __bool__) may raise anything, not only builtin conversion errors.
             delay_error = caught_error
         if delay_error is not None:
             error = QueueError(
@@ -620,7 +651,8 @@ class BackendQueue:
                 operation="push",
             )
             self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise error from delay_error
+            del delay_error
+            raise error from None
         if not math.isfinite(delay) or delay < 0:
             error = QueueError(
                 "Invalid queue delay "
@@ -636,7 +668,9 @@ class BackendQueue:
                 and isinstance(priority, (int, float))
                 and math.isfinite(priority)
             )
-        except OverflowError:
+        except Exception:
+            # User-defined numeric subclasses may raise arbitrary exceptions from
+            # float conversion inside math.isfinite; classify them as invalid.
             valid_priority = False
         if not valid_priority:
             error = QueueError(
@@ -663,7 +697,8 @@ class BackendQueue:
                 operation="push",
             )
             self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise error from source_error
+            del source_error
+            raise error from None
         if isinstance(self._strategy, QueueStrategy):
             prepared_push = self._strategy._prepare_push(
                 self.queue_name,
@@ -952,10 +987,28 @@ class BackendQueue:
         # ``depth_sample_every`` pops; cached value fills the gaps. Guarded so a
         # depth-sampling failure can never break a successful pop.
         depth_monitor_failed = False
+        depth_sample_ready = False
+        sampled_depth = 0
         try:
-            self._monitor.on_queue_depth(self.queue_name, self._probe_depth())
-        except Exception:  # noqa: BLE001
-            depth_monitor_failed = True
+            # Backend depth I/O must stay inside an admitted operation lease: a
+            # monitor hook may have closed the queue, and close's drain must wait
+            # for any probe that is already running.
+            self._begin_operation("pop-depth")
+        except QueueError:
+            pass
+        else:
+            try:
+                sampled_depth = self._probe_depth()
+                depth_sample_ready = True
+            except Exception:  # noqa: BLE001
+                depth_monitor_failed = True
+            finally:
+                self._end_operation()
+        if depth_sample_ready:
+            try:
+                self._monitor.on_queue_depth(self.queue_name, sampled_depth)
+            except Exception:  # noqa: BLE001
+                depth_monitor_failed = True
         if depth_monitor_failed:
             try:
                 logger.debug("monitor.on_queue_depth raised; ignored")
@@ -1092,10 +1145,15 @@ class BackendQueue:
                 serializer="json",
             ) from None
         # Carry the backend ack token through the request so the scheduler can
-        # correlate ack/nack back to the specific message that was popped. Only
-        # inject when there's an actual token — atomic-pop backends return None
-        # and we leave request.meta untouched (keeps the roundtrip byte-identical
-        # for them; the scheduler reads .get() which returns None either way).
+        # correlate ack/nack back to the specific message that was popped.
+        # Wire payloads (including legacy items written before routing controls
+        # were stripped at push) must never smuggle transient scheduler controls
+        # back into the live request where a retry re-push would re-apply delay
+        # or pin the source tag, and a wire payload must never smuggle an
+        # internal ack token. Drop every persisted transient key before
+        # installing the authoritative token.
+        for transient_key in _TRANSIENT_META_KEYS:
+            request.meta.pop(transient_key, None)
         if ack_token is not None:
             request.meta[BACKEND_ACK_TOKEN_META_KEY] = ack_token
         return request
@@ -1123,14 +1181,15 @@ class BackendQueue:
         ``b64decode(validate=True)`` and raise, causing the scheduler to silently
         drop them. To preserve those items, a body that fails base64 validation
         but is valid UTF-8 is migrated to its UTF-8 bytes with a one-time
-        ``DeprecationWarning``. Structural corruption (neither valid base64 nor
-        valid UTF-8) still raises ``SerializationError``.
+        ``DeprecationWarning``. Structural corruption (an unsupported wire
+        type, or a value that is neither valid base64 nor valid UTF-8) still
+        raises ``SerializationError``.
 
         Args:
             request_dict: The deserialized request dict to mutate.
         """
         codec = request_dict.pop(_BODY_CODEC_FIELD, None)
-        if codec not in {None, _BODY_CODEC_BASE64_V1}:
+        if codec is not None and codec != _BODY_CODEC_BASE64_V1:
             raise SerializationError(
                 f"Unsupported queued request body codec: {codec!r}",
                 data=codec,
@@ -1142,7 +1201,7 @@ class BackendQueue:
         legacy_bytes: bytes | None = None
         try:
             request_dict["body"] = base64.b64decode(body, validate=True)
-        except (binascii.Error, ValueError):
+        except (binascii.Error, TypeError, ValueError):
             if codec == _BODY_CODEC_BASE64_V1:
                 msg = "Invalid base64 body in queued request: body is not valid base64"
                 raise SerializationError(msg, data=body, serializer="json") from None
@@ -1158,13 +1217,19 @@ class BackendQueue:
                 msg = "Invalid base64 body in queued request: body is not valid base64"
                 raise SerializationError(msg, data=body, serializer="json")
         if legacy_bytes is not None:
-            warnings.warn(
-                "legacy non-base64 queue body; will be unsupported after the "
-                "next major. Re-queue the request with a current package version "
-                "to migrate it.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+            try:
+                warnings.warn(
+                    "legacy non-base64 queue body; will be unsupported after the "
+                    "next major. Re-queue the request with a current package version "
+                    "to migrate it.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+            except Exception:  # nosec B110
+                # A warnings-as-errors policy must not reject a valid legacy body
+                # and feed it into the poison-drop path; migration proceeds even
+                # if diagnostic emission raises.
+                pass
             request_dict["body"] = legacy_bytes
 
     def _validate_envelope_identity(self, request_dict: dict[str, Any]) -> None:
@@ -1172,7 +1237,9 @@ class BackendQueue:
 
         Envelopes written before identity stamping remain readable for rolling
         upgrades. A stamped mismatch is a routing error, not poison data, so the
-        caller nacks it and lets the correct consumer retry it.
+        caller nacks it and lets the correct consumer retry it. A malformed
+        stamp cannot be routed to any owner, so it raises a plain failure for
+        the caller's poison path.
         """
         expected_spider = getattr(self._spider, "name", None)
         if self._allow_cross_spider or not isinstance(expected_spider, str):
@@ -1181,11 +1248,13 @@ class BackendQueue:
         envelope_project = request_dict.get(_ENVELOPE_PROJECT_FIELD)
         if envelope_spider is None and envelope_project is None:
             return
-        if not isinstance(envelope_spider, str) or not isinstance(
-            envelope_project, str
-        ):
-            raise _EnvelopeIdentityMismatch(
-                "queued request envelope identity is malformed"
+        if type(envelope_spider) is not str or type(envelope_project) is not str:
+            # A malformed stamp is deterministic and cannot belong to any owner;
+            # treat it as poison instead of looping through nack/republish.
+            raise QueueError(
+                "queued request envelope identity is malformed",
+                queue_name=self.queue_name,
+                operation="pop",
             )
         if envelope_spider != expected_spider or envelope_project != self._project_name:
             raise _EnvelopeIdentityMismatch(
@@ -1195,7 +1264,7 @@ class BackendQueue:
     @staticmethod
     def _validate_serialized_priority(request_dict: dict[str, Any]) -> None:
         """Validate and normalize the wire priority before routing decisions."""
-        if "priority" not in request_dict or request_dict["priority"] is None:
+        if "priority" not in request_dict:
             return
         priority = request_dict["priority"]
         try:
@@ -1205,7 +1274,7 @@ class BackendQueue:
                 and math.isfinite(priority)
                 and float(priority).is_integer()
             )
-        except (OverflowError, TypeError, ValueError):
+        except Exception:
             valid = False
         if not valid:
             raise TypeError("queued request field 'priority' must be a finite integer")
@@ -1441,30 +1510,85 @@ class BackendQueue:
                     queue_name=self.queue_name,
                     operation=operation,
                 )
-            self._active_operations += 1
-            self._active_operation_threads[thread_id] = (
-                self._active_operation_threads.get(thread_id, 0) + 1
-            )
+            # Capture both prior counts before publication so an interrupted
+            # transition can roll back to the exact pre-admission state while the
+            # gate is still held.
+            previous_active = self._active_operations
+            previous_count = self._active_operation_threads.get(thread_id, 0)
+            try:
+                self._active_operations = previous_active + 1
+                self._active_operation_threads[thread_id] = previous_count + 1
+            except BaseException:
+                # Reconciling inside the gate prevents another thread from
+                # observing or mutating the half-published lease counters. A
+                # nested control-flow signal can interrupt the rollback itself,
+                # so restore with one bounded in-lock retry and keep the shared
+                # counter consistent even if the thread map cannot be read.
+                rollback_failure: BaseException | None = None
+                for _attempt in range(2):
+                    try:
+                        self._active_operations = previous_active
+                        if previous_count:
+                            self._active_operation_threads[thread_id] = previous_count
+                        else:
+                            self._active_operation_threads.pop(thread_id, None)
+                    except BaseException as exc:
+                        if rollback_failure is None:
+                            rollback_failure = exc
+                    else:
+                        break
+                else:
+                    try:
+                        self._active_operations = previous_active
+                    except BaseException as exc:
+                        if rollback_failure is None:
+                            rollback_failure = exc
+                    if rollback_failure is not None:
+                        raise rollback_failure
+                raise
 
     def _end_operation(self) -> None:
         """Release one operation lease and wake a waiting close.
 
         P2-3: the thread's lease and the shared counter are reconciled in ONE
-        gate section (the generation-gate pattern). The previous two-step
-        release — thread-local count first, shared count under the gate —
-        could be interrupted between the steps, desynchronizing the counts and
-        leaving close waiting on a lease nobody could release anymore.
+        gate section (the generation-gate pattern). Baseline capture and
+        publication each get one bounded in-lock repair pass so an asynchronous
+        interruption between statements cannot leak either counter or strand a
+        draining close.
         """
         thread_id = threading.get_ident()
+        failure: BaseException | None = None
         with self._operation_gate:
-            self._active_operations -= 1
-            owned = self._active_operation_threads.get(thread_id, 0)
-            if owned <= 1:
-                self._active_operation_threads.pop(thread_id, None)
+            previous_active = 0
+            previous_count = 0
+            for _attempt in range(2):
+                try:
+                    previous_active = self._active_operations
+                    previous_count = self._active_operation_threads.get(thread_id, 0)
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
             else:
-                self._active_operation_threads[thread_id] = owned - 1
-            if self._active_operations == 0:
-                self._operation_gate.notify_all()
+                assert failure is not None
+                raise failure
+            target_active = max(0, previous_active - 1)
+            target_count = max(0, previous_count - 1)
+            for _attempt in range(2):
+                try:
+                    self._active_operations = target_active
+                    if target_count:
+                        self._active_operation_threads[thread_id] = target_count
+                    else:
+                        self._active_operation_threads.pop(thread_id, None)
+                    if target_active == 0:
+                        self._operation_gate.notify_all()
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            if failure is not None:
+                raise failure
 
     def _close_called_from_active_operation(self) -> bool:
         """Return whether this thread currently owns an operation lease.
@@ -1601,21 +1725,58 @@ class BackendQueue:
         except BaseException:
             pass
 
+    def _finish_replacement_settlement(self, operation: Any) -> None:
+        """Remove one pending settlement and wake close with bounded retries.
+
+        ``Condition.notify_all`` and the discard can themselves be interrupted
+        by a nested control-flow signal. Retrying keeps a completed settlement
+        from leaving close asleep until its drain deadline.
+        """
+        failure: BaseException | None = None
+        for _attempt in range(2):
+            try:
+                with self._operation_gate:
+                    self._pending_replacement_settlements.discard(operation)
+                    self._operation_gate.notify_all()
+                break
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        else:
+            try:
+                with self._operation_gate:
+                    self._pending_replacement_settlements.discard(operation)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+
     def _track_replacement_settlement(self, operation: Any) -> None:
         """Fence queue close until an authoritative replacement settlement ends."""
-        with self._operation_gate:
-            self._pending_replacement_settlements.add(operation)
 
         def complete(result: Any) -> Any:
-            with self._operation_gate:
-                self._pending_replacement_settlements.discard(operation)
-                self._operation_gate.notify_all()
+            self._finish_replacement_settlement(operation)
             return result
 
-        # The callback is attached after releasing the gate: a test adapter may
-        # return an already-fired Deferred and invoke it synchronously.
-        operation.addBoth(complete)
-        operation.addErrback(lambda _failure: None)
+        attached = False
+        try:
+            with self._operation_gate:
+                self._pending_replacement_settlements.add(operation)
+            # The callback is attached after releasing the gate: a test adapter
+            # may return an already-fired Deferred and invoke it synchronously.
+            operation.addBoth(complete)
+            attached = True
+            operation.addErrback(lambda _failure: None)
+        except BaseException:
+            if not attached:
+                # A tracking registration without an attached callback would
+                # strand close permanently in its replacement-settlement drain.
+                try:
+                    self._finish_replacement_settlement(operation)
+                except BaseException:
+                    pass
+            raise
 
     def _schedule_replacement_ack(self, request: Request, token: Any) -> None:
         """Acknowledge a committed replacement without blocking the reactor."""
@@ -1660,9 +1821,14 @@ class BackendQueue:
         Args:
             stat_name: The Scrapy stats key to increment.
         """
-        crawler = getattr(self._spider, "crawler", None) if self._spider else None
-        stats = crawler_late_attr(crawler, "stats")
+        stats: Any | None = None
         stats_failed = False
+        try:
+            spider = self._spider
+            crawler = getattr(spider, "crawler", None) if spider is not None else None
+            stats = crawler_late_attr(crawler, "stats")
+        except Exception:  # noqa: BLE001 - stats cannot mask the queue result
+            stats_failed = True
         if stats is not None:
             try:
                 stats.inc_value(stat_name)
@@ -1670,7 +1836,7 @@ class BackendQueue:
                 stats_failed = True
         if stats_failed:
             try:
-                logger.debug("stats.inc_value raised; ignored")
+                logger.debug("stats lookup or inc_value raised; ignored")
             except BaseException:
                 pass
 
@@ -1696,8 +1862,18 @@ class BackendQueue:
             A ``ScrapyStatsMonitor`` if ``spider.crawler.stats`` is reachable,
             else a ``NullMonitor``.
         """
-        crawler = getattr(spider, "crawler", None) if spider is not None else None
-        stats = crawler_late_attr(crawler, "stats")
+        stats: Any | None = None
+        resolution_failed = False
+        try:
+            crawler = getattr(spider, "crawler", None) if spider is not None else None
+            stats = crawler_late_attr(crawler, "stats")
+        except Exception:  # noqa: BLE001 - monitor resolution is best-effort
+            resolution_failed = True
+        if resolution_failed:
+            try:
+                logger.debug("monitor resolution raised; ignored")
+            except BaseException:
+                pass
         if stats is not None:
             return ScrapyStatsMonitor(stats)
         return NullMonitor()
@@ -1723,9 +1899,9 @@ class BackendQueue:
             while attempt not in self._close_attempt_outcomes:
                 owner = self._close_owner_token
                 if owner is None or not owner.active:
-                    observed_terminal = (
-                        self._strategy_cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
-                    )
+                    cleanup_state = self._strategy_cleanup_state
+                    observed_terminal = cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
+                    observed_success = cleanup_state == _STRATEGY_CLEANUP_SUCCEEDED
                     break
                 # Periodically re-check liveness so an interrupted owner cannot
                 # strand peers without a notification publication.
@@ -1751,6 +1927,36 @@ class BackendQueue:
         if self._strategy_cleanup_state == _STRATEGY_CLEANUP_STARTED:
             self._strategy_cleanup_state = outcome
 
+    def _publish_close_attempt_locked(
+        self,
+        attempt: int,
+        owner_token: _CloseOwnerToken | None,
+        *,
+        succeeded: bool,
+    ) -> None:
+        """Publish one close attempt outcome while holding the operation gate."""
+        owns_attempt = self._close_owner_token is owner_token
+        if owns_attempt and self._strategy_cleanup_state == _STRATEGY_CLEANUP_STARTED:
+            # Only the attempt owner may convert ``started`` to ``indeterminate``.
+            # A reentrant close from inside a strategy hook owns nothing and must
+            # not overwrite the outer owner's eventual success/failure outcome.
+            self._publish_strategy_cleanup_outcome(_STRATEGY_CLEANUP_INDETERMINATE)
+        cleanup_started = self._strategy_cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
+        if owns_attempt and (succeeded or cleanup_started):
+            self._close_complete = True
+        waiters = self._close_attempt_waiters.get(attempt)
+        if waiters:
+            self._close_attempt_outcomes[attempt] = succeeded
+            self._close_attempt_terminal[attempt] = cleanup_started
+        else:
+            self._close_attempt_waiters.pop(attempt, None)
+            self._close_attempt_outcomes.pop(attempt, None)
+            self._close_attempt_terminal.pop(attempt, None)
+        self._operation_gate.notify_all()
+        if owns_attempt:
+            self._close_in_progress = False
+            self._close_owner_token = None
+
     def _publish_close_attempt(
         self,
         attempt: int,
@@ -1760,24 +1966,9 @@ class BackendQueue:
     ) -> None:
         """Publish one idempotent terminal attempt outcome in a bounded pass."""
         with self._operation_gate:
-            owns_attempt = self._close_owner_token is owner_token
-            cleanup_started = (
-                self._strategy_cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
+            self._publish_close_attempt_locked(
+                attempt, owner_token, succeeded=succeeded
             )
-            if owns_attempt and (succeeded or cleanup_started):
-                self._close_complete = True
-            waiters = self._close_attempt_waiters.get(attempt)
-            if waiters:
-                self._close_attempt_outcomes[attempt] = succeeded
-                self._close_attempt_terminal[attempt] = cleanup_started
-            else:
-                self._close_attempt_waiters.pop(attempt, None)
-                self._close_attempt_outcomes.pop(attempt, None)
-                self._close_attempt_terminal.pop(attempt, None)
-            self._operation_gate.notify_all()
-            if owns_attempt:
-                self._close_in_progress = False
-                self._close_owner_token = None
 
     def _repair_close_finalization(
         self,
@@ -1791,8 +1982,6 @@ class BackendQueue:
         An interruption may leave package state retryable. A later close reclaims
         inactive ownership and never replays destructive strategy cleanup.
         """
-        if self._strategy_cleanup_state == _STRATEGY_CLEANUP_STARTED:
-            self._publish_strategy_cleanup_outcome(_STRATEGY_CLEANUP_INDETERMINATE)
         if self._close_owner_token is owner_token:
             self._publish_close_attempt(attempt, owner_token, succeeded=succeeded)
 
@@ -1841,7 +2030,6 @@ class BackendQueue:
         owner_token = _CloseOwnerToken()
         attempt = 0
         failure: BaseException | None = None
-        publication_failure: BaseException | None = None
         cleanup_publication_failure: BaseException | None = None
         finalization_interruption: BaseException | None = None
         succeeded = False
@@ -1859,18 +2047,27 @@ class BackendQueue:
                             return
                         # The prior frame unwound before publication. Reclaim only
                         # package ownership; opaque cleanup is never replayed.
-                        self._close_in_progress = False
-                        self._close_owner_token = None
                         cleanup_state = self._strategy_cleanup_state
                         if cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED:
-                            self._close_complete = True
-                            self._operation_gate.notify_all()
+                            self._publish_close_attempt_locked(
+                                self._close_attempt,
+                                current_owner,
+                                succeeded=cleanup_state == _STRATEGY_CLEANUP_SUCCEEDED,
+                            )
                             if cleanup_state == _STRATEGY_CLEANUP_SUCCEEDED:
                                 return
                             raise QueueError(
                                 "Queue strategy cleanup failed or was interrupted; "
                                 "close is terminal."
                             )
+                        # The abandoned attempt failed before destructive cleanup.
+                        # Publish its retryable outcome so its waiters are released
+                        # instead of blocking through or misreading this retry.
+                        self._publish_close_attempt_locked(
+                            self._close_attempt,
+                            current_owner,
+                            succeeded=False,
+                        )
                     self._close_attempt += 1
                     attempt = self._close_attempt
                     self._close_owner_token = owner_token
@@ -1949,8 +2146,6 @@ class BackendQueue:
             raise finalization_interruption
         if cleanup_publication_failure is not None:
             raise cleanup_publication_failure
-        if publication_failure is not None:
-            raise publication_failure
         if finalization_interruption is not None:
             raise finalization_interruption
         if failure is not None:
@@ -1966,6 +2161,18 @@ class BackendQueue:
     _SNAPSHOT_KEY_PREFIX = "queue:snapshot:"
     _SNAPSHOT_TOMBSTONE_KEY_PREFIX = "queue:snapshot-tombstone:"
 
+    def _snapshot_spider_name(self) -> object:
+        """Read the spider name for snapshot identity without leaking failures."""
+        name: object = None
+        failed = False
+        try:
+            name = getattr(self._spider, "name", None)
+        except Exception:
+            failed = True
+        if failed:
+            raise QueueError("Strategy snapshot identity is unavailable.") from None
+        return name
+
     def _snapshot_key(self) -> str:
         """Build the storage key for this queue's strategy snapshot.
 
@@ -1977,17 +2184,23 @@ class BackendQueue:
         snapshot_key = ""
         spider_component = ""
         owner = ""
+        spider_name: object = None
         try:
-            spider_name = getattr(self._spider, "name", None)
+            spider_name = self._snapshot_spider_name()
+            identity_failed = False
+            try:
+                spider_component = str(spider_name) if spider_name else ""
+            except Exception:
+                identity_failed = True
+            if identity_failed:
+                raise QueueError("Strategy snapshot identity is unavailable.") from None
             if self._snapshot_owner is not None:
                 owner = self._snapshot_owner
-                spider_component = str(spider_name) if spider_name else ""
                 snapshot_key = (
                     f"{self._SNAPSHOT_KEY_PREFIX}v2:{len(owner)}:{owner}:"
                     f"{len(spider_component)}:{spider_component}:{self.queue_name}"
                 )
                 return snapshot_key
-            spider_component = str(spider_name) if spider_name else ""
             snapshot_key = (
                 f"{self._SNAPSHOT_KEY_PREFIX}v3:{len(spider_component)}:"
                 f"{spider_component}:{len(self.queue_name)}:{self.queue_name}"
@@ -1997,6 +2210,7 @@ class BackendQueue:
             snapshot_key = ""
             spider_component = ""
             owner = ""
+            spider_name = None
 
     def _legacy_snapshot_key(self) -> str | None:
         """Return the only safely attributable pre-v3 key for compatibility.
@@ -2008,16 +2222,26 @@ class BackendQueue:
         untouched rather than loading or deleting another queue's checkpoint.
         """
         legacy_key = ""
+        spider_name: object = None
         try:
             if self._snapshot_owner is not None:
                 return None
-            spider_name = getattr(self._spider, "name", None)
-            if spider_name or ":" in self.queue_name:
+            spider_name = self._snapshot_spider_name()
+            presence_failed = False
+            try:
+                has_spider_name = bool(spider_name)
+            except Exception:
+                has_spider_name = False
+                presence_failed = True
+            if presence_failed:
+                raise QueueError("Strategy snapshot identity is unavailable.") from None
+            if has_spider_name or ":" in self.queue_name:
                 return None
             legacy_key = f"{self._SNAPSHOT_KEY_PREFIX}{self.queue_name}"
             return legacy_key
         finally:
             legacy_key = ""
+            spider_name = None
 
     def _empty_snapshot_tombstone_key(self) -> str:
         """Build the private marker key for an empty legacy-migration transition."""
@@ -2049,17 +2273,26 @@ class BackendQueue:
             if self._snapshot_connection_manager is not None
             else self.connection_manager
         )
-        get_storage = getattr(manager, "get_storage_backend", None)
-        if get_storage is None:
-            return None
-        unsupported = False
+        get_storage = None
         resolution_failed = False
         try:
-            storage = get_storage()
-        except NotImplementedError:
-            unsupported = True
+            get_storage = getattr(manager, "get_storage_backend", None)
         except Exception:
+            # Hostile or broken manager metadata must be treated like any other
+            # transient resolution failure, never escaping raw.
             resolution_failed = True
+        unsupported = False
+        if not resolution_failed and get_storage is None:
+            return None
+        storage = None
+        if not resolution_failed:
+            assert get_storage is not None
+            try:
+                storage = get_storage()
+            except NotImplementedError:
+                unsupported = True
+            except Exception:
+                resolution_failed = True
         if unsupported:
             try:
                 logger.info("Strategy snapshot storage is not available")
@@ -2080,6 +2313,29 @@ class BackendQueue:
             max_bytes=self._snapshot_max_bytes,
             chunk_bytes=self._snapshot_chunk_bytes,
         )
+
+    @staticmethod
+    def _confirm_snapshot_delete(
+        storage: Any,
+        repository: SnapshotRepository,
+        key: str,
+    ) -> bool:
+        """Delete a snapshot key and confirm its absence with one readback.
+
+        Storage backends return a boolean delete result, but stale, legacy, or
+        buggy implementations can disagree with the stored state. Treat cleanup
+        as complete only when a bounded readback observes no value at ``key``.
+        """
+        observed: object = None
+        retrieve_failed = False
+        try:
+            storage.delete(key)
+            observed, retrieve_failed = repository._retrieve(key)  # noqa: SLF001
+            return not retrieve_failed and observed is None
+        finally:
+            key = ""
+            observed = None
+            retrieve_failed = False
 
     def _persist_snapshot(self) -> None:
         """Commit a chunked strategy snapshot or raise a redacted retryable error."""
@@ -2114,7 +2370,11 @@ class BackendQueue:
 
             storage = self._snapshot_storage()
             if storage is None:
-                if state is None and not self._defer_legacy_retirement:
+                if (
+                    state is None
+                    and not self._defer_legacy_retirement
+                    and not self._legacy_snapshot_retirement_pending
+                ):
                     return
                 if state is not None:
                     raise QueueError(
@@ -2134,8 +2394,12 @@ class BackendQueue:
                 cleanup_failed = False
                 try:
                     tombstone_key = self._empty_snapshot_tombstone_key()
-                    storage.delete(tombstone_key)
-                    tombstone_key = ""
+                    if self._confirm_snapshot_delete(
+                        storage, repository, tombstone_key
+                    ):
+                        tombstone_key = ""
+                    else:
+                        cleanup_failed = True
                 except Exception:
                     cleanup_failed = True
                 if cleanup_failed:
@@ -2168,7 +2432,7 @@ class BackendQueue:
                 snapshot_key = self._snapshot_key()
                 repository.commit(snapshot_key, state)
                 snapshot_key = ""
-            except SnapshotRepositoryError:
+            except Exception:
                 commit_failed = True
             if commit_failed:
                 try:
@@ -2184,11 +2448,17 @@ class BackendQueue:
                 return
             cleanup_failed = False
             try:
-                storage.delete(legacy_key)
-                legacy_key = None
-                tombstone_key = self._empty_snapshot_tombstone_key()
-                storage.delete(tombstone_key)
-                tombstone_key = ""
+                if self._confirm_snapshot_delete(storage, repository, legacy_key):
+                    legacy_key = None
+                    tombstone_key = self._empty_snapshot_tombstone_key()
+                    if self._confirm_snapshot_delete(
+                        storage, repository, tombstone_key
+                    ):
+                        tombstone_key = ""
+                    else:
+                        cleanup_failed = True
+                else:
+                    cleanup_failed = True
             except Exception:
                 cleanup_failed = True
             if cleanup_failed:
@@ -2247,6 +2517,12 @@ class BackendQueue:
                 fence_current_snapshot = str(error) != (
                     "Snapshot manifest has an invalid type."
                 )
+            except Exception:
+                # Any ordinary failure while resolving this queue's snapshot
+                # identity or reading the backend is treated as an unread
+                # authoritative checkpoint rather than crashing startup.
+                read_failed = True
+                fence_current_snapshot = True
             if read_failed:
                 if fence_current_snapshot:
                     # Do not let the clean-start fallback overwrite the current
@@ -2265,7 +2541,20 @@ class BackendQueue:
             assert result is not None
 
             if not result.found:
-                legacy_key = self._legacy_snapshot_key()
+                legacy_key_failed = False
+                try:
+                    legacy_key = self._legacy_snapshot_key()
+                except Exception:
+                    legacy_key_failed = True
+                if legacy_key_failed:
+                    self._snapshot_persistence_fenced = True
+                    try:
+                        logger.error(
+                            "Failed to read current strategy snapshot; persistence fenced"
+                        )
+                    except BaseException:
+                        pass
+                    return
                 if legacy_key is not None:
                     tombstone_failed = False
                     try:
@@ -2290,6 +2579,8 @@ class BackendQueue:
                         if result.found:
                             self._legacy_snapshot_retirement_pending = True
                     except SnapshotRepositoryError:
+                        legacy_read_failed = True
+                    except Exception:
                         legacy_read_failed = True
                     if legacy_read_failed:
                         self._defer_legacy_retirement = True

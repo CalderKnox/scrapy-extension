@@ -1114,7 +1114,10 @@ def test_scheduler_ack_and_lifecycle_deferred_paths(monkeypatch) -> None:
 
     def failed_ordered(_function, *args, **kwargs):
         del args, kwargs
-        return succeed(None), fail(BackendError("ack unavailable"))
+        return (
+            fail(BackendError("ack unavailable")),
+            fail(BackendError("ack unavailable")),
+        )
 
     monkeypatch.setattr(scheduler_module, "defer_to_thread_ordered", failed_ordered)
     failed_request = SimpleNamespace(meta={"_backend_ack_token": "failed-token"})

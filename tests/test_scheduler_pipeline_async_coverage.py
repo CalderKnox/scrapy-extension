@@ -211,6 +211,13 @@ def test_scheduler_generic_backend_dupefilter_open_and_release_use_workers(
     _complete_worker(workers, 3)
     assert len(workers.calls) == 5
     _complete_worker(workers, 4)
+    # Manager release stays off-reactor: the release worker is submitted on the
+    # reactor thread and runs the manager teardown itself.
+    assert len(workers.calls) == 6
+    assert workers.calls[5][0] == scheduler._release_managers
+    manager.close.assert_not_called()
+    _complete_worker(workers, 5)
+    _consume(closing)
 
     dupefilter.release.assert_called_once_with(
         scheduler._dupefilter_release_owner, "finished"

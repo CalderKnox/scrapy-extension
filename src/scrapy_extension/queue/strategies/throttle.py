@@ -86,34 +86,67 @@ class ThrottleQueueStrategy(QueueStrategy):
             ConfigurationError: If min_interval exceeds the documented ceiling.
         """
         super().__init__(connection_manager)
-        if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)):
-            raise ValueError(f"min_interval must be finite, got {min_interval!r}")
+        if not callable(clock):
+            raise ValueError("clock must be callable")
         try:
-            min_interval = float(min_interval)
-        except (OverflowError, TypeError, ValueError) as e:
+            valid_interval = type(min_interval) in (int, float)
+        except Exception:
+            valid_interval = False
+        if not valid_interval:
             raise ValueError(
-                f"min_interval must be finite, got {min_interval!r}"
-            ) from e
-        if not math.isfinite(min_interval):
-            raise ValueError(f"min_interval must be finite, got {min_interval}")
-        if min_interval < 0:
-            raise ValueError(f"min_interval must be >= 0, got {min_interval}")
+                f"min_interval must be finite, got <{type(min_interval).__name__}>"
+            )
+        try:
+            normalized_interval = float(min_interval)
+        except Exception:
+            raise ValueError(
+                f"min_interval must be finite, got <{type(min_interval).__name__}>"
+            ) from None
+        if not math.isfinite(normalized_interval):
+            raise ValueError(
+                f"min_interval must be finite, got <{type(min_interval).__name__}>"
+            )
+        if normalized_interval < 0:
+            raise ValueError(f"min_interval must be >= 0, got {normalized_interval}")
         # R14-F MED: bound min_interval — a value of e.g. 1e9 makes the queue
         # look permanently empty for the process lifetime (soft DoS via
         # misconfig). Reject loudly with the stable setting_name so operators
         # grep their way to the fix.
-        if min_interval > THROTTLE_MAX_MIN_INTERVAL_S:
+        if normalized_interval > THROTTLE_MAX_MIN_INTERVAL_S:
             raise ConfigurationError(
                 f"min_interval must be <= {THROTTLE_MAX_MIN_INTERVAL_S}s "
-                f"(got {min_interval}s). A pathologically large min_interval makes "
+                f"(got {normalized_interval}s). A pathologically large min_interval makes "
                 "the queue look permanently empty for the process lifetime.",
                 setting_name="min_interval",
-                setting_value=min_interval,
+                setting_value=normalized_interval,
             )
-        self._min_interval = min_interval
+        self._min_interval = normalized_interval
         self._clock = clock
         self._last_pop: float | None = None
         self._gate_lock = threading.Lock()
+
+    def _clock_value(self) -> float:
+        """Return a validated finite monotonic timestamp."""
+        value = self._clock()
+        try:
+            valid = type(value) in (int, float)
+        except Exception:
+            valid = False
+        if not valid:
+            raise ValueError(
+                f"clock must return a finite number, got <{type(value).__name__}>"
+            )
+        try:
+            normalized = float(value)
+        except Exception:
+            raise ValueError(
+                f"clock must return a finite number, got <{type(value).__name__}>"
+            ) from None
+        if not math.isfinite(normalized):
+            raise ValueError(
+                f"clock must return a finite number, got <{type(value).__name__}>"
+            )
+        return normalized
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Report that throttling affects pops, never backend push durability."""
@@ -164,19 +197,25 @@ class ThrottleQueueStrategy(QueueStrategy):
             The next item, or None if throttled or empty.
         """
         timeout = normalize_queue_timeout(timeout)
-        backend = self._connection_manager.get_queue_backend()
         if self._min_interval == 0:
-            return backend.pop(queue_name, timeout)
+            return self._connection_manager.get_queue_backend().pop(queue_name, timeout)
         with self._gate_lock:
-            now = self._clock()
+            now = self._clock_value()
             if (
                 self._last_pop is not None
                 and (now - self._last_pop) < self._min_interval
             ):
                 return None
+            backend = self._connection_manager.get_queue_backend()
             item = backend.pop(queue_name, timeout)
             if item is not None:
-                self._last_pop = self._clock()
+                try:
+                    succeeded_at = self._clock_value()
+                except Exception:
+                    # The backend already delivered the item; a clock failure
+                    # here must not turn that delivery into silent data loss.
+                    succeeded_at = now
+                self._last_pop = succeeded_at
             return item
 
     def pop_with_ack(
@@ -195,7 +234,7 @@ class ThrottleQueueStrategy(QueueStrategy):
         if self._min_interval == 0:
             return self._pop_backend_with_ack(queue_name, timeout)
         with self._gate_lock:
-            now = self._clock()
+            now = self._clock_value()
             if (
                 self._last_pop is not None
                 and (now - self._last_pop) < self._min_interval
@@ -203,7 +242,13 @@ class ThrottleQueueStrategy(QueueStrategy):
                 return (None, None)
             data, token = self._pop_backend_with_ack(queue_name, timeout)
             if data is not None:
-                self._last_pop = self._clock()
+                try:
+                    succeeded_at = self._clock_value()
+                except Exception:
+                    # The backend already delivered the item; a clock failure
+                    # here must not turn that delivery into silent data loss.
+                    succeeded_at = now
+                self._last_pop = succeeded_at
             return data, token
 
     def queue_len(self, queue_name: str) -> int:

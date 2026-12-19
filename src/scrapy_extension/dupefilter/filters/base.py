@@ -41,6 +41,10 @@ class MembershipFilter(ABC):
     false positives (an unseen item reported as already seen). Exactness
     and cross-worker sharing vary by implementation — see each strategy's
     docstring for its guarantees.
+
+    The bundled in-process strategies serialize their state mutations, so a
+    filter instance may be shared across threads. ``BackendDupeFilter`` also
+    serializes calls to preserve this contract for custom filters.
     """
 
     @abstractmethod

@@ -2777,7 +2777,7 @@ class TestAckNackPushErrorTelemetry:
         request = Request(url="https://example.com")
 
         failure = QueueError("push failed", queue_name="test_queue", operation="push")
-        mocker.patch.object(queue, "_push_with_durability", side_effect=failure)
+        mocker.patch.object(queue, "_push", side_effect=failure)
         with pytest.raises(QueueError):
             queue.push(request)
         assert [operation for operation, _error in recorded] == ["push"]
@@ -2785,7 +2785,7 @@ class TestAckNackPushErrorTelemetry:
         # Deserialization-shaped failures keep their own signal (mirrors pop).
         mocker.patch.object(
             queue,
-            "_push_with_durability",
+            "_push",
             side_effect=SerializationError("unserializable"),
         )
         with pytest.raises(SerializationError):

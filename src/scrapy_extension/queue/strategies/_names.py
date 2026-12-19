@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 from scrapy_extension.exceptions import ConfigurationError
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 # legacy-colon set is a no-op that keeps the v2 names; the advisory must not
 # spam once per strategy build or per queue-name resolution.
 _legacy_generation_noop_warned = False
+_legacy_generation_warn_lock = threading.Lock()
 
 
 # These bundled backends accepted the published colon-delimited physical names
@@ -54,7 +56,14 @@ def _backend_type_name(connection_manager: ConnectionManager) -> str | None:
     """Return the manager's normalized backend registry name when available."""
     raw = getattr(connection_manager, "backend_type", None)
     value = getattr(raw, "value", raw)
-    return value if isinstance(value, str) else None
+    if type(value) is str:
+        return value
+    if isinstance(value, str):
+        try:
+            return str(value)
+        except Exception:
+            return None
+    return None
 
 
 def ensure_fanout_backend_supported(
@@ -84,9 +93,10 @@ def _warn_legacy_generation_noop(backend_type: str | None) -> None:
     must not break physical-name selection.
     """
     global _legacy_generation_noop_warned  # noqa: PLW0603
-    if _legacy_generation_noop_warned:
-        return
-    _legacy_generation_noop_warned = True
+    with _legacy_generation_warn_lock:
+        if _legacy_generation_noop_warned:
+            return
+        _legacy_generation_noop_warned = True
     try:
         logger.warning(
             "SCRAPY_QUEUE_NAME_GENERATION='legacy_v1' has no effect on backend %r: "
@@ -125,13 +135,25 @@ def physical_strategy_queue_name(
     from the colon layout before the flip, so no drainable backlog is lost.
     """
     if (
-        not isinstance(name_generation, str)
+        type(name_generation) is not str
         or name_generation not in _FANOUT_NAME_GENERATIONS
     ):
         raise ValueError("name_generation must be 'v2' or 'legacy_v1'")
+    for field_name, field_value in (
+        ("queue_name", queue_name),
+        ("namespace", namespace),
+        ("discriminator", discriminator),
+        ("legacy_name", legacy_name),
+    ):
+        if type(field_value) is not str:
+            raise ValueError(
+                f"{field_name} must be a string, got <{type(field_value).__name__}>"
+            )
     backend_type = _backend_type_name(connection_manager)
     legacy_supported = backend_type in _LEGACY_COLON_QUEUE_BACKENDS
-    rabbit_name_fits = backend_type != "rabbitmq" or len(legacy_name.encode()) <= 255
+    rabbit_name_fits = backend_type != "rabbitmq" or (
+        len(legacy_name.encode("utf-8", "surrogatepass")) <= 255
+    )
     if name_generation == LEGACY_FANOUT_NAME_GENERATION and not legacy_supported:
         _warn_legacy_generation_noop(backend_type)
     # Invariant (R138-F1): "{queue}:{discriminator}" is collision-free only
@@ -169,8 +191,16 @@ def strategy_queue_name(
     isolates namespaces used by different strategies.
     """
     digest = hashlib.blake2s(digest_size=16)
-    for part in (queue_name, namespace, discriminator):
-        encoded = part.encode("utf-8")
+    for field_name, part in (
+        ("queue_name", queue_name),
+        ("namespace", namespace),
+        ("discriminator", discriminator),
+    ):
+        if type(part) is not str:
+            raise ValueError(
+                f"{field_name} must be a string, got <{type(part).__name__}>"
+            )
+        encoded = part.encode("utf-8", "surrogatepass")
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
     return f"scrapyext-v2-{namespace}-{digest.hexdigest()}"

@@ -85,15 +85,12 @@ class PriorityQueueStrategy(QueueStrategy):
         """
         super().__init__(connection_manager)
         ensure_fanout_backend_supported(connection_manager, strategy="priority")
-        if (
-            isinstance(levels, bool)
-            or not isinstance(levels, int)
-            or not 1 <= levels <= MAX_PRIORITY_LEVELS
-        ):
+        if type(levels) is not int or not 1 <= levels <= MAX_PRIORITY_LEVELS:
             raise ValueError(
-                f"levels must be an integer in [1, {MAX_PRIORITY_LEVELS}], got {levels!r}"
+                f"levels must be an integer in [1, {MAX_PRIORITY_LEVELS}], "
+                f"got <{type(levels).__name__}>"
             )
-        if not isinstance(name_generation, str) or name_generation not in {
+        if type(name_generation) is not str or name_generation not in {
             "v2",
             "legacy_v1",
         }:
@@ -104,6 +101,13 @@ class PriorityQueueStrategy(QueueStrategy):
         # instance, so the digest never needs recomputing within a crawl.
         self._physical_names: dict[tuple[str, int], str] = {}
         self._name_generation = name_generation
+
+    @staticmethod
+    def _require_queue_name(queue_name: object) -> None:
+        if type(queue_name) is not str:
+            raise ValueError(
+                f"queue_name must be a string, got <{type(queue_name).__name__}>"
+            )
 
     def _level_for(self, priority: float) -> int:
         """Map a caller priority to a level index in ``[0, levels-1]``.
@@ -122,23 +126,26 @@ class PriorityQueueStrategy(QueueStrategy):
         """
         center = self._levels // 2
         try:
-            valid_priority = (
-                not isinstance(priority, bool)
-                and isinstance(priority, (int, float))
-                and math.isfinite(priority)
-            )
-        except OverflowError:
+            valid_priority = type(priority) in (int, float) and math.isfinite(priority)
+        except Exception:
             valid_priority = False
         if not valid_priority:
             raise ValueError(
-                f"priority must be finite and non-boolean, got {priority!r}"
+                f"priority must be finite and non-boolean, got <{type(priority).__name__}>"
             )
-        if isinstance(priority, int):
+        if type(priority) is int:
             level = center - priority
         else:
-            numeric = float(priority)
+            try:
+                numeric = float(priority)
+            except Exception:
+                raise ValueError(
+                    f"priority must be finite, got <{type(priority).__name__}>"
+                ) from None
             if not math.isfinite(numeric):
-                raise ValueError(f"priority must be finite, got {priority!r}")
+                raise ValueError(
+                    f"priority must be finite, got <{type(priority).__name__}>"
+                )
             level = math.floor(center - numeric + 0.5)
         return min(self._levels - 1, max(0, level))
 
@@ -157,6 +164,7 @@ class PriorityQueueStrategy(QueueStrategy):
         previously recomputed on every pop scan iteration — up to
         ``MAX_PRIORITY_LEVELS`` blake2s hashes per non-blocking pop.
         """
+        self._require_queue_name(queue_name)
         key = (queue_name, level)
         cached = self._physical_names.get(key)
         if cached is not None:
@@ -217,6 +225,7 @@ class PriorityQueueStrategy(QueueStrategy):
             source: Ignored (priority strategy routes by priority, not source).
         """
         del delay, source
+        self._require_queue_name(queue_name)
         level = self._level_for(priority)
         self._connection_manager.get_queue_backend().push(
             self._bucket_queue(queue_name, level), item
@@ -238,6 +247,7 @@ class PriorityQueueStrategy(QueueStrategy):
             The next highest-priority item, or None if all levels empty.
         """
         timeout = normalize_queue_timeout(timeout)
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         for level in range(self._levels):
             item = qb.pop(self._bucket_queue(queue_name, level), 0.0)
@@ -265,6 +275,7 @@ class PriorityQueueStrategy(QueueStrategy):
         correlation (previously the token was silently None).
         """
         timeout = normalize_queue_timeout(timeout)
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         for level in range(self._levels):
             physical_queue = self._bucket_queue(queue_name, level)
@@ -300,6 +311,7 @@ class PriorityQueueStrategy(QueueStrategy):
         Returns:
             Total items across all ``N`` levels.
         """
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         return sum(
             qb.queue_len(self._bucket_queue(queue_name, level))
@@ -312,6 +324,7 @@ class PriorityQueueStrategy(QueueStrategy):
         Args:
             queue_name: The logical queue name.
         """
+        self._require_queue_name(queue_name)
         qb = self._connection_manager.get_queue_backend()
         for level in range(self._levels):
             qb.clear_queue(self._bucket_queue(queue_name, level))

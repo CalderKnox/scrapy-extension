@@ -7,7 +7,7 @@ import json
 import re
 import threading
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -32,6 +32,10 @@ _READABLE_MANIFEST_VERSIONS = frozenset({4, 5, 6, _MANIFEST_VERSION})
 _STATE_NONE = "none"
 _STATE_BYTES = "bytes"
 _MAX_MANIFEST_BYTES = 64 * 1024
+# Oversized values are scanned for a manifest marker only when they are still
+# bounded or actually contain a marker token. This keeps restoration of large
+# legacy strategy payloads from paying a bytewise Python scan.
+_MANIFEST_MARKER_SCAN_LIMIT = 1024 * 1024
 _LEGACY_CHUNK_KEY_PREFIX = "queue:snapshot-chunk:v1:"
 _CURRENT_CHUNK_KEY_PREFIX = "queue:snapshot-chunk:v2:"
 _GENERATION_RE = re.compile(r"^[0-9a-f]{32}\Z")
@@ -52,6 +56,25 @@ _BUFFER_OVERSIZED = "oversized"
 # would misclassify perfectly valid legacy request/strategy bytes containing the
 # schema text as a manifest.
 _CURRENT_MANIFEST_SCHEMA = _MANIFEST_SCHEMA.encode("ascii")
+_SCHEMA_KEY_TOKEN = b"schema"
+# C-level jumps let the marker scanner skip large raw payload strings and
+# whitespace without a bytewise Python loop.
+_JSON_STRUCTURAL_BYTES = re.compile(rb'[{}"]')
+_JSON_STRING_SPECIAL = re.compile(rb'[\\"]')
+
+
+def _json_string_end(value: bytes, index: int) -> int:
+    """Return the unescaped closing quote index, or ``len(value)`` if cut off."""
+    length = len(value)
+    while index < length:
+        match = _JSON_STRING_SPECIAL.search(value, index)
+        if match is None:
+            return length
+        if value[match.start()] == ord("\\"):
+            index = match.end() + 1
+            continue
+        return match.start()
+    return length
 
 
 class SnapshotRepositoryError(Exception):
@@ -104,18 +127,13 @@ class SnapshotRepository:
         max_bytes: int = DEFAULT_SNAPSHOT_MAX_BYTES,
         chunk_bytes: int = DEFAULT_SNAPSHOT_CHUNK_BYTES,
     ) -> None:
+        if type(max_bytes) is not int or max_bytes < 1 or type(chunk_bytes) is not int:
+            raise ValueError("Invalid snapshot repository size limits.")
         minimum_chunk_bytes = (
-            (max_bytes + MAX_SNAPSHOT_CHUNKS - 1) // MAX_SNAPSHOT_CHUNKS
-            if isinstance(max_bytes, int) and not isinstance(max_bytes, bool)
-            else 1
-        )
+            max_bytes + MAX_SNAPSHOT_CHUNKS - 1
+        ) // MAX_SNAPSHOT_CHUNKS
         if (
-            isinstance(max_bytes, bool)
-            or not isinstance(max_bytes, int)
-            or max_bytes < 1
-            or isinstance(chunk_bytes, bool)
-            or not isinstance(chunk_bytes, int)
-            or chunk_bytes < minimum_chunk_bytes
+            chunk_bytes < minimum_chunk_bytes
             or chunk_bytes > max_bytes
             or chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES
         ):
@@ -133,6 +151,9 @@ class SnapshotRepository:
 
     def _validate_logical_key(self, key: str) -> None:
         invalid = False
+        backend_type_failed = False
+        raw_backend_type: object = None
+        backend_type: BackendType | None = None
         try:
             try:
                 _validate_key_name(key, "snapshot logical key")
@@ -146,29 +167,36 @@ class SnapshotRepository:
                         "Snapshot logical key uses the reserved chunk namespace."
                     )
 
-                raw_backend_type: object = getattr(self._storage, "backend_type", None)
-                backend_type: BackendType | None = None
-                if isinstance(raw_backend_type, BackendType):
-                    backend_type = raw_backend_type
-                elif isinstance(raw_backend_type, str):
-                    try:
-                        backend_type = BackendType(raw_backend_type)
-                    except ValueError:
-                        pass
-                limit = (
-                    None
-                    if backend_type is None
-                    else _BACKEND_LOGICAL_KEY_LIMITS.get(backend_type)
-                )
-                if limit is not None and len(key.encode("utf-8")) > limit:
-                    raise SnapshotRepositoryError(
-                        "Snapshot logical key exceeds the storage backend limit."
+                try:
+                    raw_backend_type = getattr(self._storage, "backend_type", None)
+                except Exception:
+                    # Storage metadata is untrusted; a failing property must
+                    # surface as a static repository failure, not a raw error.
+                    backend_type_failed = True
+                if not backend_type_failed:
+                    if isinstance(raw_backend_type, BackendType):
+                        backend_type = raw_backend_type
+                    elif isinstance(raw_backend_type, str):
+                        try:
+                            backend_type = BackendType(raw_backend_type)
+                        except ValueError:
+                            pass
+                    limit = (
+                        None
+                        if backend_type is None
+                        else _BACKEND_LOGICAL_KEY_LIMITS.get(backend_type)
                     )
+                    if limit is not None and len(key.encode("utf-8")) > limit:
+                        raise SnapshotRepositoryError(
+                            "Snapshot logical key exceeds the storage backend limit."
+                        )
         finally:
             key = ""
-        if invalid:
-            # Raise only after the validation ValueError/TypeError and its private
-            # frame have unwound, so the public error has no sensitive context.
+            raw_backend_type = None
+            backend_type = None
+        if backend_type_failed or invalid:
+            # Raise only after the validation failure and its private frame have
+            # unwound, so the public error has no sensitive/native context.
             raise SnapshotRepositoryError("Snapshot logical key is invalid.") from None
 
     @staticmethod
@@ -332,79 +360,82 @@ class SnapshotRepository:
         schema value is considered a truncated-manifest marker.  The scan is
         deliberately byte-only and tolerates an unfinished final JSON string.
         """
-        stripped = value.lstrip()
-        if not stripped.startswith(b"{"):
-            return False
+        stripped = b""
+        candidate = b""
+        try:
+            stripped = value.lstrip()
+            if not stripped.startswith(b"{"):
+                return False
 
-        index = 1
-        depth = 1
-        length = len(stripped)
-        # v4-v6 and the first v7 writer used ``sort_keys=True``; their
-        # manifests begin with ``chunk_bytes`` rather than ``schema``.  Preserve
-        # the same fail-closed treatment for those already-persisted values,
-        # including a truncation in the middle of that first key.
-        first_key = stripped[index:].lstrip()
-        if b'"chunk_bytes"'.startswith(first_key) or first_key.startswith(
-            b'"chunk_bytes"'
-        ):
-            return True
-        while index < length and depth:
-            byte = stripped[index]
-            if byte == ord('"') and depth == 1:
-                start = index + 1
-                index += 1
-                escaped = False
-                while index < length:
-                    byte = stripped[index]
-                    if escaped:
-                        escaped = False
-                    elif byte == ord("\\"):
-                        escaped = True
-                    elif byte == ord('"'):
-                        break
-                    index += 1
-                token = stripped[start:index]
-                index += 1
-                if token == b"schema":
-                    while index < length and stripped[index] in b" \t\r\n":
-                        index += 1
-                    if index < length and stripped[index] == ord(":"):
-                        index += 1
+            index = 1
+            depth = 1
+            length = len(stripped)
+            # v4-v6 and the first v7 writer used ``sort_keys=True``; their
+            # manifests begin with ``chunk_bytes`` rather than ``schema``.  Preserve
+            # the same fail-closed treatment for those already-persisted values,
+            # including a truncation in the middle of that first key.
+            probe = index
+            while probe < length and stripped[probe] in b" \t\r\n\v\f":
+                probe += 1
+            first_key = stripped[probe : probe + len(b'"chunk_bytes"')]
+            if b'"chunk_bytes"'.startswith(first_key) or first_key.startswith(
+                b'"chunk_bytes"'
+            ):
+                return True
+            while index < length and depth:
+                match = _JSON_STRUCTURAL_BYTES.search(stripped, index)
+                if match is None:
+                    break
+                index = match.start()
+                byte = stripped[index]
+                if byte == ord('"') and depth == 1:
+                    start = index + 1
+                    closing = _json_string_end(stripped, start)
+                    is_schema_token = (
+                        closing - start == len(_SCHEMA_KEY_TOKEN)
+                        and stripped[start:closing] == _SCHEMA_KEY_TOKEN
+                    )
+                    index = closing + 1
+                    if is_schema_token:
                         while index < length and stripped[index] in b" \t\r\n":
                             index += 1
                         if index >= length:
-                            # A current manifest truncated immediately after the
-                            # schema key cannot provide its value, but it must not
-                            # be treated as a recoverable raw payload.
+                            # A manifest cut off right after its schema key can
+                            # no longer provide a value, but it must still fail
+                            # closed instead of falling through as raw state.
                             return True
-                        if stripped[index] == ord('"'):
-                            candidate = stripped[index + 1 :]
-                            candidate = candidate.split(b'"', 1)[0]
-                            if _CURRENT_MANIFEST_SCHEMA.startswith(candidate):
+                        if stripped[index] == ord(":"):
+                            index += 1
+                            while index < length and stripped[index] in b" \t\r\n":
+                                index += 1
+                            if index >= length:
+                                # A current manifest truncated immediately after
+                                # the schema key cannot provide its value, but it
+                                # must not be treated as a recoverable raw payload.
                                 return True
-                        elif stripped[index:].startswith(_CURRENT_MANIFEST_SCHEMA):
-                            return True
-                continue
-            if byte == ord('"'):
-                index += 1
-                escaped = False
-                while index < length:
-                    byte = stripped[index]
-                    if escaped:
-                        escaped = False
-                    elif byte == ord("\\"):
-                        escaped = True
-                    elif byte == ord('"'):
+                            if stripped[index] == ord('"'):
+                                candidate = stripped[index + 1 :]
+                                candidate = candidate.split(b'"', 1)[0]
+                                if _CURRENT_MANIFEST_SCHEMA.startswith(candidate):
+                                    return True
+                            elif stripped[index:].startswith(_CURRENT_MANIFEST_SCHEMA):
+                                return True
+                    continue
+                if byte == ord('"'):
+                    index = _json_string_end(stripped, index + 1)
+                    if index < length:
                         index += 1
-                        break
-                    index += 1
-                continue
-            if byte == ord("{"):
-                depth += 1
-            elif byte == ord("}"):
-                depth -= 1
-            index += 1
-        return False
+                    continue
+                if byte == ord("{"):
+                    depth += 1
+                elif byte == ord("}"):
+                    depth -= 1
+                index += 1
+            return False
+        finally:
+            value = b""
+            stripped = b""
+            candidate = b""
 
     @staticmethod
     def _decode_manifest(
@@ -412,7 +443,30 @@ class SnapshotRepository:
     ) -> tuple[_Manifest | None, str | None]:
         """Parse a manifest without exporting parser objects into an error graph."""
         if len(value) > _MAX_MANIFEST_BYTES:
-            return None, None
+            stripped = b""
+            first_key = b""
+            try:
+                stripped = value.lstrip()
+                if stripped.startswith(b"{"):
+                    probe = 1
+                    while probe < len(stripped) and stripped[probe] in b" \t\r\n\v\f":
+                        probe += 1
+                    if probe >= len(stripped):
+                        return None, "Snapshot manifest schema is invalid."
+                    first_key = stripped[probe : probe + len(b'"chunk_bytes"')]
+                    if (
+                        len(stripped) <= _MANIFEST_MARKER_SCAN_LIMIT
+                        or b'"schema' in stripped
+                        or b'"chunk_bytes"' in stripped
+                        or b'"chunk_bytes"'.startswith(first_key)
+                        or first_key.startswith(b'"chunk_bytes"')
+                    ) and SnapshotRepository._has_current_manifest_marker(stripped):
+                        return None, "Snapshot manifest schema is invalid."
+                return None, None
+            finally:
+                value = b""
+                stripped = b""
+                first_key = b""
         decoded: Any = None
         try:
             try:
@@ -534,6 +588,9 @@ class SnapshotRepository:
         copied_chunk: bytes | None = None
         state: bytes | None = None
         chunk_key = ""
+        logical_digest = ""
+        legacy_prefix = b""
+        identity = b""
         try:
             value, retrieve_failed = self._retrieve(key)
             if retrieve_failed:
@@ -562,13 +619,9 @@ class SnapshotRepository:
                     return None, "Snapshot exceeds the configured size limit."
                 return SnapshotRead(True, raw, False), None
             raw = None
-            minimum_chunk_bytes = (
-                self._max_bytes + MAX_SNAPSHOT_CHUNKS - 1
-            ) // MAX_SNAPSHOT_CHUNKS
             if (
                 manifest.length > self._max_bytes
                 or manifest.chunk_bytes > self._chunk_bytes
-                or manifest.chunk_bytes < minimum_chunk_bytes
                 or manifest.chunks > MAX_SNAPSHOT_CHUNKS
             ):
                 return None, "Snapshot exceeds the configured size limit."
@@ -578,16 +631,35 @@ class SnapshotRepository:
                 empty_state = b"" if manifest.state_present else None
                 return SnapshotRead(True, empty_state, True, manifest.generation), None
             assembled = bytearray()
-            for index in range(manifest.chunks):
-                chunk_key = (
-                    self._v4_chunk_key(key, manifest.generation, index)
-                    if manifest.version == 4
-                    else (
-                        self._legacy_chunk_key(key, manifest.generation, index)
-                        if manifest.version in {5, 6}
-                        else self._chunk_key(key, manifest.generation, index)
+            if manifest.version in {5, 6}:
+                # Cache the JSON-encoded [key, generation] prefix across chunks;
+                # only the integer index varies between legacy chunk identities.
+                legacy_prefix = (
+                    b"["
+                    + json.dumps(key, ensure_ascii=False).encode("utf-8")
+                    + b","
+                    + json.dumps(manifest.generation, ensure_ascii=False).encode(
+                        "utf-8"
                     )
+                    + b","
                 )
+            elif manifest.version != 4:
+                logical_digest = self._logical_key_digest(key)
+            for index in range(manifest.chunks):
+                if manifest.version == 4:
+                    chunk_key = self._v4_chunk_key(key, manifest.generation, index)
+                elif manifest.version in {5, 6}:
+                    identity = legacy_prefix + str(index).encode("ascii") + b"]"
+                    chunk_key = (
+                        f"{_LEGACY_CHUNK_KEY_PREFIX}"
+                        f"{hashlib.sha256(identity).hexdigest()}"
+                    )
+                    identity = b""
+                else:
+                    chunk_key = (
+                        f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:"
+                        f"{manifest.generation}:{index}"
+                    )
                 chunk, retrieve_failed = self._retrieve(chunk_key)
                 if retrieve_failed:
                     return None, "Snapshot chunk retrieval failed."
@@ -629,12 +701,114 @@ class SnapshotRepository:
             state = None
             key = ""
             chunk_key = ""
+            logical_digest = ""
+            legacy_prefix = b""
+            identity = b""
             if assembled is not None:
                 assembled.clear()
             assembled = None
 
+    def _release_counted_lease(
+        self,
+        thread_id: int,
+        active_attribute: str,
+        threads: dict[int, int],
+    ) -> None:
+        """Decrement one counted lease with bounded in-lock reconciliation."""
+        failure: BaseException | None = None
+        with self._lease_condition:
+            previous_active = 0
+            previous_count = 0
+            for _attempt in range(2):
+                try:
+                    previous_active = getattr(self, active_attribute)
+                    previous_count = threads.get(thread_id, 0)
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            else:
+                assert failure is not None
+                raise failure
+            target_active = max(0, previous_active - 1)
+            target_count = max(0, previous_count - 1)
+            for _attempt in range(2):
+                try:
+                    setattr(self, active_attribute, target_active)
+                    if target_count:
+                        threads[thread_id] = target_count
+                    else:
+                        threads.pop(thread_id, None)
+                    if target_active == 0:
+                        self._lease_condition.notify_all()
+                    break
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            if failure is not None:
+                raise failure
+
+    def _rollback_counted_lease_acquisition(
+        self,
+        thread_id: int,
+        active_attribute: str,
+        threads: dict[int, int],
+        previous_active: int,
+        previous_count: int,
+    ) -> None:
+        """Restore pre-acquisition counters after an interrupted publication.
+
+        Called while ``_lease_condition`` is held. A nested control-flow
+        signal can interrupt the rollback itself; bounded retries keep a
+        half-published reader or commit count from stranding maintenance.
+        """
+        failure: BaseException | None = None
+        for _attempt in range(2):
+            try:
+                if threads.get(thread_id) == previous_count + 1:
+                    if previous_count:
+                        threads[thread_id] = previous_count
+                    else:
+                        threads.pop(thread_id, None)
+                setattr(self, active_attribute, previous_active)
+                return
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        try:
+            setattr(self, active_attribute, previous_active)
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+        if failure is not None:
+            raise failure
+
+    def _clear_maintenance_fence(self) -> None:
+        """Release the maintenance fence with bounded retries."""
+        failure: BaseException | None = None
+        for _attempt in range(2):
+            try:
+                with self._lease_condition:
+                    self._maintenance_active = False
+                    self._maintenance_owner = None
+                    self._lease_condition.notify_all()
+                break
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        else:
+            try:
+                with self._lease_condition:
+                    self._maintenance_active = False
+                    self._maintenance_owner = None
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+
     @contextmanager
-    def _reader_lease(self) -> Iterator[None]:
+    def _reader_lease(self) -> Generator[None, None, None]:
         thread_id = threading.get_ident()
         acquired = False
         try:
@@ -644,6 +818,14 @@ class SnapshotRepository:
                         raise SnapshotRepositoryError(
                             "Snapshot repository lease reentry is not allowed."
                         ) from None
+                    # A nested acquisition from a thread that already holds a
+                    # read/commit lease inherits that outer lease. Waiting here
+                    # would deadlock against a maintenance caller that is waiting
+                    # for the outer lease to drain.
+                    if self._reader_threads.get(thread_id) or self._commit_threads.get(
+                        thread_id
+                    ):
+                        break
                     self._lease_condition.wait()
                 previous_count = self._reader_threads.get(thread_id, 0)
                 previous_active = self._active_readers
@@ -652,53 +834,26 @@ class SnapshotRepository:
                     self._reader_threads[thread_id] = previous_count + 1
                     acquired = True
                 except BaseException:
+                    acquired = False
                     # Do not publish a reader count without its thread
                     # registration if control flow interrupts this boundary.
-                    if self._reader_threads.get(thread_id) == previous_count + 1:
-                        if previous_count:
-                            self._reader_threads[thread_id] = previous_count
-                        else:
-                            self._reader_threads.pop(thread_id, None)
-                    self._active_readers = previous_active
+                    self._rollback_counted_lease_acquisition(
+                        thread_id,
+                        "_active_readers",
+                        self._reader_threads,
+                        previous_active,
+                        previous_count,
+                    )
                     raise
             yield
         finally:
             if acquired:
-                release_failure: BaseException | None = None
-                try:
-                    with self._lease_condition:
-                        release_active = self._active_readers
-                        release_count = self._reader_threads.get(thread_id, 1)
-                        target_active = max(0, release_active - 1)
-                        target_count = max(0, release_count - 1)
-                        self._active_readers = target_active
-                        if target_count:
-                            self._reader_threads[thread_id] = target_count
-                        else:
-                            self._reader_threads.pop(thread_id, None)
-                        if self._active_readers == 0:
-                            self._lease_condition.notify_all()
-                except BaseException as error:
-                    release_failure = error
-                    # A signal between the paired state publications must not
-                    # strand the maintenance waiter. Reconcile to the target
-                    # captured before this release began.
-                    try:
-                        with self._lease_condition:
-                            target_active = max(0, release_active - 1)
-                            target_count = max(0, release_count - 1)
-                            self._active_readers = target_active
-                            if target_count:
-                                self._reader_threads[thread_id] = target_count
-                            else:
-                                self._reader_threads.pop(thread_id, None)
-                            self._lease_condition.notify_all()
-                    except BaseException:
-                        pass
-                    raise release_failure
+                self._release_counted_lease(
+                    thread_id, "_active_readers", self._reader_threads
+                )
 
     @contextmanager
-    def _commit_lease(self) -> Iterator[None]:
+    def _commit_lease(self) -> Generator[None, None, None]:
         thread_id = threading.get_ident()
         acquired = False
         try:
@@ -708,6 +863,10 @@ class SnapshotRepository:
                         raise SnapshotRepositoryError(
                             "Snapshot repository lease reentry is not allowed."
                         ) from None
+                    if self._reader_threads.get(thread_id) or self._commit_threads.get(
+                        thread_id
+                    ):
+                        break
                     self._lease_condition.wait()
                 previous_count = self._commit_threads.get(thread_id, 0)
                 previous_active = self._active_commits
@@ -716,48 +875,24 @@ class SnapshotRepository:
                     self._commit_threads[thread_id] = previous_count + 1
                     acquired = True
                 except BaseException:
-                    if self._commit_threads.get(thread_id) == previous_count + 1:
-                        if previous_count:
-                            self._commit_threads[thread_id] = previous_count
-                        else:
-                            self._commit_threads.pop(thread_id, None)
-                    self._active_commits = previous_active
+                    acquired = False
+                    self._rollback_counted_lease_acquisition(
+                        thread_id,
+                        "_active_commits",
+                        self._commit_threads,
+                        previous_active,
+                        previous_count,
+                    )
                     raise
             yield
         finally:
             if acquired:
-                release_failure: BaseException | None = None
-                try:
-                    with self._lease_condition:
-                        release_active = self._active_commits
-                        release_count = self._commit_threads.get(thread_id, 1)
-                        target_active = max(0, release_active - 1)
-                        target_count = max(0, release_count - 1)
-                        self._active_commits = target_active
-                        if target_count:
-                            self._commit_threads[thread_id] = target_count
-                        else:
-                            self._commit_threads.pop(thread_id, None)
-                        if self._active_commits == 0:
-                            self._lease_condition.notify_all()
-                except BaseException as error:
-                    release_failure = error
-                    try:
-                        with self._lease_condition:
-                            target_active = max(0, release_active - 1)
-                            target_count = max(0, release_count - 1)
-                            self._active_commits = target_active
-                            if target_count:
-                                self._commit_threads[thread_id] = target_count
-                            else:
-                                self._commit_threads.pop(thread_id, None)
-                            self._lease_condition.notify_all()
-                    except BaseException:
-                        pass
-                    raise release_failure
+                self._release_counted_lease(
+                    thread_id, "_active_commits", self._commit_threads
+                )
 
     @contextmanager
-    def _maintenance_lease(self) -> Iterator[None]:
+    def _maintenance_lease(self) -> Generator[None, None, None]:
         thread_id = threading.get_ident()
         acquired = False
         try:
@@ -785,9 +920,11 @@ class SnapshotRepository:
                     self._maintenance_owner = thread_id
                     acquired = True
                 except BaseException:
-                    self._maintenance_active = False
-                    self._maintenance_owner = None
-                    self._lease_condition.notify_all()
+                    acquired = False
+                    try:
+                        self._clear_maintenance_fence()
+                    except BaseException:
+                        pass
                     raise
                 while self._active_readers or self._active_commits:
                     self._lease_condition.wait()
@@ -797,22 +934,7 @@ class SnapshotRepository:
             # KeyboardInterrupt/SystemExit/GeneratorExit after the flag is set
             # must never leave every future reader and commit blocked forever.
             if acquired:
-                cleanup_failure: BaseException | None = None
-                try:
-                    with self._lease_condition:
-                        self._maintenance_active = False
-                        self._maintenance_owner = None
-                        self._lease_condition.notify_all()
-                except BaseException as error:
-                    cleanup_failure = error
-                    try:
-                        with self._lease_condition:
-                            self._maintenance_active = False
-                            self._maintenance_owner = None
-                            self._lease_condition.notify_all()
-                    except BaseException:
-                        pass
-                    raise cleanup_failure
+                self._clear_maintenance_fence()
 
     def read(self, key: str) -> SnapshotRead:
         """Read and fully validate one committed logical snapshot."""
@@ -831,28 +953,46 @@ class SnapshotRepository:
 
     @staticmethod
     def _logical_key_digest(key: str) -> str:
-        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+        try:
+            return hashlib.sha256(key.encode("utf-8")).hexdigest()
+        finally:
+            key = ""
 
     @staticmethod
     def _parse_current_chunk_key(key: str, prefix: str) -> tuple[str, int] | None:
-        if not key.startswith(prefix):
-            return None
-        suffix = key[len(prefix) :]
-        parts = suffix.split(":")
-        if len(parts) != 2:
-            return None
-        generation, raw_index = parts
-        if _GENERATION_RE.fullmatch(generation) is None:
-            return None
-        if not raw_index.isascii() or not raw_index.isdigit():
-            return None
+        suffix = ""
+        parts: list[str] = []
+        generation = ""
+        raw_index = ""
+        index = 0
         try:
-            index = int(raw_index)
-        except (TypeError, ValueError):
-            return None
-        if index < 0 or index >= MAX_SNAPSHOT_CHUNKS or raw_index != str(index):
-            return None
-        return generation, index
+            if not key.startswith(prefix):
+                return None
+            suffix = key[len(prefix) :]
+            parts = suffix.split(":")
+            if len(parts) != 2:
+                return None
+            generation, raw_index = parts
+            if _GENERATION_RE.fullmatch(generation) is None:
+                return None
+            if not raw_index.isascii() or not raw_index.isdigit():
+                return None
+            try:
+                index = int(raw_index)
+            except (TypeError, ValueError):
+                return None
+            if index < 0 or index >= MAX_SNAPSHOT_CHUNKS or raw_index != str(index):
+                return None
+            return generation, index
+        finally:
+            key = ""
+            prefix = ""
+            suffix = ""
+            parts.clear()
+            parts = []
+            generation = ""
+            raw_index = ""
+            index = 0
 
     def _bounded_storage_listing(
         self,
@@ -994,11 +1134,9 @@ class SnapshotRepository:
                     "Snapshot maintenance requires explicit writer quiescence."
                 )
             if (
-                isinstance(max_generations, bool)
-                or not isinstance(max_generations, int)
+                type(max_generations) is not int
                 or max_generations < 1
-                or isinstance(max_deletions, bool)
-                or not isinstance(max_deletions, int)
+                or type(max_deletions) is not int
                 or max_deletions < 1
             ):
                 raise ValueError(
@@ -1011,7 +1149,7 @@ class SnapshotRepository:
                 raise SnapshotRepositoryError(
                     "Snapshot maintenance limit exceeds its hard cap."
                 ) from None
-        except Exception:
+        except BaseException:
             key = ""
             raise
         deleted = 0
@@ -1020,6 +1158,9 @@ class SnapshotRepository:
         candidate: object = None
         parsed: dict[str, tuple[str, int]] = {}
         generations: list[str] = []
+        logical_digest = ""
+        current: SnapshotRead | None = None
+        current_generation = ""
         try:
             with self._maintenance_lease():
                 current, failure_message = self._read_terminal(key)
@@ -1027,6 +1168,10 @@ class SnapshotRepository:
                     raise SnapshotRepositoryError(failure_message) from None
                 if current is None or not current.found or current.generation is None:
                     return 0
+                current_generation = current.generation
+                # The manifest state payload is not needed after locating the
+                # current generation; drop it before any deletion or error path.
+                current = None
                 list_keys_lookup_failed = False
                 try:
                     list_keys = getattr(self._storage, "list_storage_keys", None)
@@ -1036,7 +1181,8 @@ class SnapshotRepository:
                     raise SnapshotRepositoryError(
                         "Snapshot maintenance is unavailable for this storage backend."
                     ) from None
-                prefix = f"{_CURRENT_CHUNK_KEY_PREFIX}{self._logical_key_digest(key)}:"
+                logical_digest = self._logical_key_digest(key)
+                prefix = f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:"
                 observed = self._bounded_storage_listing(list_keys, prefix)
                 for candidate in observed:
                     if type(candidate) is not str:
@@ -1045,8 +1191,11 @@ class SnapshotRepository:
                     if parsed_chunk is None:
                         continue
                     generation, index = parsed_chunk
-                    canonical = self._chunk_key(key, generation, index)
-                    if candidate != canonical or generation == current.generation:
+                    canonical = (
+                        f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:"
+                        f"{generation}:{index}"
+                    )
+                    if candidate != canonical or generation == current_generation:
                         continue
                     # A backend listing may repeat a key.  Count and delete each
                     # canonical physical key at most once.
@@ -1077,6 +1226,9 @@ class SnapshotRepository:
         finally:
             key = ""
             prefix = ""
+            logical_digest = ""
+            current = None
+            current_generation = ""
             observed.clear()
             candidate = None
             parsed.clear()
@@ -1107,6 +1259,7 @@ class SnapshotRepository:
         manifest_bytes = b""
         generation = ""
         chunk_key = ""
+        logical_digest = ""
         state_present = state is not None
         try:
             buffer_error: str | None = None
@@ -1130,10 +1283,14 @@ class SnapshotRepository:
                 return "Snapshot exceeds the configured size limit."
             generation = uuid.uuid4().hex
             chunks = (length + self._chunk_bytes - 1) // self._chunk_bytes
+            if chunks:
+                logical_digest = self._logical_key_digest(key)
             for index in range(chunks):
                 start = index * self._chunk_bytes
                 chunk = payload[start : start + self._chunk_bytes]
-                chunk_key = self._chunk_key(key, generation, index)
+                chunk_key = (
+                    f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:{generation}:{index}"
+                )
                 if not self._store(chunk_key, chunk):
                     return "Snapshot chunk write failed."
                 chunk_key = ""
@@ -1165,6 +1322,7 @@ class SnapshotRepository:
             manifest_bytes = b""
             generation = ""
             chunk_key = ""
+            logical_digest = ""
 
     def commit(self, key: str, state: bytes | None) -> None:
         """Commit ``state`` by writing all generation chunks before its manifest."""

@@ -6,9 +6,10 @@ logger name; if logging is ever needed here, reuse that historical name."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import getattr_static, signature
+from types import GetSetDescriptorType, MemberDescriptorType
 from typing import TYPE_CHECKING, Any
 
 from scrapy.http import Request
@@ -24,11 +25,12 @@ _MISSING_STATIC_ATTRIBUTE = object()
 class _BackendDupeFilterLifecycle:
     """Resolved lifecycle capability for the bundled dupefilter family.
 
-    The predicate deliberately uses ``isinstance`` rather than an exact type
-    comparison.  A plugin subclass keeps the bundled ownership protocol unless
-    it explicitly overrides ``close``; an override is still a bundled
-    lifecycle component, but must be invoked through its public hook rather than
-    bypassed with the base class' exact release token.
+    The predicate uses type-based subclass detection rather than a bare
+    ``isinstance`` so an untrusted object cannot spoof ``__class__``; a real
+    plugin subclass keeps the bundled ownership protocol unless it explicitly
+    overrides ``close``.  An override is still a bundled lifecycle component,
+    but must be invoked through its public hook rather than bypassed with the
+    base class' exact release token.
     """
 
     uses_release_hook: bool
@@ -40,7 +42,7 @@ def _backend_dupefilter_lifecycle(
     """Return the one polymorphic lifecycle capability, or ``None``."""
     from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
 
-    if not isinstance(dupefilter, BackendDupeFilter):
+    if not issubclass(type(dupefilter), BackendDupeFilter):
         return None
     declared_close = getattr_static(dupefilter, "close", _MISSING_STATIC_ATTRIBUTE)
     base_close = getattr_static(BackendDupeFilter, "close", _MISSING_STATIC_ATTRIBUTE)
@@ -66,14 +68,16 @@ def _call_dupefilter_open(dupefilter: object, spider: Spider) -> Any:
         # Some proxy objects (including older Scrapy extensions) do not expose
         # a signature. Their historical spider-aware form is the safest fallback.
         return open_hook(spider)
-    if any(
-        parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
-        for parameter in parameters
+    # ``*args`` accepts a positional spider; ``**kwargs`` alone does not, so
+    # passing the spider to ``open(self, **kwargs)`` would raise TypeError.
+    accepts_positional_spider = any(
+        parameter.kind is parameter.VAR_POSITIONAL for parameter in parameters
     ) or any(
         parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
         and parameter.default is parameter.empty
         for parameter in parameters
-    ):
+    )
+    if accepts_positional_spider:
         return open_hook(spider)
     return open_hook()
 
@@ -84,6 +88,17 @@ def _static_declaration_rank(component: object, name: str) -> int | None:
     Per-instance attributes (including autospec-created ``MagicMock`` methods)
     and dynamic ``__getattr__`` values are not stable protocol declarations.
     """
+    try:
+        instance_attributes = object.__getattribute__(component, "__dict__")
+    except (AttributeError, TypeError):
+        instance_attributes = {}
+    except Exception:
+        return None
+    if type(instance_attributes) is dict:
+        if name in instance_attributes:
+            return None
+    elif instance_attributes:
+        return None
     if (
         getattr_static(component, name, _MISSING_STATIC_ATTRIBUTE)
         is _MISSING_STATIC_ATTRIBUTE
@@ -91,6 +106,8 @@ def _static_declaration_rank(component: object, name: str) -> int | None:
         return None
     for index, cls in enumerate(type(component).__mro__):
         if name in vars(cls):
+            if _is_per_instance_descriptor(vars(cls)[name]):
+                return None
             return index
     return None
 
@@ -118,11 +135,43 @@ def _class_declaration_rank(cls: type, name: str) -> int | None:
     rank: int | None = None
     for index, klass in enumerate(cls.__mro__):
         if name in vars(klass):
-            rank = index
+            declared = vars(klass)[name]
+            # ``__slots__`` members and properties store per-instance state or
+            # execute arbitrary getters. They are not a stable class-level
+            # protocol declaration: a slot can shadow a base method per
+            # instance, and an unassigned slot raises AttributeError on read.
+            if _is_per_instance_descriptor(declared):
+                rank = None
+            else:
+                rank = index
             break
     if len(cache) < _CLASS_DECLARATION_RANK_CACHE_MAX_ENTRIES:
         cache[key] = rank
     return rank
+
+
+def _is_per_instance_descriptor(declared: object) -> bool:
+    """Whether a class attribute stores or computes per-instance state."""
+    declared_type = type(declared)
+    if declared_type in (MemberDescriptorType, GetSetDescriptorType):
+        return True
+    if declared_type is property:
+        return True
+    try:
+        return property in declared_type.__mro__
+    except Exception:
+        return False
+
+
+def _safe_protocol_attribute(dupefilter: object, name: str) -> Any:
+    """Read one class-level protocol attribute without letting it escape."""
+    try:
+        return getattr(dupefilter, name)
+    except Exception:
+        # A descriptor or proxy hook may fail; the stable ``request_seen``
+        # fallback is the coherent behavior when the optional atomic protocol
+        # cannot be resolved.
+        return None
 
 
 def _atomic_dupefilter_methods(
@@ -142,6 +191,8 @@ def _atomic_dupefilter_methods(
         instance_attributes = object.__getattribute__(dupefilter, "__dict__")
     except (AttributeError, TypeError):
         instance_attributes = {}
+    except Exception:
+        return None
     # Every name whose declaration rank feeds this resolution must be free of
     # per-instance shadows before the type-keyed rank cache is consulted —
     # otherwise the cached rank of one instance could go stale for another.
@@ -154,16 +205,29 @@ def _atomic_dupefilter_methods(
         "_atomic_protocol_request_seen",
         "request_seen",
     )
-    if isinstance(instance_attributes, Mapping) and any(
-        name in instance_attributes for name in protocol_names
-    ):
-        # A coherent extension is a class-level protocol. Per-instance shadows
-        # (including autospec mocks) can expose an arbitrary partial
-        # combination, and Scrapy's stable ``request_seen`` hook is
-        # intentionally monkeypatchable per instance — an inherited extension
-        # must not bypass that closer policy override.
+    if type(instance_attributes) is dict:
+        if any(name in instance_attributes for name in protocol_names):
+            # A coherent extension is a class-level protocol. Per-instance
+            # shadows (including autospec mocks) can expose an arbitrary partial
+            # combination, and Scrapy's stable ``request_seen`` hook is
+            # intentionally monkeypatchable per instance — an inherited
+            # extension must not bypass that closer policy override.
+            return None
+    elif instance_attributes:
+        # A non-dict instance attribute container cannot prove absence of
+        # per-instance shadows; fail closed to the stable legacy hook.
         return None
     dupefilter_class = type(dupefilter)
+    for klass in dupefilter_class.__mro__:
+        namespace = vars(klass)
+        for name in protocol_names:
+            declared = namespace.get(name, _MISSING_STATIC_ATTRIBUTE)
+            if declared is not _MISSING_STATIC_ATTRIBUTE and (
+                _is_per_instance_descriptor(declared)
+            ):
+                # ``__slots__``/property declarations are per-instance storage
+                # rather than class-level protocol methods.
+                return None
     atomic_rank = _class_declaration_rank(
         dupefilter_class,
         "request_seen_with_reservation",
@@ -202,18 +266,24 @@ def _atomic_dupefilter_methods(
         if current_standard is not canonical_standard:
             return None
 
-    atomic = getattr(dupefilter, "request_seen_with_reservation")
-    commit = getattr(dupefilter, "commit_reservation")
+    atomic = _safe_protocol_attribute(dupefilter, "request_seen_with_reservation")
+    commit = _safe_protocol_attribute(dupefilter, "commit_reservation")
     volatile_commit: Callable[[object], None] | None = None
     if (
         _class_declaration_rank(dupefilter_class, "commit_volatile_reservation")
         is not None
     ):
-        candidate = getattr(dupefilter, "commit_volatile_reservation")
+        candidate = _safe_protocol_attribute(
+            dupefilter,
+            "commit_volatile_reservation",
+        )
         if callable(candidate):
             volatile_commit = candidate
-    rollback = getattr(dupefilter, "rollback_reservation")
-    rollback_intent = getattr(dupefilter, "rollback_reservation_intent")
+    rollback = _safe_protocol_attribute(dupefilter, "rollback_reservation")
+    rollback_intent = _safe_protocol_attribute(
+        dupefilter,
+        "rollback_reservation_intent",
+    )
     if (
         not callable(atomic)
         or not callable(commit)
