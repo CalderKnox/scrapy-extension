@@ -2728,6 +2728,8 @@ def test_mongodb_valid_names_pass_validation(mocker):
     backend._queue_collection = mocker.MagicMock()
     backend._set_collection = mocker.MagicMock()
     backend._storage_collection = mocker.MagicMock()
+    backend._queue_collection.count_documents.return_value = 0
+    backend._set_collection.count_documents.return_value = 0
     backend._storage_collection.find_one.return_value = None
     # None of these should raise ValueError.
     backend.queue_len("scheduler:queue")

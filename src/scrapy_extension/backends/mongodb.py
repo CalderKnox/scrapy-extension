@@ -41,7 +41,6 @@ except ImportError as e:
     ) from e
 
 try:
-    from bson.binary import Binary
     from bson.decimal128 import Decimal128
     from bson.errors import BSONError
 except ImportError as e:
@@ -136,6 +135,77 @@ _MONGODB_QUEUE_LENGTH_ERROR = "MongoDB queue length read failed."
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
 _CLEANUP_ATTEMPTS = 3
+_QUEUE_COUNT_LIMIT = 100000
+_MISSING = object()
+_MALFORMED = object()
+
+
+def _safe_issubclass(
+    value_type: type[object],
+    expected: type[object] | tuple[type[object], ...],
+) -> bool:
+    """Dispatch ``issubclass`` on an actual type without instance hooks."""
+    try:
+        return issubclass(value_type, expected)
+    except Exception:
+        return False
+
+
+def _is_mapping_like(value: object) -> bool:
+    """Return whether ``value`` is a safe mapping without invoking hooks."""
+    value_type = type(value)
+    return value_type is dict or _safe_issubclass(value_type, dict)
+
+
+def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
+    """Read one key from an untrusted mapping without protocol dispatch.
+
+    Only exact dicts and dict subclasses are accepted.  Reading through the
+    unbound ``dict.get`` descriptor bypasses subclass overrides and the generic
+    ``Mapping`` protocol, so hostile SDK reply objects never run their own
+    lookup hooks.
+    """
+    value_type = type(value)
+    if value_type is dict or _safe_issubclass(value_type, dict):
+        try:
+            return dict.get(value, key, default)  # type: ignore[arg-type]
+        except Exception:
+            return _MALFORMED
+    return _MALFORMED
+
+
+def _coerce_bytes_like(value: object) -> bytes | None:
+    """Return an exact bytes copy for supported byte payloads, or None."""
+    value_type = type(value)
+    if value_type is bytes:
+        return cast(bytes, value)
+    if value_type is bytearray:
+        return bytes(cast(bytearray, value))
+    if _safe_issubclass(value_type, bytes):
+        try:
+            return bytes.__bytes__(cast(bytes, value))
+        except Exception:
+            return None
+    if _safe_issubclass(value_type, bytearray):
+        try:
+            segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
+            return bytes(segment) if type(segment) is bytearray else None
+        except Exception:
+            return None
+    return None
+
+
+def _deleted_one_result(result: object) -> bool | None:
+    """Return True/False for an exact single-document delete count, else None."""
+    if result is None:
+        return None
+    try:
+        deleted_count = getattr(result, "deleted_count")
+    except Exception:
+        return None
+    if type(deleted_count) is not int or deleted_count not in (0, 1):
+        return None
+    return deleted_count == 1
 
 
 def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
@@ -251,24 +321,40 @@ def _active_queue_filter(queue_name: str) -> dict[str, Any]:
 
 def _is_valid_queue_result(result: object, queue_name: str) -> bool:
     """Defensively verify the driver's result obeys the server query schema."""
-    if not isinstance(result, Mapping):
+    if not _is_mapping_like(result):
         return False
-    payload = result.get("item")
-    priority = result.get("priority")
-    created_at = result.get("created_at")
+    payload = _mapping_get(result, "item")
+    priority = _mapping_get(result, "priority")
+    created_at = _mapping_get(result, "created_at")
+    result_queue_name = _mapping_get(result, "queue_name")
     if (
-        result.get("queue_name") != queue_name
-        or not isinstance(payload, (bytes, Binary))
-        or isinstance(priority, bool)
-        or not isinstance(created_at, datetime)
+        type(result_queue_name) is not str
+        or result_queue_name != queue_name
+        or _coerce_bytes_like(payload) is None
+        or type(created_at) is not datetime
     ):
         return False
-    if isinstance(priority, Decimal128):
-        return priority.to_decimal().is_finite()
-    if isinstance(priority, (int, float)):
+    priority_type = type(priority)
+    if priority_type is bool:
+        return False
+    if priority_type is int:
+        return True
+    if priority_type is float:
+        return math.isfinite(priority)
+    if priority_type is Decimal128:
         try:
-            return math.isfinite(priority)
-        except OverflowError:
+            return bool(Decimal128.to_decimal(priority).is_finite())
+        except Exception:
+            return False
+    if _safe_issubclass(priority_type, int):
+        try:
+            return math.isfinite(int.__int__(priority))
+        except Exception:
+            return False
+    if _safe_issubclass(priority_type, float):
+        try:
+            return math.isfinite(float.__float__(priority))
+        except Exception:
             return False
     return False
 
@@ -577,7 +663,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     @staticmethod
     def _validated_snapshot_int(value: object, setting_name: str, minimum: int) -> int:
         """Validate a mutable integer option before it reaches PyMongo."""
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        if type(value) is not int or value < minimum:
             raise ConfigurationError(
                 f"MongoDB {setting_name} must be an integer >= {minimum}.",
                 setting_name=setting_name,
@@ -628,7 +714,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         security check and then be changed before ``MongoClient`` consumes it.
         """
         mode = self.config.mode
-        if not isinstance(mode, MongoDBMode):
+        if type(mode) is not MongoDBMode:
             raise ConfigurationError("Unsupported MongoDB mode.", setting_name="mode")
 
         uri = validate_mongodb_uri(self.config.uri)
@@ -1143,9 +1229,14 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         # ``None``. Treat a non-mapping test double as inconclusive/absent: the
         # subsequent insert is still authoritative and a real existing marker
         # forces DuplicateKey plus a second primary read before acceptance.
-        if marker is None or not isinstance(marker, Mapping):
+        if marker is None or not _is_mapping_like(marker):
             return False, None
-        return True, marker.get(_CAPABILITY_DOMAIN_MARKER_FIELD)
+        existing_domain = _mapping_get(
+            marker, _CAPABILITY_DOMAIN_MARKER_FIELD, _MISSING
+        )
+        if existing_domain is _MISSING or existing_domain is _MALFORMED:
+            existing_domain = None
+        return True, existing_domain
 
     @staticmethod
     def _require_matching_collection_domain(
@@ -1344,7 +1435,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         if pending_interrupt is None:
                             pending_interrupt = error
                 generation = self._generation
-                client = generation.client if generation is not None else self._client
+                if generation is not None and generation.client is not None:
+                    client = generation.client
+                else:
+                    client = self._client
                 self._generation = None
                 self._client = None
                 self._db = None
@@ -1378,16 +1472,40 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         if pending_interrupt is not None:
             raise pending_interrupt
 
+    @staticmethod
+    def _ping_response_succeeded(result: object) -> bool:
+        """Return whether a MongoDB ping command response proves liveness."""
+        if result is None:
+            return False
+        result_type = type(result)
+        if result_type is bool:
+            return result is True
+        if _is_mapping_like(result):
+            ok = _mapping_get(result, "ok", _MISSING)
+            if type(ok) is bool or type(ok) not in (int, float):
+                return False
+            try:
+                return bool(math.isfinite(cast(float, ok)) and ok == 1)
+            except Exception:
+                return False
+        if result_type in (int, float):
+            try:
+                return bool(math.isfinite(cast(float, result)) and result != 0)
+            except Exception:
+                return False
+        # Unrecognized driver/test-double responses remain successful after the
+        # command itself returned; PyMongo raises for ``ok: 0`` server replies.
+        return True
+
     def is_connected(self) -> bool:
         """Check the pinned current generation without racing client close."""
         with self._lease_existing_client() as client:
             if client is None:
                 return False
             try:
-                client.admin.command("ping")
+                return self._ping_response_succeeded(client.admin.command("ping"))
             except Exception:
                 return False
-            return True
 
     def ping(self) -> bool:
         """Check MongoDB health.
@@ -1471,20 +1589,24 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     _active_queue_filter(queue_name),
                     sort=[("priority", ASCENDING), ("created_at", ASCENDING)],
                 )
+                if result is None:
+                    return None
+                if not _is_valid_queue_result(result, queue_name):
+                    # A conforming server cannot return a non-matching document. Treat
+                    # a driver/plugin contract violation as a static backend failure
+                    # rather than indexing malformed data or exposing its diagnostics.
+                    raise QueueError(
+                        "MongoDB returned a malformed queue record.", operation="pop"
+                    )
+                payload = _coerce_bytes_like(_mapping_get(result, "item"))
+                if payload is None:
+                    raise QueueError(
+                        "MongoDB returned a malformed queue record.", operation="pop"
+                    )
+                return payload
         except (PyMongoError, BSONError) as e:
             msg = "MongoDB atomic queue pop failed."
             raise QueueError(msg, operation="pop") from e
-        if result is None:
-            return None
-        if not _is_valid_queue_result(result, queue_name):
-            # A conforming server cannot return a non-matching document. Treat a
-            # driver/plugin contract violation as a static backend failure rather
-            # than indexing malformed data or exposing its diagnostics.
-            raise QueueError(
-                "MongoDB returned a malformed queue record.", operation="pop"
-            )
-        payload = result["item"]
-        return bytes(payload)
 
     @queue_operation_error_boundary(
         "pop",
@@ -1523,9 +1645,12 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(queue_name, "queue_name")
         try:
             with self._lease_generation("read queue length") as generation:
-                return generation.queue_collection.count_documents(
-                    _active_queue_filter(queue_name), limit=100000
+                result = generation.queue_collection.count_documents(
+                    _active_queue_filter(queue_name), limit=_QUEUE_COUNT_LIMIT
                 )
+                if type(result) is not int or result < 0:
+                    raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len")
+                return result
         except PyMongoError as e:
             msg = f"Failed to get queue length for {queue_name}: {e}"
             raise QueueError(msg, queue_name=queue_name, operation="queue_len") from e
@@ -1625,12 +1750,17 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         "item_hash": _hash_item(item),
                     }
                 )
+                deleted = _deleted_one_result(result)
         except PyMongoError as e:
             raise BackendConnectionError(
                 f"MongoDB set remove failed for {set_name!r}: {e}",
                 backend_type="mongodb",
             ) from e
-        return result.deleted_count > 0
+        if deleted is None:
+            raise BackendConnectionError(
+                _MONGODB_SET_REMOVE_ERROR, backend_type="mongodb"
+            )
+        return deleted
 
     @set_operation_error_boundary(
         _MONGODB_SET_CONTAINS_ERROR,
@@ -1664,7 +1794,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 f"MongoDB set contains failed for {set_name!r}: {e}",
                 backend_type="mongodb",
             ) from e
-        return result is not None
+        if result is None:
+            return False
+        if not _is_mapping_like(result):
+            raise BackendConnectionError(
+                _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
+            )
+        item_hash = _mapping_get(result, "item_hash", _MISSING)
+        if type(item_hash) is not str or not item_hash:
+            raise BackendConnectionError(
+                _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
+            )
+        return True
 
     @set_operation_error_boundary(
         _MONGODB_SET_LENGTH_ERROR,
@@ -1687,9 +1828,14 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(set_name, "set_name")
         try:
             with self._lease_generation("read set length") as generation:
-                return generation.set_collection.count_documents(
-                    {"set_name": set_name}, limit=100000
+                result = generation.set_collection.count_documents(
+                    {"set_name": set_name}, limit=_QUEUE_COUNT_LIMIT
                 )
+                if type(result) is not int or result < 0:
+                    raise BackendConnectionError(
+                        _MONGODB_SET_LENGTH_ERROR, backend_type="mongodb"
+                    )
+                return result
         except PyMongoError as e:
             raise BackendConnectionError(
                 f"MongoDB set length failed for {set_name!r}: {e}",
@@ -1778,22 +1924,29 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         not the permanent-value sentinel: fail with a typed
         :class:`StorageError` instead of leaking a datetime ``TypeError``.
         """
-        raw_expiry = document.get("expireAt")
-        if raw_expiry is None:
+        raw_expiry = _mapping_get(document, "expireAt", _MISSING)
+        if raw_expiry is _MISSING or raw_expiry is None:
             return None
-        if not isinstance(raw_expiry, datetime):
+        if raw_expiry is _MALFORMED or type(raw_expiry) is not datetime:
             raise StorageError(
                 f"Corrupt MongoDB storage expiry for key {key!r}",
                 operation=operation,
                 key=key,
             )
 
-        expire_at = raw_expiry
-        # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
-        # the client opts into tz-aware decoding.
-        if expire_at.tzinfo is None:
-            expire_at = expire_at.replace(tzinfo=timezone.utc)
-        return (expire_at - datetime.now(tz=timezone.utc)).total_seconds()
+        expire_at = cast(datetime, raw_expiry)
+        try:
+            # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
+            # the client opts into tz-aware decoding.
+            if expire_at.tzinfo is None:
+                expire_at = expire_at.replace(tzinfo=timezone.utc)
+            return (expire_at - datetime.now(tz=timezone.utc)).total_seconds()
+        except Exception:
+            raise StorageError(
+                f"Corrupt MongoDB storage expiry for key {key!r}",
+                operation=operation,
+                key=key,
+            ) from None
 
     def _lazy_reap_expired_storage(
         self,
@@ -1812,9 +1965,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             # The read snapshot may be stale: a concurrent store() can replace the
             # same key before this delete runs. Matching the observed expireAt makes
             # the cleanup a CAS, so a fresh replacement is not removed.
-            storage_collection.delete_one(
-                {"key": key, "expireAt": document["expireAt"]}
-            )
+            observed_expiry = _mapping_get(document, "expireAt", _MISSING)
+            if observed_expiry is _MISSING or observed_expiry is _MALFORMED:
+                return True
+            storage_collection.delete_one({"key": key, "expireAt": observed_expiry})
         except PyMongoError:
             # The expired snapshot is already logically absent and the caught
             # ordinary delete failure is best-effort.  Keep diagnostics from changing
@@ -1854,23 +2008,30 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             with self._lease_generation("retrieve") as generation:
                 storage_collection = generation.storage_collection
                 result = storage_collection.find_one({"key": key})
-                if result and self._lazy_reap_expired_storage(
+                if result is None:
+                    return None
+                if not _is_mapping_like(result):
+                    raise StorageError(
+                        f"Corrupt MongoDB storage document for key {key!r}",
+                        operation="retrieve",
+                        key=key,
+                    )
+                if self._lazy_reap_expired_storage(
                     storage_collection, result, key, "retrieve"
                 ):
                     return None
+                data = _mapping_get(result, "data")
+                payload = _coerce_bytes_like(data)
+                if payload is None:
+                    raise StorageError(
+                        f"Corrupt MongoDB storage document for key {key!r}",
+                        operation="retrieve",
+                        key=key,
+                    )
+                return payload
         except PyMongoError as e:
             msg = f"Failed to retrieve key {key!r} from MongoDB: {e}"
             raise StorageError(msg, operation="retrieve", key=key) from e
-        if not result:
-            return None
-        data = result.get("data")
-        if not isinstance(data, (bytes, bytearray)):
-            raise StorageError(
-                f"Corrupt MongoDB storage document for key {key!r}",
-                operation="retrieve",
-                key=key,
-            )
-        return bytes(data)
 
     @storage_operation_error_boundary(
         "delete",
@@ -1895,10 +2056,15 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("delete") as generation:
                 result = generation.storage_collection.delete_one({"key": key})
+                deleted = _deleted_one_result(result)
         except PyMongoError as e:
             msg = f"Failed to delete key {key!r} in MongoDB: {e}"
             raise StorageError(msg, operation="delete", key=key) from e
-        return result.deleted_count > 0
+        if deleted is None:
+            raise StorageError(
+                _MONGODB_STORAGE_DELETE_ERROR, operation="delete", key=key
+            )
+        return deleted
 
     @storage_operation_error_boundary(
         "exists",
@@ -1926,14 +2092,22 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = storage_collection.find_one(
                     {"key": key}, {"_id": 1, "expireAt": 1}
                 )
-                if result and self._lazy_reap_expired_storage(
+                if result is None:
+                    return False
+                if not _is_mapping_like(result):
+                    raise StorageError(
+                        f"Corrupt MongoDB storage document for key {key!r}",
+                        operation="exists",
+                        key=key,
+                    )
+                if self._lazy_reap_expired_storage(
                     storage_collection, result, key, "exists"
                 ):
                     return False
+                return True
         except PyMongoError as e:
             msg = f"Failed to check existence of key {key!r} in MongoDB: {e}"
             raise StorageError(msg, operation="exists", key=key) from e
-        return result is not None
 
     @storage_operation_error_boundary(
         "ttl",
@@ -1961,6 +2135,12 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = storage_collection.find_one({"key": key}, {"expireAt": 1})
                 if result is None:
                     return None
+                if not _is_mapping_like(result):
+                    raise StorageError(
+                        f"Corrupt MongoDB storage document for key {key!r}",
+                        operation="ttl",
+                        key=key,
+                    )
                 remaining = self._remaining_storage_ttl(result, key, "ttl")
                 if remaining is None:
                     return None

@@ -14,6 +14,7 @@ from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -62,6 +63,8 @@ from scrapy_extension.exceptions import (
     storage_operation_error_boundary,
 )
 from scrapy_extension.settings._transport_security import (
+    is_loopback_host,
+    require_remote_plaintext_opt_in,
     validate_allow_remote_plaintext,
 )
 from scrapy_extension.settings.elasticsearch import ElasticSearchMode
@@ -121,6 +124,85 @@ _ELASTICSEARCH_QUEUE_POISON_QUARANTINE_LIMIT = 32
 # accepting writes that later become invisible or unqueryable.
 _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES = 256
 _CLEANUP_ATTEMPTS = 3
+_MISSING = object()
+_MALFORMED = object()
+
+
+def _safe_issubclass(
+    value_type: type[object],
+    expected: type[object] | tuple[type[object], ...],
+) -> bool:
+    """Dispatch ``issubclass`` on an actual type without instance hooks."""
+    try:
+        return issubclass(value_type, expected)
+    except Exception:
+        return False
+
+
+def _is_mapping_like(value: object) -> bool:
+    """Return whether ``value`` is a safe mapping without invoking hooks."""
+    value_type = type(value)
+    return value_type is dict or _safe_issubclass(value_type, dict)
+
+
+def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
+    """Read one key from an untrusted mapping without protocol dispatch.
+
+    Only exact dicts and dict subclasses are accepted.  Reading through the
+    unbound ``dict.get`` descriptor bypasses subclass overrides and the generic
+    ``Mapping`` protocol, so hostile SDK reply objects never run their own
+    lookup hooks.
+    """
+    value_type = type(value)
+    if value_type is dict or _safe_issubclass(value_type, dict):
+        try:
+            return dict.get(value, key, default)  # type: ignore[arg-type]
+        except Exception:
+            return _MALFORMED
+    return _MALFORMED
+
+
+def _coerce_health_bool(value: object) -> bool:
+    """Interpret a health-probe reply as a boolean without hostile hooks.
+
+    The SDK contract is a boolean.  Exact legacy numeric responses (``1``/``0``)
+    remain accepted for compatibility; every other value fails closed so a
+    malformed or hostile reply cannot be mistaken for proof of liveness.
+    """
+    value_type = type(value)
+    if value_type is bool:
+        return value is True
+    if value_type is int:
+        return cast(int, value) != 0
+    if value_type is float:
+        try:
+            numeric = cast(float, value)
+            return math.isfinite(numeric) and numeric != 0.0
+        except Exception:
+            return False
+    return False
+
+
+def _normalize_exists_response(response: object) -> bool:
+    """Normalize an ``exists`` HEAD reply without invoking arbitrary hooks."""
+    if type(response) is bool:
+        return response
+    try:
+        meta = getattr(response, "meta", None)
+        status = getattr(meta, "status", None)
+    except Exception:
+        meta = status = None
+    if type(status) is int:
+        return 200 <= status < 300
+    try:
+        body = getattr(response, "body", None)
+    except Exception:
+        body = None
+    if type(body) is bool:
+        return body
+    raise BackendConnectionError(
+        _ELASTICSEARCH_SET_CONTAINS_ERROR, backend_type="elasticsearch"
+    )
 
 
 def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
@@ -212,44 +294,53 @@ def _mapping_drift_fields(
     """
     drifted: list[str] = []
     for field, expected in expected_properties.items():
-        actual = properties.get(field)
-        if actual is None:
-            if field in _ELASTICSEARCH_LOGICAL_NAME_FIELDS:
-                drifted.append(field)
-            continue
-        if not isinstance(actual, Mapping):
+        actual = _mapping_get(properties, field, _MISSING)
+        if actual is _MISSING or actual is _MALFORMED or actual is None:
             drifted.append(field)
             continue
-        expected_type = expected.get("type")
-        actual_type = actual.get("type")
+        if not _is_mapping_like(actual):
+            drifted.append(field)
+            continue
+        expected_type = _mapping_get(expected, "type", _MISSING)
+        actual_type = _mapping_get(actual, "type", _MISSING)
         if expected_type == "double":
-            if actual_type not in _ELASTICSEARCH_FLOATING_TYPES:
+            if (
+                type(actual_type) is not str
+                or actual_type not in _ELASTICSEARCH_FLOATING_TYPES
+            ):
                 drifted.append(field)
             continue
         if expected_type == "date":
-            if actual_type not in ("date", "date_nanos"):
+            if type(actual_type) is not str or actual_type not in (
+                "date",
+                "date_nanos",
+            ):
                 drifted.append(field)
             continue
-        if actual_type != expected_type:
+        if type(actual_type) is not str or actual_type != expected_type:
             drifted.append(field)
             continue
-        keyword = actual.get("fields")
+        keyword = _mapping_get(actual, "fields", _MISSING)
         keyword_mapping = (
-            keyword.get("keyword") if isinstance(keyword, Mapping) else None
+            _mapping_get(keyword, "keyword", _MISSING)
+            if _is_mapping_like(keyword)
+            else _MALFORMED
         )
-        if (
-            not isinstance(keyword_mapping, Mapping)
-            or keyword_mapping.get("type") != "keyword"
-        ):
+        if not _is_mapping_like(keyword_mapping):
             drifted.append(field)
             continue
-        ignore_above = keyword_mapping.get("ignore_above")
-        if ignore_above is not None and (
-            isinstance(ignore_above, bool)
-            or not isinstance(ignore_above, int)
-            or ignore_above < _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES
-        ):
+        keyword_type = _mapping_get(keyword_mapping, "type", _MISSING)
+        if type(keyword_type) is not str or keyword_type != "keyword":
             drifted.append(field)
+            continue
+        ignore_above = _mapping_get(keyword_mapping, "ignore_above", _MISSING)
+        if ignore_above is not _MISSING and ignore_above is not None:
+            if (
+                type(ignore_above) is bool
+                or type(ignore_above) is not int
+                or ignore_above < _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES
+            ):
+                drifted.append(field)
     return drifted
 
 
@@ -261,19 +352,24 @@ def _index_mapping_properties(
         response_body = _response_mapping(response)
     except _ElasticSearchResponseError:
         return None
-    entry = response_body.get(index_name)
-    if not isinstance(entry, Mapping):
-        if "properties" in response_body or "mappings" in response_body:
+    entry = _mapping_get(response_body, index_name, _MISSING)
+    if not _is_mapping_like(entry):
+        if (
+            _mapping_get(response_body, "properties", _MISSING) is not _MISSING
+            or _mapping_get(response_body, "mappings", _MISSING) is not _MISSING
+        ):
             entry = response_body
         else:
             return None
-    mappings = entry.get("mappings", entry)
-    if not isinstance(mappings, Mapping):
+    mappings = _mapping_get(entry, "mappings", _MISSING)
+    if mappings is _MISSING:
+        mappings = entry
+    if not _is_mapping_like(mappings):
         return None
-    properties = mappings.get("properties", {})
-    if not isinstance(properties, Mapping):
+    properties = _mapping_get(mappings, "properties", {})
+    if not _is_mapping_like(properties):
         return None
-    return properties
+    return cast("Mapping[str, Any]", properties)
 
 
 class _ElasticSearchResponseError(Exception):
@@ -282,34 +378,46 @@ class _ElasticSearchResponseError(Exception):
 
 def _api_error_has_type(error: ApiError, expected_type: str) -> bool:
     """Match an Elasticsearch error by structured type fields only."""
-    body = getattr(error, "body", None)
-    if not isinstance(body, Mapping):
+    try:
+        body = getattr(error, "body", None)
+    except Exception:
         return False
-    detail = body.get("error")
-    if not isinstance(detail, Mapping):
+    if not _is_mapping_like(body):
         return False
-    if detail.get("type") == expected_type:
+    detail = _mapping_get(body, "error", _MISSING)
+    if not _is_mapping_like(detail):
+        return False
+    detail_type = _mapping_get(detail, "type", _MISSING)
+    if type(detail_type) is str and detail_type == expected_type:
         return True
-    root_cause = detail.get("root_cause")
-    return isinstance(root_cause, list) and any(
-        isinstance(cause, Mapping) and cause.get("type") == expected_type
-        for cause in root_cause
-    )
+    root_cause = _mapping_get(detail, "root_cause", _MISSING)
+    if type(root_cause) is not list:
+        return False
+    for cause in root_cause:
+        if not _is_mapping_like(cause):
+            continue
+        cause_type = _mapping_get(cause, "type", _MISSING)
+        if type(cause_type) is str and cause_type == expected_type:
+            return True
+    return False
 
 
 def _response_mapping(response: object) -> Mapping[str, Any]:
     """Unwrap elastic-transport API responses to a response mapping."""
-    if isinstance(response, Mapping):
+    if _is_mapping_like(response):
         return cast("Mapping[str, Any]", response)
-    body = getattr(response, "body", None)
-    if isinstance(body, Mapping):
+    try:
+        body = getattr(response, "body", None)
+    except Exception:
+        raise _ElasticSearchResponseError from None
+    if _is_mapping_like(body):
         return cast("Mapping[str, Any]", body)
     raise _ElasticSearchResponseError
 
 
 def _exact_nonnegative_int(value: object) -> int:
     """Return an exact nonnegative integer or reject the response."""
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+    if type(value) is not int or value < 0:
         raise _ElasticSearchResponseError
     return value
 
@@ -326,21 +434,23 @@ def _validate_shards(response: object, *, require_success: bool) -> None:
     count would make an incomplete result look authoritative.
     """
     response_body = _response_mapping(response)
-    shards = response_body.get("_shards")
-    if not isinstance(shards, Mapping):
+    shards = _mapping_get(response_body, "_shards", _MISSING)
+    if not _is_mapping_like(shards):
         raise _ElasticSearchResponseError
-    total = _exact_nonnegative_int(shards.get("total"))
-    successful = _exact_nonnegative_int(shards.get("successful"))
-    failed = _exact_nonnegative_int(shards.get("failed"))
-    skipped = _exact_nonnegative_int(shards.get("skipped", 0))
+    total = _exact_nonnegative_int(_mapping_get(shards, "total"))
+    successful = _exact_nonnegative_int(_mapping_get(shards, "successful"))
+    failed = _exact_nonnegative_int(_mapping_get(shards, "failed"))
+    skipped = _exact_nonnegative_int(_mapping_get(shards, "skipped", 0))
 
+    if total == 0:
+        raise _ElasticSearchResponseError
     # These checks apply to every operation.  In particular, a response cannot
     # claim more successful or failed shards than were targeted, and a failure
     # detail is never an acceptable proof of a mutation outcome.
     if failed != 0 or successful + failed > total or skipped > successful:
         raise _ElasticSearchResponseError
-    failures = shards.get("failures", [])
-    if not isinstance(failures, list) or failures:
+    failures = _mapping_get(shards, "failures", [])
+    if type(failures) is not list or failures:
         raise _ElasticSearchResponseError
 
     if require_success:
@@ -369,10 +479,14 @@ def _validate_index_create_response(response: object, *, expected_index: str) ->
     against a response for a different request or a malformed test/SDK payload.
     """
     response_body = _response_mapping(response)
+    acknowledged = _mapping_get(response_body, "acknowledged", _MISSING)
+    shards_acknowledged = _mapping_get(response_body, "shards_acknowledged", _MISSING)
+    response_index = _mapping_get(response_body, "index", _MISSING)
     if (
-        response_body.get("acknowledged") is not True
-        or response_body.get("shards_acknowledged") is not True
-        or response_body.get("index") != expected_index
+        acknowledged is not True
+        or shards_acknowledged is not True
+        or type(response_index) is not str
+        or response_index != expected_index
     ):
         raise _ElasticSearchResponseError
 
@@ -381,9 +495,13 @@ def _validate_mutation_identity(
     response_body: Mapping[str, Any], *, expected_index: str, expected_id: str
 ) -> None:
     """Require an acknowledgement for the exact requested document."""
+    actual_index = _mapping_get(response_body, "_index", _MISSING)
+    actual_id = _mapping_get(response_body, "_id", _MISSING)
     if (
-        response_body.get("_index") != expected_index
-        or response_body.get("_id") != expected_id
+        type(actual_index) is not str
+        or actual_index != expected_index
+        or type(actual_id) is not str
+        or actual_id != expected_id
     ):
         raise _ElasticSearchResponseError
 
@@ -401,7 +519,8 @@ def _validate_index_response(
     _validate_mutation_identity(
         response_body, expected_index=expected_index, expected_id=expected_id
     )
-    if response_body.get("result") not in allowed_results:
+    result = _mapping_get(response_body, "result", _MISSING)
+    if type(result) is not str or result not in allowed_results:
         raise _ElasticSearchResponseError
 
 
@@ -414,10 +533,10 @@ def _validate_delete_response(
     _validate_mutation_identity(
         response_body, expected_index=expected_index, expected_id=expected_id
     )
-    result = response_body.get("result")
-    if result == "deleted":
+    result = _mapping_get(response_body, "result", _MISSING)
+    if type(result) is str and result == "deleted":
         return True
-    if result == "not_found":
+    if type(result) is str and result == "not_found":
         return False
     raise _ElasticSearchResponseError
 
@@ -425,18 +544,21 @@ def _validate_delete_response(
 def _validate_search_response(response: object) -> list[object]:
     """Return validated exact search hits with no timeout or shard failure."""
     response_body = _response_mapping(response)
-    if response_body.get("timed_out") is not False:
+    if _mapping_get(response_body, "timed_out", _MISSING) is not False:
         raise _ElasticSearchResponseError
     _validate_shards(response_body, require_success=False)
-    hits_block = response_body.get("hits")
-    if not isinstance(hits_block, Mapping):
+    hits_block = _mapping_get(response_body, "hits", _MISSING)
+    if not _is_mapping_like(hits_block):
         raise _ElasticSearchResponseError
-    total = hits_block.get("total")
-    if not isinstance(total, Mapping) or total.get("relation") != "eq":
+    total = _mapping_get(hits_block, "total", _MISSING)
+    if not _is_mapping_like(total):
         raise _ElasticSearchResponseError
-    total_value = _exact_nonnegative_int(total.get("value"))
-    hits = hits_block.get("hits")
-    if not isinstance(hits, list) or len(hits) > 1:
+    relation = _mapping_get(total, "relation", _MISSING)
+    if type(relation) is not str or relation != "eq":
+        raise _ElasticSearchResponseError
+    total_value = _exact_nonnegative_int(_mapping_get(total, "value"))
+    hits = _mapping_get(hits_block, "hits", _MISSING)
+    if type(hits) is not list or len(hits) > 1:
         raise _ElasticSearchResponseError
     if (total_value == 0) != (len(hits) == 0):
         raise _ElasticSearchResponseError
@@ -447,7 +569,7 @@ def _validate_count_response(response: object) -> int:
     """Return an exact nonnegative count from a complete shard response."""
     _validate_shards(response, require_success=False)
     response_body = _response_mapping(response)
-    return _exact_nonnegative_int(response_body.get("count"))
+    return _exact_nonnegative_int(_mapping_get(response_body, "count"))
 
 
 def _validate_delete_by_query_response(response: object) -> None:
@@ -459,14 +581,14 @@ def _validate_delete_by_query_response(response: object) -> None:
     successful synchronous outcome.
     """
     response_body = _response_mapping(response)
-    if response_body.get("timed_out") is not False:
+    if _mapping_get(response_body, "timed_out", _MISSING) is not False:
         raise _ElasticSearchResponseError
-    failures = response_body.get("failures")
-    if not isinstance(failures, list) or failures:
+    failures = _mapping_get(response_body, "failures", _MISSING)
+    if type(failures) is not list or failures:
         raise _ElasticSearchResponseError
-    total = _exact_nonnegative_int(response_body.get("total"))
-    deleted = _exact_nonnegative_int(response_body.get("deleted"))
-    conflicts = _exact_nonnegative_int(response_body.get("version_conflicts"))
+    total = _exact_nonnegative_int(_mapping_get(response_body, "total"))
+    deleted = _exact_nonnegative_int(_mapping_get(response_body, "deleted"))
+    conflicts = _exact_nonnegative_int(_mapping_get(response_body, "version_conflicts"))
     if deleted != total or conflicts != 0:
         raise _ElasticSearchResponseError
 
@@ -479,29 +601,30 @@ def _validate_delete_by_query_response(response: object) -> None:
         "throttled_until_millis",
         "slice_id",
     ):
-        if field in response_body:
-            _exact_nonnegative_int(response_body[field])
+        value = _mapping_get(response_body, field, _MISSING)
+        if value is not _MISSING:
+            _exact_nonnegative_int(value)
 
-    if "retries" in response_body:
-        retries = response_body["retries"]
-        if not isinstance(retries, Mapping):
+    retries = _mapping_get(response_body, "retries", _MISSING)
+    if retries is not _MISSING:
+        if not _is_mapping_like(retries):
             raise _ElasticSearchResponseError
-        _exact_nonnegative_int(retries.get("bulk"))
-        _exact_nonnegative_int(retries.get("search"))
+        _exact_nonnegative_int(_mapping_get(retries, "bulk"))
+        _exact_nonnegative_int(_mapping_get(retries, "search"))
 
-    if "requests_per_second" in response_body:
-        rate = response_body["requests_per_second"]
+    rate = _mapping_get(response_body, "requests_per_second", _MISSING)
+    if rate is not _MISSING:
         if (
-            isinstance(rate, bool)
-            or not isinstance(rate, (int, float))
+            type(rate) is bool
+            or type(rate) not in (int, float)
             or not math.isfinite(rate)
             or (rate != -1 and rate <= 0)
         ):
             raise _ElasticSearchResponseError
 
-    if "task" in response_body:
-        task = response_body["task"]
-        if not isinstance(task, str) or not task:
+    task = _mapping_get(response_body, "task", _MISSING)
+    if task is not _MISSING:
+        if type(task) is not str or not task:
             raise _ElasticSearchResponseError
 
 
@@ -634,7 +757,9 @@ def _b64decode(data: str) -> bytes:
     return base64.b64decode(data.encode("ascii"), validate=True)
 
 
-def _decode_queue_hit(hit: object) -> tuple[str, int, int, bytes | None]:
+def _decode_queue_hit(
+    hit: object, *, expected_queue_name: str | None = None
+) -> tuple[str, int, int, bytes | None]:
     """Validate one queue hit without exposing corrupt fields.
 
     A malformed hit identity or response shape raises :class:`QueueError`
@@ -643,27 +768,35 @@ def _decode_queue_hit(hit: object) -> tuple[str, int, int, bytes | None]:
     returns ``None`` for the payload instead, allowing :meth:`pop` to
     quarantine that exact document version and continue to the next record.
     """
-    if not isinstance(hit, Mapping):
+    if not _is_mapping_like(hit):
         raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
 
-    document_id = hit.get("_id")
-    sequence_number = hit.get("_seq_no")
-    primary_term = hit.get("_primary_term")
+    document_id = _mapping_get(hit, "_id", _MISSING)
+    sequence_number = _mapping_get(hit, "_seq_no", _MISSING)
+    primary_term = _mapping_get(hit, "_primary_term", _MISSING)
     if (
-        not isinstance(document_id, str)
+        type(document_id) is not str
         or not document_id
-        or not isinstance(sequence_number, int)
-        or isinstance(sequence_number, bool)
-        or not isinstance(primary_term, int)
-        or isinstance(primary_term, bool)
+        or type(sequence_number) is not int
+        or sequence_number < 0
+        or type(primary_term) is not int
+        or primary_term < 0
     ):
         raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
 
-    source = hit.get("_source")
-    if not isinstance(source, Mapping):
+    source = _mapping_get(hit, "_source", _MISSING)
+    if not _is_mapping_like(source):
         return document_id, sequence_number, primary_term, None
-    item = source.get("item")
-    if not isinstance(item, str):
+    if expected_queue_name is not None:
+        source_queue_name = _mapping_get(source, "queue_name", _MISSING)
+        if source_queue_name is not _MISSING:
+            if (
+                type(source_queue_name) is not str
+                or source_queue_name != expected_queue_name
+            ):
+                raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
+    item = _mapping_get(source, "item", _MISSING)
+    if type(item) is not str:
         return document_id, sequence_number, primary_term, None
     try:
         decoded_item = _b64decode(item)
@@ -744,10 +877,14 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         validate_allow_remote_plaintext(raw_values.get("allow_remote_plaintext"))
         validated: ElasticSearchSettings | None = None
         settings_error: ConfigurationError | None = None
+        policy_error: ConfigurationError | None = None
         try:
             validated = type(self.config).model_validate(raw_values)
-        except ConfigurationError:
-            raise
+        except ConfigurationError as exc:
+            if exc.setting_name == "hosts":
+                policy_error = self._mutated_host_policy_error(raw_values)
+            if policy_error is None:
+                raise
         except ValidationError as exc:
             errors = exc.errors()
             location = errors[0].get("loc", ()) if errors else ()
@@ -757,6 +894,8 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 setting_name=setting_name,
             )
 
+        if policy_error is not None:
+            raise policy_error
         if settings_error is not None:
             # Raise outside the Pydantic handler so mutable input cannot survive in
             # the public error's cause or context graph.
@@ -787,6 +926,55 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             set_index=validated.set_index,
             storage_index=validated.storage_index,
         )
+
+    def _mutated_host_policy_error(
+        self, raw_values: dict[str, Any]
+    ) -> ConfigurationError | None:
+        """Preserve TLS/plaintext policy attribution for mutated ambiguous hosts."""
+        raw_hosts = raw_values.get("hosts")
+        if type(raw_hosts) is not list or any(
+            type(host) is not str for host in raw_hosts
+        ):
+            return None
+        remote_tls = False
+        remote_plaintext = False
+        for host in raw_hosts:
+            try:
+                parsed = urlsplit(host)
+            except ValueError:
+                continue
+            scheme = parsed.scheme.lower()
+            hostname = parsed.hostname
+            if scheme == "https" and not is_loopback_host(hostname):
+                remote_tls = True
+            elif scheme == "http" and not is_loopback_host(hostname):
+                remote_plaintext = True
+        verify_certs = raw_values.get("verify_certs")
+        if (
+            type(verify_certs) is bool
+            and not verify_certs
+            and (
+                remote_tls
+                or raw_values.get("api_key") is not None
+                or raw_values.get("username") is not None
+            )
+        ):
+            return ConfigurationError(
+                "Remote or authenticated Elasticsearch TLS requires verify_certs=True.",
+                setting_name="verify_certs",
+            )
+        has_credential = any(
+            raw_values.get(name) is not None
+            for name in ("api_key", "username", "password")
+        )
+        if remote_plaintext and not has_credential:
+            try:
+                require_remote_plaintext_opt_in(
+                    "Elasticsearch", raw_values.get("allow_remote_plaintext")
+                )
+            except ConfigurationError as error:
+                return error
+        return None
 
     def _active_snapshot(self) -> _ElasticSearchConnectionSnapshot:
         """Return the current snapshot for compatibility diagnostics only."""
@@ -969,7 +1157,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         if snapshot.ca_certs:
                             kwargs["ca_certs"] = snapshot.ca_certs
                     candidate = Elasticsearch(**kwargs)
-                    if not candidate.ping():
+                    if not _coerce_health_bool(candidate.ping()):
                         raise BackendConnectionError(
                             "ElasticSearch health check returned false during connect",
                             backend_type="elasticsearch",
@@ -1176,9 +1364,12 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         expected_mappings: Mapping[str, Any],
     ) -> None:
         """Emit one best-effort warning when an existing index mapping drifted."""
-        get_mapping = getattr(
-            getattr(active_client, "indices", None), "get_mapping", None
-        )
+        try:
+            get_mapping = getattr(
+                getattr(active_client, "indices", None), "get_mapping", None
+            )
+        except Exception:
+            return
         if not callable(get_mapping):
             return
         try:
@@ -1187,13 +1378,17 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             # Mapping inspection is diagnostic only; a cluster that cannot
             # answer it must not turn an idempotent index setup into a failure.
             return
-        properties = _index_mapping_properties(response, index_name)
-        if properties is None:
+        try:
+            properties = _index_mapping_properties(response, index_name)
+            if properties is None:
+                return
+            expected = _mapping_get(expected_mappings, "properties", _MISSING)
+            if not _is_mapping_like(expected):
+                return
+            drifted = _mapping_drift_fields(properties, expected)
+        except Exception:
+            # A hostile or malformed diagnostic response cannot fail startup.
             return
-        expected = expected_mappings.get("properties")
-        if not isinstance(expected, Mapping):
-            return
-        drifted = _mapping_drift_fields(properties, expected)
         if not drifted:
             return
         try:
@@ -1365,11 +1560,16 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     self._connection_snapshot = None
 
                 # Closing a driver may execute user/transport callbacks. It must never
-                # happen under the generation state lock.
+                # happen under the generation state lock. If a partial/legacy mirror
+                # published a generation without a client, retire the legacy client
+                # rather than leaking its transport.
+                closing_client = (
+                    generation.client
+                    if generation is not None and generation.client is not None
+                    else legacy_client
+                )
                 try:
-                    self._discard_candidate(
-                        generation.client if generation is not None else legacy_client
-                    )
+                    self._discard_candidate(closing_client)
                 except BaseException as error:
                     if pending_interrupt is None:
                         pending_interrupt = error
@@ -1391,13 +1591,16 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
     def is_connected(self) -> bool:
         """Check the leased current generation without implicitly connecting."""
-        with self._lease_existing_generation() as generation:
-            if generation is None:
-                return False
-            try:
-                return True if generation.client.ping() else False
-            except Exception:
-                return False
+        try:
+            with self._lease_existing_generation() as generation:
+                if generation is None:
+                    return False
+                try:
+                    return _coerce_health_bool(generation.client.ping())
+                except Exception:
+                    return False
+        except Exception:
+            return False
 
     def ping(self) -> bool:
         """Check ElasticSearch health through one operation lease."""
@@ -1572,7 +1775,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     if not hits:
                         return None
                     document_id, sequence_number, primary_term, item = (
-                        _decode_queue_hit(hits[0])
+                        _decode_queue_hit(hits[0], expected_queue_name=queue_name)
                     )
                     if item is None:
                         quarantines_remaining -= 1
@@ -1592,12 +1795,11 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                             if_seq_no=sequence_number,
                             if_primary_term=primary_term,
                         )
-                        if not _validate_delete_response(
+                        removed = _validate_delete_response(
                             delete_response,
                             expected_index=generation.snapshot.queue_index,
                             expected_id=document_id,
-                        ):
-                            raise _ElasticSearchResponseError
+                        )
                     except (ConflictError, NotFoundError):
                         # Lost the race to another worker. Optimistic locking
                         # via if_seq_no/if_primary_term yields HTTP 409 when
@@ -1610,6 +1812,12 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         raise QueueOutcomeIndeterminateError(
                             _ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop"
                         ) from None
+                    if not removed:
+                        # A well-formed 200 ``not_found`` delete acknowledgement
+                        # proves this call did not remove the hit; retry the
+                        # search exactly like a 404 race.
+                        conflicts_remaining -= 1
+                        continue
                     return item
                 except NotFoundError:
                     return None
@@ -1924,6 +2132,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     index=generation.snapshot.set_index,
                     id=self._set_doc_id(set_name, item),
                 )
+                return _normalize_exists_response(response)
         except TransportError as e:
             raise BackendConnectionError(
                 f"ElasticSearch set contains failed for {set_name!r}: {e}",
@@ -1934,7 +2143,6 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 _ELASTICSEARCH_SET_REQUEST_ERROR,
                 setting_name="operation",
             ) from e
-        return bool(response)
 
     @configuration_error_boundary(
         _ELASTICSEARCH_SET_REQUEST_ERROR,
@@ -2076,25 +2284,40 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 operation=operation,
                 key=key,
             ) from None
-        source = response_body.get("_source")
-        if not isinstance(source, Mapping):
+        source = _mapping_get(response_body, "_source", _MISSING)
+        if not _is_mapping_like(source):
             raise StorageError(
                 f"Corrupt ElasticSearch storage document for key {key!r}: "
                 "missing object _source",
                 operation=operation,
                 key=key,
             )
-        return dict(source)
+        source_type = type(source)
+        try:
+            if source_type is dict or _safe_issubclass(source_type, dict):
+                # Iterating the unbound dict items view reads the underlying
+                # storage directly.  dict.copy() on a subclass dispatches its
+                # overridden __getitem__, and dict(source) can dispatch
+                # keys/__iter__; neither is acceptable on untrusted SDK data.
+                return dict(dict.items(source))  # type: ignore[arg-type]
+            return dict(source)  # type: ignore[arg-type]
+        except Exception:
+            raise StorageError(
+                f"Corrupt ElasticSearch storage document for key {key!r}: "
+                "missing object _source",
+                operation=operation,
+                key=key,
+            ) from None
 
     @staticmethod
     def _storage_expiry(
         source: dict[str, Any], key: str, operation: str
     ) -> datetime | None:
         """Parse an optional expiry, rejecting corrupt persisted schema."""
-        if "expireAt" not in source or source["expireAt"] is None:
+        raw_expiry = _mapping_get(source, "expireAt", _MISSING)
+        if raw_expiry is _MISSING or raw_expiry is None:
             return None
-        raw_expiry = source["expireAt"]
-        if not isinstance(raw_expiry, str):
+        if raw_expiry is _MALFORMED or type(raw_expiry) is not str:
             raise StorageError(
                 f"Corrupt ElasticSearch expiry for key {key!r}: expected ISO string",
                 operation=operation,
@@ -2115,8 +2338,8 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     @staticmethod
     def _storage_data(source: dict[str, Any], key: str) -> bytes:
         """Strictly decode the required Base64 storage payload."""
-        encoded = source.get("data")
-        if not isinstance(encoded, str):
+        encoded = _mapping_get(source, "data", _MISSING)
+        if encoded is _MALFORMED or type(encoded) is not str:
             raise StorageError(
                 f"Corrupt ElasticSearch storage payload for key {key!r}",
                 operation="retrieve",
@@ -2150,8 +2373,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             return False
         try:
             response_body = _response_mapping(response)
-            seq_no = _exact_nonnegative_int(response_body.get("_seq_no"))
-            primary_term = _exact_nonnegative_int(response_body.get("_primary_term"))
+            seq_no = _exact_nonnegative_int(_mapping_get(response_body, "_seq_no"))
+            primary_term = _exact_nonnegative_int(
+                _mapping_get(response_body, "_primary_term")
+            )
         except _ElasticSearchResponseError:
             raise StorageError(
                 _ELASTICSEARCH_STORAGE_DELETE_ERROR,
