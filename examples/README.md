@@ -6,6 +6,20 @@ project enables the extension components globally with Redis as their default
 backend. Individual spiders use `custom_settings` where a different component
 topology is required.
 
+## Summary
+
+This guide is for developers evaluating `scrapy-extension` or configuring its
+backends through a working Scrapy project.
+
+- **What it provides:** a runnable inventory of spiders, per-backend recipes and
+  settings, and demonstrations of the mixin and low-level connection manager.
+- **What to do first:** meet the [prerequisites](#prerequisites), start Redis,
+  then from `examples/` run `uv run --no-sync scrapy list` and
+  `uv run --no-sync scrapy crawl quotes_redis`.
+- **What to watch:** Scrapy settings take precedence over environment overrides,
+  and unsupported backend/component combinations fail at startup with
+  `ConfigurationError`.
+
 ## Prerequisites
 
 - Python 3.11+
@@ -26,7 +40,9 @@ uv run --no-sync scrapy crawl quotes_redis
 > **Local development only:** The Docker commands in this guide bind services
 > to loopback; do not use them on shared, cloud, or production hosts.
 
-## How Configuration Is Split
+## Configuration and capabilities
+
+### How Configuration Is Split
 
 There are two independent configuration paths:
 
@@ -39,7 +55,9 @@ A mixin class attribute does not retarget those Scrapy components. The bundled
 Kafka and RabbitMQ spiders therefore select their queue backend with
 `custom_settings` and keep Redis for distributed deduplication and storage.
 Normal Scrapy construction automatically calls the mixin's idempotent setup
-from `from_crawler()`; do not call `setup_backend()` in a spider `__init__`.
+from `from_crawler()`. An explicit `setup_backend()` call in `__init__` is
+tolerated because `from_crawler()` re-finalizes setup once the crawler is
+attached, but it is unnecessary for Scrapy-managed spiders.
 
 Backend type precedence for components is:
 
@@ -53,7 +71,7 @@ settings, which win over environment variables and model defaults. Thus an
 environment variable does not override a value already present in
 `settings.py`, `custom_settings`, or a `-s` command-line setting.
 
-## Backend Capabilities
+### Backend Capabilities
 
 | Backend | Queue | Set | Storage | Modes |
 |---|---:|---:|---:|---|
@@ -99,7 +117,9 @@ backend, but it does not deduplicate across workers.
 | `quotes_connection_manager` | Low-level manager and capability accessors |
 | `quotes`, `quotes_crawl` | Plain Scrapy scheduler/dupefilter, no extension pipeline |
 
-## Redis (`quotes_redis`)
+## Backend Recipes
+
+### Redis (`quotes_redis`)
 
 ```bash
 uv run --no-sync scrapy crawl quotes_redis
@@ -179,7 +199,7 @@ class QuotesRedisSpider(QuotesParsingMixin, BackendSpiderMixin, scrapy.Spider):
     backend_type = BackendType.REDIS
 ```
 
-## MongoDB (`quotes_mongodb`)
+### MongoDB (`quotes_mongodb`)
 
 ```bash
 docker run -d --name scrapy-mongo -p 127.0.0.1:27017:27017 mongo:7
@@ -212,12 +232,14 @@ SCRAPY_MONGO_MODE = "atlas"
 SCRAPY_MONGO_URI = "mongodb+srv://cluster.example.net"
 ```
 
-Prefer `SCRAPY_MONGO_USERNAME` and `SCRAPY_MONGO_PASSWORD` over embedding
-credentials in the plain-string URI, and never log the full URI. Unauthenticated
-connections to non-loopback endpoints require TLS (`tls_enabled=True`, or Atlas)
-or `SCRAPY_MONGO_ALLOW_REMOTE_PLAINTEXT=True` on a trusted private network.
+Configure credentials with `SCRAPY_MONGO_USERNAME` and
+`SCRAPY_MONGO_PASSWORD`; MongoDB URIs reject userinfo, fragments, and
+authentication/TLS query options. Never log the full URI. Unauthenticated
+connections to non-loopback endpoints require TLS (`tls_enabled=True`, or
+Atlas) or `SCRAPY_MONGO_ALLOW_REMOTE_PLAINTEXT=True` on a trusted private
+network.
 
-## Kafka (`quotes_kafka`)
+### Kafka (`quotes_kafka`)
 
 Kafka is queue-only. The example selects Kafka only for the queue and uses
 Redis for Set and Storage:
@@ -247,7 +269,7 @@ Do not select `priority` or `work_stealing` with Kafka; both strategies are
 rejected because one logical queue fans out to physical topics that the
 consumer cannot isolate safely.
 
-## RabbitMQ (`quotes_rabbitmq`)
+### RabbitMQ (`quotes_rabbitmq`)
 
 RabbitMQ is queue-only. The example uses its queue with Redis Set/Storage:
 
@@ -286,7 +308,7 @@ SCRAPY_RABBITMQ_HA_MODE = "all"
 Publishing uses confirms plus mandatory routing. An unroutable or negatively
 acknowledged publish raises instead of returning success.
 
-## RocketMQ Recipe
+### RocketMQ Recipe
 
 RocketMQ is queue-only and connects to a RocketMQ 5 gRPC proxy, not the legacy
 NameServer protocol port:
@@ -306,7 +328,7 @@ depth-driven backpressure and queue-depth metrics cannot operate. `priority`
 and `work_stealing` are rejected for the same consumer-isolation reason as
 Kafka.
 
-## ElasticSearch (`quotes_elasticsearch`)
+### ElasticSearch (`quotes_elasticsearch`)
 
 ```bash
 docker run -d --name scrapy-elastic -p 127.0.0.1:9200:9200 \
@@ -338,7 +360,7 @@ SCRAPY_ELASTICSEARCH_API_KEY = "api-key"
 Credential-bearing standalone connections over cleartext `http://` fail
 configuration validation. Use HTTPS and certificate verification.
 
-## Programmatic Mixin Configuration (`quotes_programmatic`)
+### Programmatic Mixin Configuration (`quotes_programmatic`)
 
 `backend_settings` configures direct mixin access. It does not replace the
 project's Scheduler/DupeFilter/Pipeline settings.
@@ -373,7 +395,7 @@ finally:
 Do not reuse a namespace between tenants. A Redis database number alone is not
 portable isolation for Cluster deployments.
 
-## Redis Multi-Mode (`quotes_multi_mode`)
+### Redis Multi-Mode (`quotes_multi_mode`)
 
 The example selects Sentinel by default and Cluster when requested. Defaults use
 loopback addresses so the settings pass validation for a local development
@@ -396,7 +418,7 @@ connection, set `SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT=true`; otherwise
 remote plaintext is rejected by validation. Use `cluster_startup_nodes`, not
 `startup_nodes`.
 
-## Low-Level ConnectionManager (`quotes_connection_manager`)
+### Low-Level ConnectionManager (`quotes_connection_manager`)
 
 Each successful registry acquisition owns exactly one release:
 
@@ -424,7 +446,7 @@ The example spider wires its own close signal because it acquires the manager
 directly. The mixin already performs that signal wiring and should not be wired
 again.
 
-## Plain Scrapy Spiders
+### Plain Scrapy Spiders
 
 `quotes` and `quotes_crawl` override the example project's global components:
 
@@ -457,11 +479,16 @@ RocketMQ. Keep a set-capable backend for the default distributed dedup strategy
 and a storage-capable backend for the pipeline, or replace/disable those
 components intentionally.
 
-**`ValidationError` versus `ConfigurationError`**
+### `ValidationError` versus `ConfigurationError`
 
-Pydantic field type, range, enum, and extra-field failures raise
-`ValidationError`. Unknown adapter keys, unsupported component capabilities,
-and cross-field project constraints raise `ConfigurationError`.
+Direct explicit-argument construction raises Pydantic `ValidationError` for
+field type, range, enum, and extra-field failures; scalar-grammar failures on
+float fields (other than Memcached timeouts) and base `Settings` integer fields
+also surface as redacted `ValidationError`. Unknown adapter keys, unsupported
+component capabilities, project cross-field constraints, boolean/backend-integer
+scalar-grammar failures, and malformed environment scalar text raise
+`ConfigurationError`. Component and connection-manager startup rebuilds both
+families as redacted `ConfigurationError`.
 
 ### A renamed Redis deployment starts empty
 

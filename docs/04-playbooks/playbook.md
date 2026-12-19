@@ -10,20 +10,28 @@ the code disagree, the code wins — then fix this document.
 Generated from a full-repo deep read (2026-08-15); file:line citations are
 point-in-time and may drift.
 
+## Decision at a glance
+
+**What to do first:** find your task in the table, start with its linked
+section, and treat the detailed section as the contract. If the code disagrees
+with this playbook, the code wins — then fix the playbook.
+
+| If you need to... | Start with | Then read |
+|---|---|---|
+| Understand the system | [Sixty-second orientation](#sixty-second-orientation) | [Architecture map](#architecture-map), [Configuration system](#configuration-system) |
+| Set up or run tests | [Environment and everyday commands](#environment-and-everyday-commands) | [Testing playbook](#testing-playbook) |
+| Prepare a change for CI | [Quality gates and CI](#quality-gates-and-ci) | [Change workflow](#change-workflow) |
+| Change a backend, strategy, filter, or monitor | [Load-bearing invariants](#load-bearing-invariants) | [How-to recipes](#how-to-recipes) |
+| Review an operational change | [Operational change review](#operational-change-review) | [Backend matrix](#backend-matrix), [Docs map and the insight loop](#docs-map-and-the-insight-loop) |
+| Diagnose a failure | [Troubleshooting and traps](#troubleshooting-and-traps) | [Testing playbook](#testing-playbook) |
+| Cut a release | [How-to recipes](#how-to-recipes) → Release | [runbook release procedure](../05-runbooks/runbook.md#cutting-a-release) |
+
 ## Table of contents
 
-1. [Sixty-second orientation](#sixty-second-orientation)
-2. [Environment and everyday commands](#environment-and-everyday-commands)
-3. [Quality gates and CI](#quality-gates-and-ci)
-4. [Architecture map](#architecture-map)
-5. [Configuration system](#configuration-system)
-6. [Backend matrix](#backend-matrix)
-7. [Load-bearing invariants](#load-bearing-invariants)
-8. [How-to recipes](#how-to-recipes)
-9. [Testing playbook](#testing-playbook)
-10. [Troubleshooting and traps](#troubleshooting-and-traps)
-11. [Docs map and the insight loop](#docs-map-and-the-insight-loop)
-12. [Change workflow](#change-workflow)
+1. **Start here:** [Decision at a glance](#decision-at-a-glance), [Sixty-second orientation](#sixty-second-orientation), [Architecture map](#architecture-map)
+2. **Build and verify:** [Environment and everyday commands](#environment-and-everyday-commands), [Quality gates and CI](#quality-gates-and-ci), [Testing playbook](#testing-playbook), [Change workflow](#change-workflow)
+3. **Reference:** [Configuration system](#configuration-system), [Backend matrix](#backend-matrix), [Load-bearing invariants](#load-bearing-invariants)
+4. **Procedures and operations:** [How-to recipes](#how-to-recipes), [Operational change review](#operational-change-review), [Troubleshooting and traps](#troubleshooting-and-traps), [Docs map and the insight loop](#docs-map-and-the-insight-loop)
 
 ## Sixty-second orientation
 
@@ -97,24 +105,28 @@ a green CI. Inside the unit job the order is:
    mypy relaxation for stub-less 3rd-party clients (redis, kafka, pika,
    pymemcache, rocketmq, pulsar); first-party code stays strictly checked.
 4. `bandit -r src -c pyproject.toml` + `deptry .` (3.11 lane) +
-   `uv audit --locked` (one pinned advisory ignore, `PYSEC-2017-83`, with
-   in-file rationale).
+   `uv audit --locked --ignore "$(uv run --no-sync python tools/check_audit_waiver.py)"`
+   (the waiver checker binds the single `PYSEC-2017-83` exception to its
+   package, affected range, lock range, owner, fixture, and expiry before the
+   audit consumes the returned advisory ID).
 5. Build + verify + smoke-test the package artifacts (3.11 lane): build →
    grep wheel/sdist listings against a forbidden regex (secrets /
    credentials / key material / `docs/08-archive/` must not ship — overlapping
    with, not identical to, the broader `source-exclude` list in
    `pyproject.toml`; keep both consistent) → fresh wheel install of `[all]`,
    asserting every `Backend/Mode/Settings` trio imports.
-6. `pytest -m "not integration" --cov` (3.11 lane) runs in branch mode with
-   the fixed `--randomly-seed=1125147632` coverage order. Coverage.py
-   intentionally has `fail_under = 0`; CI reads `coverage.json` and separately
-   enforces **95% statement coverage** and **91% branch coverage**. The gate
-   cross-multiplies integers (`covered * 100 >= total * floor`), matching
+6. `pytest -m "not integration" --cov` (3.11 lane) runs in branch mode under
+   xdist (`-n auto`) with `--randomly-seed=1125147632`, fixing each worker's
+   order; the single-process seeded order is pinned by the
+   `nightly-serial-determinism` schedule. Coverage.py intentionally has
+   `fail_under = 0`; CI reads `coverage.json` and separately enforces **95%
+   statement coverage** and **91% branch coverage**. The gate cross-multiplies
+   integers (`covered * 100 >= total * floor`), matching
    `tools/evaluate_ci_evidence.py`, so floating-point rounding cannot pass a
    just-below ratio. Reproduce the complete JSON gate locally with:
 
    ```bash
-   uv run --no-sync pytest -m "not integration" --tb=short -q \
+   uv run --no-sync pytest -m "not integration" -n auto --tb=short -q \
      --randomly-seed=1125147632 --cov=scrapy_extension \
      --cov-report=term-missing --cov-report=json:coverage.json
    uv run --no-sync python - <<'PY'
@@ -140,9 +152,10 @@ a green CI. Inside the unit job the order is:
    10 live containerized backends.
 
 Also: `--disable-socket` is in global pytest addopts (unit tests must not open
-sockets); `filterwarnings = ["error::UserWarning", ...]` makes warnings errors
-with only exact-message exemptions; `testpaths = ["tests", "src"]` (files
-under `src/` are collected too). Collection gates match explicit
+sockets); `filterwarnings = ["error::UserWarning", ...]` makes UserWarnings
+errors with exact message/module exemptions (other warning categories keep
+pytest's normal handling unless explicitly configured); `testpaths = ["tests",
+"src"]` (files under `src/` are collected too). Collection gates match explicit
 `@pytest.mark.integration` and `@pytest.mark.benchmark` markers rather than
 directory-name keywords, and test opt-in env flags require exactly `1`. CodeQL
 runs daily on schedule plus push/PR;
@@ -348,8 +361,9 @@ Break any of these and the suite (rightly) falls over:
 9. **Snapshot lifecycle.** `BackendQueue.close()` = stop admission →
    `begin_close` → drain → persist snapshot → `strategy.close()`. Unowned
    snapshot keys are length-prefixed v3; legacy fallback only for unscoped
-   colon-free names; empty-state tombstone written before deleting the v3 key
-   (see `migration-guide.md`). New writes use the v7 manifest-last repository:
+   colon-free names; during a legacy-to-empty migration an empty-state tombstone
+   is written before the v7 empty manifest and retained until legacy cleanup
+   completes (see `migration-guide.md`). New writes use the v7 manifest-last repository:
    immutable chunks under canonical generation/index keys first, then the
    checksum/length/schema/state manifest at the logical key. Reads validate
    chunk geometry, lengths, and assembled digest; unreadable, malformed, or
@@ -378,7 +392,8 @@ Break any of these and the suite (rightly) falls over:
 2. `src/scrapy_extension/settings/<name>.py` — `<Name>Mode` enum +
    `<Name>Settings(RedactedBaseSettings)`; register in
    `_TRUSTED_SETTINGS_CLASSES`; add every validator message to the safe-list;
-   export from `settings/__init__.py`.
+   export through `_LAZY_EXPORTS` and `__all__` in `settings/__init__.py`
+   (plus the `TYPE_CHECKING` re-exports).
 3. Registry + lazy tables: one `BackendDescriptor` in
    `backends/registry.py::_BUNDLED_DESCRIPTORS` (dotted-path strings +
    capability frozenset); plus the **three dicts in each** of the two
@@ -436,8 +451,9 @@ pass via the `monitor=` kwarg or wire in a component's `from_crawler` —
 override only a `NullMonitor`, and thread it into
 `connection_manager.set_monitor()`. Hooks must be side-effect-light; call
 sites swallow hook exceptions by contract. `ScrapyStatsMonitor` emits the
-namespaced stat keys (`queue/depth`, `dupefilter/hit_count`, ...; full list in
-`runbook.md`).
+namespaced stat keys (`queue/depth`, `dupefilter/hit_count`, ...); the full
+hook/stat inventory is the `Monitor` / `ScrapyStatsMonitor` class docstring in
+`monitor/`.
 
 ### Release
 
@@ -540,7 +556,8 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
   `_atomic_protocol_request_seen = request_seen` pin hook identities against
   monkeypatching; pervasive `try: logger...() except BaseException: pass` is
   logging-handler isolation; `del args; del kwargs` in boundaries is
-  traceback hygiene; `py.typed` is empty on purpose; RocketMQ's `frozenset()`
+  traceback hygiene; `py.typed` is a non-empty PEP 561 marker file (a comment
+  only, no runtime content); RocketMQ's `frozenset()`
   in the dep-modules dicts is deliberate.
 
 ## Docs map and the insight loop

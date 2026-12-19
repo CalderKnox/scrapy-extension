@@ -1,6 +1,8 @@
 # Playbooks
 
-Step-by-step how-to guides for recurring tasks and workflows.
+Step-by-step how-to guides for recurring tasks and workflows. Use the
+contents table to open the playbook for your task; production procedures live
+in [05-runbooks/](../05-runbooks/).
 
 ## Contents
 

@@ -8,6 +8,22 @@ Before upgrading a persistent deployment, read the
 [migration guide](../06-guides/user-guides/migration-guide.md). It covers Redis physical-key changes,
 strategy snapshot ownership, and queued-request wire compatibility.
 
+## Decision at a glance
+
+**What to do first:** pick the situation in the left column, then follow the
+quickstart or the linked procedure. In every case, preserve evidence and
+reconcile ambiguous broker outcomes before retrying mutations.
+
+| Situation | Start here | Supporting procedures |
+|---|---|---|
+| Active incident or stuck crawl | [Operator quickstart (five-minute triage)](#operator-quickstart-five-minute-triage) | [Recovery checks](#recovery-checks), [Diagnose a stuck crawl (page on last-pop age)](#diagnose-a-stuck-crawl-page-on-last-pop-age), [Diagnose a `ConfigurationError` at startup](#diagnose-a-configurationerror-at-startup) |
+| New deployment, backend change, or rolling upgrade | [Deployment and maintenance preflight](#deployment-and-maintenance-preflight) | [Timeout ownership](#timeout-ownership), [migration guide](../06-guides/user-guides/migration-guide.md) |
+| Choosing dedup, queue, or storage behavior | [Switch dedup strategy](#switch-dedup-strategy) | [Switch queue semantics](#switch-queue-semantics), [Switch storage strategy](#switch-storage-strategy), [Multi-backend coexistence](#multi-backend-coexistence) |
+| Clearing data or rolling out names | [Safe clearing](#safe-clearing) | [Queue and dupefilter identity rollout](#queue-and-dupefilter-identity-rollout), [Redis namespace rollout](#redis-namespace-rollout), [Ack and durability matrix](#ack-and-durability-matrix) |
+| Diagnosing queue depth, latency, or capacity | [Diagnose a stuck crawl (page on last-pop age)](#diagnose-a-stuck-crawl-page-on-last-pop-age) | [The depth-sampling knob (round-9 U4)](#the-depth-sampling-knob-round-9-u4), [The memory-cap knobs (round-9 U5)](#the-memory-cap-knobs-round-9-u5), [The operability-monitor knobs (round-12 U2)](#the-operability-monitor-knobs-round-12-u2) |
+| Handling malformed or secret-bearing payloads | [Poison payload handling](#poison-payload-handling) | [Secret-bearing payloads](#secret-bearing-payloads) |
+| Cutting or verifying a release | [Cutting a release](#cutting-a-release) | [Verify an artifact's provenance](#verify-an-artifacts-provenance) |
+
 ## Operator quickstart (five-minute triage)
 
 Use this sequence before changing settings or restarting workers. It keeps an
@@ -172,7 +188,7 @@ discovery to plaintext when the Redis data-plane TLS flag is set.
   readable until admitted transactions (including an admitted `clear_storage`)
   drain. A control-flow interruption during that drain is re-raised after every
   distinct client closes; retry disconnect only if a provider error surfaced.
-- **Manager retirement or release backlog interrupted:** `retry_pending_releases()` always releases its per-thread retry claim after an interrupted backlog snapshot, and a direct manager close interrupted while releasing the registry lock records the manager in the repair backlog. Call `retry_pending_releases()` to drain those repaired releases; `clear_registry()` also drains captured pending-release records and resets one-shot warnings.
+- **Manager retirement or release backlog interrupted:** `retry_pending_releases()` always releases its per-thread retry claim after an interrupted backlog snapshot, and a direct manager close interrupted while releasing the registry lock records the manager in the repair backlog. Call `retry_pending_releases()` to drain those repaired releases; `clear_registry()` also drains captured pending-release records and resets one-shot warnings. Retirement and reconnect release cached breaker-wrapped set/storage proxies under the same repair accounting.
 
 ## Timeout ownership
 
@@ -345,6 +361,9 @@ legacy drainers, and then switch all workers to v2. Never mix generations.
 overwritten request remains suppressed by the lifecycle-local dedup shadow
 until the 65,536-entry shadow evicts it or the queue lifecycle ends. Choose
 `reject` or a durable strategy if eviction must leave the request retryable.
+`full_policy="block"` is rejected by `BackendScheduler`; direct pushes on the
+reactor thread degrade to rejection, while worker threads retain true blocking
+semantics.
 
 ### Snapshot ownership
 
@@ -424,7 +443,10 @@ implements bounded `list_storage_keys`. Unsupported backends surface a
 maintenance-unavailable error. The flag is an operator attestation, not a
 distributed lock: the repository's local lease cannot fence another process.
 Collection never falls back to broad clear/key guessing and never touches
-legacy v6/v5/v4 chunk namespaces. Each maintenance delete is confirmed by one
+legacy v6/v5/v4 chunk namespaces. No bundled backend currently implements the
+optional `list_storage_keys()` capability, so this maintenance path requires a
+third-party storage backend or plugin that advertises bounded listing. Each
+maintenance delete is confirmed by one
 read-back: an existing value or unreadable read-back raises a
 maintenance-indeterminate error and is not counted as deleted; a confirmed
 already-absent `False` result is not counted either, and a truthy delete result
@@ -996,11 +1018,13 @@ non-failure.
 DynamoDB gives each candidate a private boto3 Session and publishes the prepared
 Session, Resource, and data-plane-usable Table as one generation. A live
 `connect()` is idempotent; apply endpoint, region, table, or credential-setting
-changes with `disconnect()` / `connect()`. Storage calls, health probes, and the
-entire paginated clear are serialized because boto3 Resources are not
-thread-safe. Disconnect waits for an admitted call or table creation before
-closing the botocore client, so the shutdown budget must cover SDK retries and a
-full clear. This linearizes clear against writes made through the same backend instance.
+changes with `disconnect()` / `connect()`. Data-plane calls use the generation's
+thread-safe low-level client (`resource.meta.client`), table lifecycle remains
+on the Resource under the connect lock, and storage calls, health probes, and
+the entire paginated clear are still serialized by the per-instance operation
+lock. Disconnect waits for an admitted call or table creation before closing
+the botocore client, so the shutdown budget must cover SDK retries and a full
+clear. This linearizes clear against writes made through the same backend instance.
 Every package `store()` generates `_scrapy_revision` with `uuid.uuid4().hex`;
 the required stored grammar is exactly 32 lowercase hexadecimal characters.
 Clear conditions each deletion on the exact observed revision. A same-key
@@ -1166,12 +1190,14 @@ supporting stats below:
 | Stat | What it tells you |
 |---|---|
 | `queue/last_pop_epoch` | Wall-clock Unix epoch of the latest pop attempt. Alert on externally computed age; unlike pop rate, this remains diagnostically useful when events stop. |
+| `queue/pop_attempt_count` (legacy alias: `queue/pop_count`) | Count of pop attempts, including empty polls and backend failures. Both keys increment together while the legacy alias remains supported. |
 | `queue/pop_rate_1m` / `queue/pop_rate_{N}s` | Event-sampled pop attempts/sec over the configured trailing window. Useful while events flow, but may freeze after a complete stall; do not use it alone for stall paging. |
 | `errors/pop` | Backend pop failures and pop deserialization failures reported through `Monitor.on_error`; a non-zero value means the pop path is failing, not that a request was delivered. `on_error` records only operation tags matching the safe tag grammar; credential-shaped or other tags are recorded as `errors/redacted`. |
 | `queue/depth` (sampled, U4) | Depth of a backend that supports `queue_len`. `0` = empty only when a sample was available; Pulsar/RocketMQ do not emit a broker depth. |
 | `dupefilter/hit_count` | Per-duplicate request count (monitor/stats.py). High + rising = dedup actively filtering. |
 | `dupefilter/miss_count` | Per-newly-seen request count (monitor/stats.py). Complement to `hit_count` — rising = novel URLs still arriving. |
 | `dupefilter/filter_full` | Cuckoo filter hit capacity (each occurrence increments). Non-zero = Cuckoo at capacity, degrading to passthrough. |
+| `dupefilter/filter_saturation` | Fill ratio in `[0.0, 1.0]`; rises through 0.9 before `filter_full` fires and is `0.0` for unbounded filters. |
 | `pipeline/storage_skipped` | Items skipped because backend has no `StorageBackend`. Non-zero on a storage-expected backend = misconfigured `SCRAPY_STORAGE_BACKEND_TYPE`. |
 | `scheduler/ack_error` | Ack commit to the queue backend failed (`QueueError` on `ack`). Non-zero on a deferred-ack backend means the broker is rejecting commits; native offset/unacked/visibility semantics may redeliver the message. |
 | `scheduler/nack_error` | Nack to the queue backend failed (`QueueError` on `nack`). The broker's native retry or lease-expiry behavior, if any, determines redelivery. |
@@ -1235,8 +1261,10 @@ request bodies, and scraped items may still contain caller-owned credentials or
 personal data. Require TLS in transit, least-privilege queue/database ACLs, and
 encryption at rest. Where the backend does not provide adequate at-rest
 protection, encrypt the sensitive field in application code before
-enqueue/store. Avoid credentials inside plain MongoDB/other DSN strings because
-caller logging or settings reprs can expose them.
+enqueue/store. Avoid credentials inside DSN strings: bundled URI validators
+reject userinfo and credential-bearing query options, but raw caller strings
+and logs can still expose a malformed or rejected value, so keep credentials in
+dedicated secret fields and never log raw DSNs.
 
 For RocketMQ, set `SCRAPY_ROCKETMQ_TLS_ENABLED=True` whenever access/secret
 credentials are configured; cloud mode requires that combination. Anonymous

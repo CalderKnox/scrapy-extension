@@ -1,8 +1,21 @@
 # Contributing
 
+## Summary
+
 Thanks for contributing to `scrapy-extension`! This guide covers development
 setup, running the tests (unit + integration), lint/coverage/build, and the CI
-wiring.
+wiring. It is written for anyone changing the package, tests, tooling, or
+documentation.
+
+- **What it promises:** reproducible development setup with uv, mock-based unit
+  tests that need no live services, skip-by-default integration suites with an
+  explicit opt-in, local quality/coverage/build commands, and an explanation of
+  the CI wiring.
+- **What to do first:** create the locked environment with
+  `uv sync --locked --group test`, then run `uv run pytest` for the default
+  unit suite. For live backend verification, set `SCRAPY_TEST_INTEGRATION=1`
+  plus the relevant backend variable and follow the
+  [integration instructions](#integration-tests-require-live-backends).
 
 ## Development setup
 
@@ -15,7 +28,7 @@ uv sync --locked --group test  # exact locked runtime + test deps (creates .venv
 
 Python 3.11+ (`requires-python = ">=3.11"`). The CI matrix tests 3.11–3.14.
 
-## Running the tests
+## Testing
 
 ### Unit tests (default — no live services required)
 
@@ -117,7 +130,9 @@ uv run poe test-py311    # one version
 > interpreter-compat, not GIL-free concurrency. See
 > `docs/08-archive/code-review-2026-06-15.md` Round 81.
 
-## Lint, types, and format
+## Quality gates
+
+### Lint, types, and format
 
 ```bash
 uv run poe check         # read-only Ruff format/lint, strict Pyrefly, and Bandit checks
@@ -129,10 +144,10 @@ uv run bandit -r src -c pyproject.toml # security scan first-party code
 uv run poe audit         # deptry: missing/unused/transitive dependency hygiene
 ```
 
-`poe full`, `poe format`, and `poe lint` are compatibility aliases for
-read-only checks. They never rewrite the worktree.
+`poe full` runs `poe check` plus `poe audit`; `poe format` and `poe lint` are
+compatibility aliases for the read-only checks. They never rewrite the worktree.
 
-## Coverage
+### Coverage
 
 ```bash
 uv run pytest --cov=scrapy_extension --cov-report=term-missing
@@ -146,13 +161,15 @@ would not enforce those two contracts separately. The CI JSON gate and
 (`covered * 100 >= total * floor`) so binary floating-point rounding cannot
 promote a ratio just below a floor.
 
-## Build
+### Build
 
 ```bash
 uv build                 # sdist + wheel → dist/
 ```
 
-## CI
+## Continuous integration
+
+### CI pipeline
 
 `.github/workflows/ci.yml` runs the unit suite across Python 3.11–3.14 on every
 push/PR. Every lane syncs the locked environment against its declared Python
@@ -179,11 +196,11 @@ cannot ship in an artifact.
 
 Five sequential gates evaluate the results of those checks:
 
-1. **测试 / Test** — collect the test results.
-2. **验证 / Verify** — check the retained wheel and sdist hashes.
-3. **评估 / Evaluate** — evaluate coverage and benchmark evidence.
-4. **确认 / Confirm** — confirm security and scheduled determinism results.
-5. **验收 / Accept** — automatically accept a successful run.
+1. **1 / Test · test results** — require documentation, the unit matrix, and live integration tests.
+2. **2 / Verify · build evidence** — verify the retained wheel/sdist hashes and evidence.
+3. **3 / Evaluate · quality evidence** — evaluate coverage and benchmark evidence.
+4. **4 / Confirm · policy gates** — confirm evaluation, the security scan, artifact provenance, and scheduled determinism results.
+5. **5 / Accept · automated acceptance** — automatically accept a successful run.
 
 Coverage JSON, benchmark JSON, packages, and build hashes are retained as an
 artifact between gates. A failed required check or gate prevents acceptance.

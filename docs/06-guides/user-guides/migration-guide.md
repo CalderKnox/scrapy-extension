@@ -5,6 +5,22 @@ unreleased line. Treat a backend migration as a maintenance event: stop all old
 and new workers before moving state. Mixed writers can make rollback ambiguous
 and can corrupt FIFO/ack assumptions even when individual records look valid.
 
+## Decision at a glance
+
+**What to do first:** decide whether your change is configuration-only or a
+persisted-state migration. Configuration-only changes need coherent settings and
+a restart; any key, snapshot, wire, or physical-name migration needs a
+stopped-writer window and a tested backup. Never run mixed old and new writers.
+
+| Change area | Data migration required? | Start with |
+|---|---|---|
+| Scalar grammar, secret mutation, pipeline failure policy, Cuckoo/filter APIs, queue strategy contracts, Pulsar/RocketMQ/Kafka/SQS/DynamoDB behavior | No persisted-state or wire migration for the listed changes; update configuration and deploy with coherent settings | [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Secret Setting Mutation](#secret-setting-mutation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Configuration Changes](#configuration-changes) |
+| Redis key layout, connection lifecycle, TLS, or endpoint grammar | Yes for physical key layout (drain or type-preserving copy); connection and policy changes need explicit disconnect/reconnect | [Preflight](#preflight), [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar) |
+| Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
+| Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
+| Storage TTL, DynamoDB revisions, batched close, or clear behavior | No rewrite for normal rows; legacy revisionless/TTL data needs a stopped-writer maintenance pass | [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
+| Mixed collections, ambiguous legacy keys, or rollback | Stop all writers; verify and roll back with old workers only | [Validation and Rollback](#validation-and-rollback), [Preflight](#preflight) |
+
 ## Preflight
 
 1. Inventory every Queue, Set, Storage, and strategy-snapshot key used by each
@@ -162,19 +178,22 @@ is process-local. Stop old workers normally; their tables disappear with the
 process. Successful inserts, the no-false-negative guarantee for those inserts,
 and `FilterFull` behavior are unchanged.
 
-`MemoryMembershipFilter(maxsize=...)` and
-`CuckooMembershipFilter(capacity=..., error_rate=...)` now validate exact
-Python types and raise `TypeError` for booleans or non-matching types
-(`maxsize`: exact `int` or `None`; `capacity`: exact `int`; `error_rate`: exact
-`float`) instead of coercing or accepting bools. Existing valid positional
-calls keep working.
+`MemoryMembershipFilter(maxsize=...)`, `BloomMembershipFilter(capacity=...,
+error_rate=...)`, `CuckooMembershipFilter(capacity=..., error_rate=...)`, and
+`SetMembershipFilter(connection_manager, key)` now validate exact Python types
+and reject booleans, subclasses, or non-matching types (`maxsize`: exact `int`
+or `None`; `capacity`: exact `int`; `error_rate`: exact `float`; `key`: exact
+non-empty `str`; manager: not `None`) instead of coercing. Existing valid
+positional calls keep working.
 
 ## Cuckoo Sizing and Saturation Metrics
 
 Cuckoo fingerprint sizing now rejects non-finite rates and rates that would need
 more than SHA-256's 32-byte digest. Such startup failures are attributed to
 `SCRAPY_DEDUP_CUCKOO_ERROR_RATE`; raise that value to a supported rate rather
-than relying on the former silent digest truncation.
+than relying on the former silent digest truncation. Bloom and Cuckoo both
+enforce a 128 MiB allocation budget; oversized capacity/error-rate pairs fail
+at construction before allocating the table.
 
 The public `capacity` property keeps its historical meaning: physical bucket
 slots. `slot_capacity` is an explicit alias for that physical diagnostic, while
@@ -654,6 +673,15 @@ hook failures as invalid delay/priority and terminates an inherited source
 replacement rather than leaking the hook exception; serialized priority
 conversion failures take the deterministic poison path.
 
+`BackendQueue.push()` also validates the serialized request fields before any
+queue mutation with the same wire contract used on pop: boolean or out-of-range
+priorities, non-boolean `dont_filter`, non-string flags, malformed cookies,
+empty or dunder callback/errback names, and other wire-invalid fields fail
+without enqueueing. Push consumes and removes `delay` and `source` from the
+live `request.meta` and strips them from the serialized envelope, so a retry
+does not re-apply the original delay/routing; code that reads those keys from
+`request.meta` after push will find them absent.
+
 Elasticsearch logical names (queue, set, storage key, and clear prefix) are
 capped at 256 UTF-8 bytes before I/O; shorten longer names or migrate them to a
 new namespace before upgrading. New index creation supplies explicit mappings
@@ -901,7 +929,10 @@ under the selected bundled backend prefix. Correct common legacy spellings:
 | Redis `startup_nodes` | `cluster_startup_nodes` / `SCRAPY_REDIS_CLUSTER_STARTUP_NODES` |
 | Redis `ssl` | `ssl_enabled` / `SCRAPY_REDIS_SSL_ENABLED` |
 | Redis `ssl_cert_reqs` | explicit `ssl_cafile`, `ssl_certfile`, `ssl_keyfile`, `ssl_check_hostname` |
+| MongoDB URI with userinfo, uppercase scheme, auth/TLS query options, or malformed query/database path | exact lowercase `mongodb://` or `mongodb+srv://` scheme, strict seed authorities, and no userinfo, fragments, or auth/TLS query options |
 | RabbitMQ URL userinfo or remote `amqp://` | credential-free `amqps://` URL plus explicit username/password fields |
+| Elasticsearch host with query, fragment, backslash, zero/empty port, or Unicode form | plain `http(s)://` authority with any explicit port nonzero, no userinfo/query/fragment/backslash |
+| SQS/DynamoDB endpoint with empty/zero port or control/Unicode characters | valid HTTP(S) URL with any explicit port nonzero |
 | AWS standalone mode without an endpoint | LocalStack-compatible `endpoint_url`; use cloud mode for the AWS endpoint/credential chain |
 | comma-separated environment value for a list | JSON array, for example `'["https://es1:9200"]'` |
 
@@ -1033,7 +1064,7 @@ incomplete or blank PLAIN/SCRAM credentials, GSSAPI combined with ignored
 PLAIN fields, and blank Confluent keys/secrets all fail before SDK I/O.
 GSSAPI continues to use the ambient Kerberos context. OAUTHBEARER configurations
 must migrate to a supported mechanism or a separately managed client because
-this backend does not expose kafka-python's required token-provider object.
+this backend does not expose kafka-python-ng's required token-provider object.
 Confluent mode also rejects an empty, whitespace-only, or case-insensitive
 `localhost:9092` `bootstrap_servers` value when `confluent_bootstrap_servers`
 is unset.
@@ -1248,10 +1279,14 @@ credential configuration/source selection remain fixed for that connection
 generation; ambient providers may still refresh temporary credentials. Code
 that mutates `DynamoDBSettings` after startup must call `disconnect()` and then
 `connect()` before expecting new values. Every candidate now owns a private
-boto3 Session. Shared backend instances serialize all Resource operations,
-including health checks and the complete paginated clear; budget for one
-in-flight operation per generation. Disconnect drains that call and closes the
-underlying botocore client. Local clear/store ordering is now linearized.
+boto3 Session. Data-plane calls (`put_item`, `get_item`, `delete_item`, `scan`,
+the clear-fence deletes, and the `DescribeTable` health check) run on the
+generation's thread-safe low-level client, while table lifecycle stays on the
+Resource under the connect lock. Shared backend instances still serialize all
+storage operations, including the complete paginated clear, under the
+per-instance operation lock; budget for one in-flight operation per generation.
+Disconnect drains that call and closes the underlying botocore client. Local
+clear/store ordering is now linearized.
 Package stores generate `_scrapy_revision` with `uuid.uuid4().hex`; the required
 stored grammar is exactly 32 lowercase hexadecimal characters. This per-write
 revision fences cross-process same-key replacements from stale clear deletes;

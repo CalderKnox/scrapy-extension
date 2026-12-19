@@ -1,7 +1,8 @@
 # Guides
 
 Task-oriented documentation: guided lessons for newcomers, contributor
-how-tos, and guides for users of the software.
+how-tos, and guides for users of the software. Pick a section from the
+contents table by audience and goal.
 
 ## Contents
 

@@ -1,6 +1,7 @@
 # Runbooks
 
-Operational procedures for building, deploying, and operating the system.
+Operational procedures for building, deploying, and operating the system. Use
+the contents table to start with deployment, monitoring, or incident response.
 
 ## Contents
 

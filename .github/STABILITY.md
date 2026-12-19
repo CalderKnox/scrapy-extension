@@ -1,7 +1,21 @@
 # Stability
 
+## Summary
+
 This document describes the stability tiers of `scrapy-extension`'s public
 surface, so downstream users can decide what is safe to depend on.
+
+- **Who it is for:** downstream operators and third-party plugin authors who
+  build on the package or its backend contracts.
+- **What it promises:** tiers follow Semantic Versioning 2.0.0, including its
+  pre-1.0 rule; Stable surfaces avoid intentional breaking changes in patch
+  releases, Experimental surfaces may change in a minor release with changelog
+  notice, and Internal surfaces carry no compatibility promise.
+- **What to do first:** check the component, strategy, and backend tables below
+  before depending on a symbol, treat Experimental rows as subject to change,
+  and never import Internal helpers directly.
+
+## Stability model
 
 The tiers follow [Semantic Versioning 2.0.0](https://semver.org/), including its
 pre-1.0 rule: a `0.x` minor release may contain a breaking change. For this
@@ -15,6 +29,8 @@ project:
 - **Internal** — `_`-prefixed symbols and unlisted implementation helpers. No
   compatibility promise; do not import them directly.
 
+### Public surface
+
 Public surface is determined by the owning namespace, not only the package
 root. It includes names in `scrapy_extension.__all__`, names exported by a
 subpackage's documented `__all__`, and the fully qualified public symbols
@@ -22,7 +38,9 @@ explicitly listed below (for example
 `scrapy_extension.backends.connectors.resolve_backend_config`). A name's tier
 comes from this document; being exported does not automatically make it Stable.
 
-## Components and tiers
+## Component and strategy tiers
+
+### Components and tiers
 
 | Surface | Tier | Notes |
 |---|---|---|
@@ -42,7 +60,7 @@ comes from this document; being exported does not automatically make it Stable.
 | Root-exported concrete backend, mode, and backend-settings classes | Inherit backend tier | Stable except the Memcached classes, which are Experimental with that backend. |
 | Root-exported membership filters, `DedupeStrategy`, and `build_membership_filter()` | Inherit strategy tier | See the strategy table below. |
 | Established component/backend selection settings | Stable | Includes `SCRAPY_BACKEND_TYPE`, per-component backend type/settings pairs, and dedup/queue/storage strategy selectors. Fresh settings and hooks are listed separately below. |
-| `ConfigurationError.setting_name` / `.setting_value` attributes | Stable | Operators use these for structured config diagnostics; a rename would break downstream log handlers. The sensitive-name redaction heuristic (password/secret/api_key/apikey/token/credential → `***REDACTED***`) is part of the contract. All settings validation entry points (`model_validate`, `model_validate_json`, `model_validate_strings`) and `_secrets_dir` scalar sources share the redacted error boundary. |
+| `ConfigurationError.setting_name` / `.setting_value` attributes | Stable | Operators use these for structured config diagnostics; a rename would break downstream log handlers. The sensitive-name redaction heuristic (password/secret/API-key/token/credential plus related access-key, pass/pwd, header/cookie, and URI/URL fragments → `***REDACTED***`) is part of the contract. All settings validation entry points (`model_validate`, `model_validate_json`, `model_validate_strings`) and `_secrets_dir` scalar sources share the redacted error boundary. |
 | `StorageError(BackendError)` exception | Stable | Round-14 R14-A. Storage ops raise this instead of returning a silent sentinel; `except BackendError` catches every storage-path failure uniformly. `operation` + `key` kwargs are part of the contract. |
 
 ### Strategy tiers
@@ -143,7 +161,9 @@ component is rejected at config time (`ConfigurationError`) — the backend has
 no native set/KV semantics. Pair it with a full backend (Redis, MongoDB,
 ElasticSearch, Memcached, or DynamoDB) for dedup/storage.
 
-## Round-9 hardening (this release)
+## Hardening changes
+
+### Round-9 hardening (this release)
 
 The round-9 arc tightened the contract in three places that operators should
 know about:
@@ -178,7 +198,7 @@ know about:
   prevent silent OOM on long high-cardinality crawls. Explicit
   `maxsize=None` / non-positive `max_held` remain as advanced opt-outs.
 
-## Round-9/14 hardening (breaking)
+### Round-9/14 hardening (breaking)
 
 The round-9c SV3 security cluster + the round-14 R14-A/R14-B/R14-F units
 introduced **breaking** config-time validators. Each item is security- or

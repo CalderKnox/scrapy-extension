@@ -1,6 +1,26 @@
 # Security Policy
 
-## Supported versions
+## Summary
+
+This document is the security contract for `scrapy-extension`. It is written
+for downstream operators, integrators, and security researchers who deploy or
+audit the package.
+
+- **What it promises:** security fixes land on the **latest published pre-1.0
+  release** only, private vulnerability reports receive acknowledged triage
+  targets, and the built-in controls below are enforced in code.
+- **What to do first:** report vulnerabilities privately — do not open a public
+  issue. Use the [GitHub Security Advisory](https://github.com/azwpayne/scrapy-extension/security/advisories/new)
+  or email <paynewu0719@gmail.com> with the affected version, a minimal
+  reproduction, and the impact.
+- **Before relying on a guarantee:** review [Built-in security controls](#built-in-security-controls)
+  (redaction boundaries, transport validation, input validation, JSON-only
+  serialization, and ack safety) and see [`STABILITY.md`](STABILITY.md) for
+  backend maturity tiers.
+
+## Policy and support
+
+### Supported versions
 
 `scrapy-extension` is pre-1.0. Only the **latest published pre-1.0 release**
 receives security fixes; support does not continue on older `0.x` minor or patch
@@ -11,7 +31,7 @@ releases.
 | latest published pre-1.0 release | ✅ |
 | older pre-1.0 releases | ❌ |
 
-## Reporting a vulnerability
+### Reporting a vulnerability
 
 Please report security issues **privately** — do not open a public issue.
 
@@ -23,7 +43,7 @@ Please report security issues **privately** — do not open a public issue.
 Include: the affected version, a minimal reproduction, and the impact. You'll
 receive an acknowledgement and a fix/coordination plan.
 
-## Scope
+### Scope
 
 This policy covers the `scrapy-extension` package itself — its backend
 abstractions, connection management, request/item serialization, and Scrapy
@@ -37,7 +57,7 @@ uses pydantic `SecretStr` for structured secret fields and redacts sensitive
 `ConfigurationError.setting_value` values. Credential-handling bugs in this
 package are in scope.
 
-## Response SLA
+### Response SLA
 
 - **Acknowledgement:** within 3 business days.
 - **Initial assessment + severity:** within 7 business days.
@@ -75,9 +95,10 @@ Exception message construction additionally redacts free-text credential
 shapes: quoted and unquoted `key=value`/`key: value` assignments for sensitive
 names, container-valued sensitive assignments, credential-shaped inline
 Basic/Bearer tokens anywhere in a message, AWS access-key IDs (`AKIA`/`ASIA`
-plus 16 characters), and JWT-shaped tokens. Package-authored fixed diagnostics
-are allowlisted by exact registered text; any interpolated or untrusted
-URL-bearing message is still redacted.
+plus 16 characters), and JWT-shaped tokens. Auth-scheme matching is linear-time
+so long tokens cannot cause quadratic backtracking. Package-authored fixed
+diagnostics are allowlisted by exact registered text; any interpolated or
+untrusted URL-bearing message is still redacted.
 
 Sensitive mapping keys supplied as `bytes` are recognized without invoking
 subclass hooks (exact bytes are decoded as Latin-1 for name classification).
@@ -97,8 +118,11 @@ property is never inspected.
 
 This is defense-in-depth, not a universal no-leak guarantee:
 
-- Plain URI/DSN fields can contain userinfo. In particular, a MongoDB URI is a
-  normal string and its caller/model repr can expose an embedded password.
+- Bundled URI/DSN validators reject userinfo and credential-bearing query
+  options, but caller-owned raw strings can still contain credentials before
+  validation. In particular, a MongoDB URI is a plain `str`, so a malformed or
+  rejected value can remain in caller variables, logs, or pre-validation
+  traceback frames even though the settings model refuses it.
 - A caller-owned `dict`, application log, debugger, broker/client diagnostic,
   or third-party traceback is outside the redaction boundary. Repr-based
   display may mask a wrapped value, but these systems may coerce or serialize
@@ -135,11 +159,14 @@ before any network call. Each guard raises `ConfigurationError` with
 
 ### Input validation
 
-- Queue / set / index names validated against `^[a-zA-Z0-9._:-]+$`
-  (`scrapy_extension.core.types.validate_key_name`; import it from that leaf
-  module — `backends/base.py` does not re-export it). Names must be exact
+- Queue / set / index names validated whole-string against
+  `^[a-zA-Z0-9._:-]+\Z` (a trailing newline is rejected) using
+  `scrapy_extension.core.types.validate_key_name`; import it from that leaf
+  module — `backends/base.py` does not re-export it. Names must be exact
   built-in `str` values; string subclasses are rejected without invoking their
-  protocol methods, and `max_length` uses the real string length.
+  protocol methods, and `max_length` uses the real string length. Memcached
+  caps storage keys at the server-side 250-byte ceiling and Elasticsearch caps
+  logical names at 256 UTF-8 bytes before I/O.
 - Programmatic boolean fields, `Settings.backend_type`, and identity helpers
   require exact built-in types (`bool`, exact `BackendType` or exact registered
   `str`, and exact `str` fields/templates); spoofed `__class__` properties and
@@ -150,7 +177,9 @@ before any network call. Each guard raises `ConfigurationError` with
   redacted error boundary and retain no rejected input or raw JSON documents;
   `_secrets_dir` secret-file values use the same canonical scalar grammar as
   environment and dotenv sources.
-- Topic names (Kafka) validated against a stricter subset.
+- Topic names (Kafka) are validated against the stricter whole-string subset
+  `^[a-zA-Z0-9._-]+\Z`; physical topic resolution additionally enforces
+  Kafka's 1–249 UTF-8 byte limit and excludes `.` and `..`.
 - Injection-shaped names are rejected before use.
 - Queue `pop()` timeout validation and the Redis, MongoDB, and ElasticSearch
   `push()` priority validators use static `ValueError` text
@@ -159,8 +188,16 @@ before any network call. Each guard raises `ConfigurationError` with
   rejected values or invoke hostile numeric subclass methods.
 - Request callbacks/errbacks whose names begin with `__` are rejected during
   push serialization and pop reconstruction before any queue mutation.
+  `BackendQueue.push()` also rejects wire-invalid request fields (boolean or
+  huge priorities, non-boolean `dont_filter`, non-string flags, malformed
+  cookies, and empty callbacks) before enqueueing, matching the pop-side wire
+  contract.
 - Legacy numeric IPv4 lookalikes (including bare `0x` labels) are rejected by
   endpoint validators before DNS or socket interpretation.
+- Scalar and configuration parsers reject hostile numeric bounds without
+  invoking comparison hooks, key validation rejects hostile `max_length` bounds,
+  and serialization boundaries ignore hostile monitor metadata or missing
+  positional arguments.
 
 `BackendQueue` deserialization removes any serialized
 `request.meta["_backend_ack_token"]` value and installs only the authoritative

@@ -4,6 +4,21 @@ This tutorial configures a new Scrapy project to use Redis for scheduling,
 duplicate filtering, and item storage. It assumes Python 3.11+, a Redis server
 on `localhost:6379`, and a project created with `scrapy startproject demo .`.
 
+## What to do first
+
+**Five-minute path:** install the Redis extra and start a loopback Redis, enable
+the scheduler, dupefilter, pipeline, and Redis backend settings with a unique
+namespace, then crawl and verify dedup. Reset development state by choosing a
+new namespace or deleting only that namespace's keys — never flush a shared
+Redis database.
+
+| Goal | Action | Procedure |
+|---|---|---|
+| Prepare dependencies | Install `.[redis]` and start `redis:7-alpine` on `127.0.0.1:6379` | [Install and start Redis](#install-and-start-redis) |
+| Wire the extension into Scrapy | Set the scheduler, dupefilter, pipeline, backend, and namespace settings | [Enable the components](#enable-the-components) |
+| Run the first crawl | Add `QuotesSpider` and run `scrapy crawl quotes` | [Add and run a spider](#add-and-run-a-spider) |
+| Start clean | Delete only `{demo-dev:queue:*}:*`, `demo-dev:set:*`, and `demo-dev:storage:*` (or use a new namespace) | [Add and run a spider](#add-and-run-a-spider) |
+
 ## Install and start Redis
 
 From a source checkout, inside this repository:
