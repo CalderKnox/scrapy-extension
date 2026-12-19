@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tarfile
@@ -52,6 +53,8 @@ def _sdist_requires_dist(sdist_path: Path) -> SpecifierSet:
 def _build_artifacts(out_dir: Path) -> tuple[Path, Path]:
     """Build both release artifacts into an isolated temporary directory."""
     uv_cmd = shutil.which("uv") or str(PROJECT_ROOT / ".venv" / "bin" / "uv")
+    environment = os.environ.copy()
+    environment["UV_CACHE_DIR"] = str(out_dir.parent / "uv-cache")
     result = subprocess.run(
         [
             uv_cmd,
@@ -63,8 +66,10 @@ def _build_artifacts(out_dir: Path) -> tuple[Path, Path]:
             str(out_dir),
         ],
         cwd=PROJECT_ROOT,
+        env=environment,
         capture_output=True,
         text=True,
+        timeout=180,
     )
     assert result.returncode == 0, (
         f"uv build failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
