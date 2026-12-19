@@ -7,13 +7,10 @@ or durable architecture decisions live in the
 
 ## Start here
 
-| Decision | Status |
-| --- | --- |
-| [0001](0001-generation-fenced-delivery.md) | Accepted |
-| [0002](0002-fail-closed-lifecycle-boundaries.md) | Accepted |
+| Decision | Topic | Status |
+| --- | --- | --- |
+| [0001](0001-generation-fenced-delivery.md) | Generation-fenced delivery | Accepted |
+| [0002](0002-fail-closed-lifecycle-boundaries.md) | Fail-closed lifecycle boundaries | Accepted |
 
-## All decisions
-
-- [Generation-fenced delivery](0001-generation-fenced-delivery.md)
-- [Fail-closed lifecycle boundaries](0002-fail-closed-lifecycle-boundaries.md)
-- [Architecture decision records](../../01-adrs/)
+Cross-cutting or durable architecture decisions live in the
+[architecture decision records](../../01-adrs/).

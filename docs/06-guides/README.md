@@ -6,18 +6,16 @@ contents table by audience and goal.
 
 ## Contents
 
-| Section                                  | Purpose                                    |
-| ---------------------------------------- | ------------------------------------------ |
-| [developer-guides/](developer-guides/)   | Environment setup, workflows, conventions  |
-| [tutorials/](tutorials/)                 | Guided, learning-oriented lessons          |
-| [user-guides/](user-guides/)             | Documentation for users of the software    |
+| Section                                  | Purpose                                              |
+| ---------------------------------------- | ---------------------------------------------------- |
+| [developer-guides/](developer-guides/)   | Authoring third-party backends; contributor pointers |
+| [tutorials/](tutorials/)                 | Guided, learning-oriented lessons                    |
+| [user-guides/](user-guides/)             | Documentation for users of the software              |
 
 ## What belongs here
 
 - Learning-oriented tutorials that walk a newcomer to a working result
-- Contributor-facing how-tos: repository tour, conventions, and tooling notes
+- Contributor-facing extension guides such as backend-plugin authoring; repository mechanics stay in
+  [CONTRIBUTING.md](../../.github/CONTRIBUTING.md), and repeatable task procedures live in
+  [04-playbooks/](../04-playbooks/)
 - Task- and outcome-oriented guides for users of the software
-
-For contribution mechanics (branches, commits, PRs) see
-[CONTRIBUTING.md](../../.github/CONTRIBUTING.md). Repeatable task procedures belong
-in [04-playbooks/](../04-playbooks/).

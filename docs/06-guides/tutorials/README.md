@@ -11,5 +11,7 @@ result. Start with the contents table and follow the lesson top to bottom.
 
 ## Related
 
-A tutorial is learning-oriented: follow it top to bottom. Task-oriented
-how-tos belong in [developer-guides/](../developer-guides/).
+A tutorial is learning-oriented: follow it top to bottom. Repeatable task
+procedures belong in [04-playbooks/](../../04-playbooks/), user guidance in
+[../user-guides/](../user-guides/), and contributor extension guides in
+[../developer-guides/](../developer-guides/).

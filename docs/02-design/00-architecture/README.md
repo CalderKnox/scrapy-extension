@@ -10,8 +10,3 @@ below to reach the entry point, then follow the linked tests and decisions.
 | --- | --- |
 | [Executable contracts](current-architecture.md) | Invariant summary, evidence tests, and cross-cutting rules |
 | [September 2026 risk review](../../08-archive/insight/insight-2026-09-24.md) | Historical risk-review context |
-
-## Contents
-
-- [Executable contracts](current-architecture.md)
-- [September 2026 risk review](../../08-archive/insight/insight-2026-09-24.md)

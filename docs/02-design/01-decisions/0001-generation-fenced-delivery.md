@@ -1,4 +1,4 @@
-# Generation-fenced delivery
+# Decision 0001: Generation-fenced delivery
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
