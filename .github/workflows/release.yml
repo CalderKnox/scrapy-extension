@@ -190,6 +190,9 @@ jobs:
       # Read-only: this job verifies attestations, it never mints them.
       attestations: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -225,51 +228,8 @@ jobs:
               --source-ref "$GITHUB_REF" \
               --format json > "attestation-${artifact}.json"
           done
-          python - <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          checksums = {}
-          for line in Path("SHA256SUMS").read_text(encoding="utf-8").splitlines():
-              digest, name = line.split()
-              checksums[name.lstrip("*")] = digest.lower()
-
-
-          def attested_digests(payload):
-              """Collect every subject sha256 the verified statements carry."""
-              found = set()
-              pending = [payload]
-              while pending:
-                  node = pending.pop()
-                  if isinstance(node, dict):
-                      digest = node.get("digest")
-                      if isinstance(digest, dict) and isinstance(
-                          digest.get("sha256"), str
-                      ):
-                          found.add(digest["sha256"].lower())
-                      pending.extend(node.values())
-                  elif isinstance(node, list):
-                      pending.extend(node)
-              return found
-
-
-          failures = []
-          for name, expected in sorted(checksums.items()):
-              payload = json.loads(
-                  Path(f"attestation-{name}.json").read_text(encoding="utf-8")
-              )
-              attested = attested_digests(payload)
-              if expected not in attested:
-                  failures.append(
-                      f"{name}: attested digests {sorted(attested)} do not match "
-                      f"the SHA256SUMS digest {expected}"
-                  )
-              print(f"{name}: attested digest {expected} matches SHA256SUMS")
-          if failures:
-              print("\n".join(failures), file=sys.stderr)
-              sys.exit(1)
-          PY
+          cd "$GITHUB_WORKSPACE"
+          python tools/verify_attested_digests.py dist
           printf '### Verify provenance\n\nAttestations verified for the wheel, the sdist and SHA256SUMS; every attested digest matches the checksum file.\n' >> "$GITHUB_STEP_SUMMARY"
 
   # Only this job may write the release itself, and it runs after the

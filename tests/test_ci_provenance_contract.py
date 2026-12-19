@@ -450,18 +450,17 @@ def test_release_workflow_refuses_a_tag_moved_after_the_build() -> None:
 
 def test_verification_cross_checks_attested_digests_against_the_checksums() -> None:
     """R2/R3: an attestation for different bytes must not pass the gate."""
-    for workflow_name, job_name in (
-        ("ci.yml", "provenance-verify"),
-        ("release.yml", "verify"),
+    for workflow_name, job_name, directory in (
+        ("ci.yml", "provenance-verify", "evidence/dist"),
+        ("release.yml", "verify", "dist"),
     ):
         run = _job_runs(_load(workflow_name)["jobs"][job_name])
         assert "--format json" in run, workflow_name
-        # The expected digest comes from the checksum file the build wrote...
-        assert 'Path("SHA256SUMS").read_text(encoding="utf-8")' in run
-        # ...and the attested digest comes from the verified statement.
-        assert 'digest.get("sha256")' in run
-        assert "if expected not in attested:" in run
-        assert "sys.exit(1)" in run
+        # The shared verifier compares every attested subject digest to
+        # SHA256SUMS and exits non-zero on any mismatch or unreadable file.
+        assert "python tools/verify_attested_digests.py" in run, workflow_name
+        assert directory in run, workflow_name
+        assert 'Path("SHA256SUMS").read_text' not in run, workflow_name
 
 
 def test_no_pypi_publishing_surface_exists_in_the_repository() -> None:
