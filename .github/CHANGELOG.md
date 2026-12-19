@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### At a glance
 
 - **What changed:** This release makes the crawl lifecycle fail closed, tightens
-  transport and configuration validation, moves release artifacts to verified
-  build provenance, and refreshes the supported Python and dependency baseline.
+  transport, mode-scoped topology, and configuration validation, moves release
+  artifacts to verified build provenance, and refreshes the supported Python and
+  dependency baseline.
 - **Who must act:** Operators using Python 3.10, remote plaintext, legacy
   Redis/fan-out queue keys, or third-party backends must review the Breaking
   section and follow the
@@ -31,6 +32,14 @@ crawlers carrying unsafe or incoherent config. Each item is security-motivated
 and was previously a silent footgun, but they ARE behavior breaks — read before
 upgrading.
 
+- **Mode-scoped topology settings now fail closed.** Kafka
+  `cluster_brokers` requires `mode='cluster'` and
+  `confluent_bootstrap_servers` requires `mode='confluent'`; MongoDB
+  `replica_set_members` requires `mode='replica_set'` and `mongos_routers`
+  requires `mode='sharded_cluster'`; Elasticsearch `cloud_id` requires
+  `mode='cloud'`. These inputs were previously accepted and silently ignored
+  by the selected mode. Connection-snapshot revalidation enforces the same
+  rules, so mutating a settings model after construction cannot bypass them.
 - **Platform, dependency, and package compatibility.**
   - **Python 3.10 is no longer supported.** `requires-python` is now `>=3.11`.
     Python 3.10 reached upstream end-of-life on 2026-10-01, and the fixed
@@ -646,6 +655,11 @@ upgrading.
   - Integration test suites for RabbitMQ, Kafka, and RocketMQ (completing
     the sextet) — skip-by-default, gated on `SCRAPY_TEST_*` env vars.
 - **Test and CI infrastructure.**
+  - Shared `tests._package_frames` detection replaces hardcoded source-path
+    traceback checks so redaction assertions remain active from installed wheels
+    and on Windows; packaging tests verify every `source-exclude` pattern against
+    identical CI and release manifest guards; the checked-in audit waiver is
+    tested against the live UTC clock instead of a pinned date.
   - Lazy-import error-message tests for all 5 module-guard backends.
   - CI workflow (`.github/workflows/ci.yml`): unit tests across Python
     3.11–3.14 on every push/PR.
@@ -661,6 +675,22 @@ upgrading.
   - Elasticsearch mappings, queue-name limits, quarantine behavior, and delete
     read-backs are explicit; existing indices are inspected for drift without an
     implicit rewrite.
+  - **Spider lifecycle waits honor `SCRAPY_REACTOR_IO_TIMEOUT`.** Manager
+    connect, construction close, dupefilter close, and final close bounds now
+    read the attached crawler's validated setting instead of always using the
+    5-second default; crawler-less and test-double instances keep the default.
+  - **RocketMQ `topic_prefix` uses the shared settings validator.** Connection
+    snapshot revalidation now enforces the same 1–127 ASCII character contract
+    and static diagnostic as `RocketMQSettings` instead of a drifted local copy.
+  - **Backend teardown helpers are shared.** Bounded cleanup retry, lease-token
+    release, suppressed-cleanup diagnostics, and untrusted-mapping inspection
+    now live in single backend helper modules; strategy and filter defaults are
+    sourced from their owning modules and duplicated validators/formatters were
+    consolidated without changing public module attributes.
+  - **CI evidence and provenance gates share one implementation per rule.**
+    Coverage and benchmark gates invoke `tools/evaluate_ci_evidence.py`, the
+    attested-digest cross-check lives in `tools/verify_attested_digests.py`, and
+    every Python-invoking workflow job pins `actions/setup-python`.
   - **Sensitive-name redaction fragments live in one canonical registry.**
     The three redaction contexts (exception name/text matching, backend
     transport-diagnostic values, settings-validation values) kept independent
@@ -996,6 +1026,10 @@ upgrading.
   - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.
+  - **Mode-scoped topology inputs are rejected before I/O.** Kafka, MongoDB,
+    and Elasticsearch settings and connection snapshots reject topology fields
+    owned by another deployment mode with static redacted diagnostics, closing
+    the Kafka/Mongo/Elasticsearch off-mode configuration gaps.
   - **RabbitMQ reconnect preserves drain control exceptions.** `connect()`
     captures the `KeyboardInterrupt`/`SystemExit` returned by
     `GenerationLeaseGate.drain()` and re-raises it after cleanup, matching the
@@ -1007,6 +1041,14 @@ upgrading.
   - **Single-chunk snapshot restore skips redundant assembly copying.** The
     validated immutable chunk is used directly; multi-chunk snapshots still
     join once.
+  - **Batched storage no longer carries a test-only tail requeue helper.** The
+    diverged `_requeue_tail` path was removed in favor of the live snapshot
+    recovery helper, and storage/monitor docstrings now match lock, flush, and
+    gauge behavior.
+  - **Documentation metadata and pyramid contracts are enforced.** Every active
+    leaf document carries a section-appropriate metadata block, live docs and
+    the changelog use topic-named language instead of review-round identifiers,
+    and repository hygiene tests enforce the metadata contract.
   - **Matching Scrapy breaker apply now promotes env-fallback provenance.**
     A matching explicit policy still keeps the live breaker instance and
     its CLOSED / OPEN / HALF_OPEN state. It now clears the env-fallback
