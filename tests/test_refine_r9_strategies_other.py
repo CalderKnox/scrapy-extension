@@ -126,6 +126,27 @@ def test_throttle_timed_pop_bounds_gate_contention() -> None:
     assert strategy._gate_lock.locked() is False
 
 
+def test_throttle_nonblocking_pop_returns_immediately_when_gate_held() -> None:
+    """timeout=0 must stay non-blocking even while another pop holds the gate."""
+    manager, backend = _manager()
+    strategy = ThrottleQueueStrategy(
+        manager,
+        min_interval=5.0,
+        clock=lambda: 100.0,
+    )
+    assert strategy._gate_lock.acquire(timeout=1.0)
+    try:
+        started = time.monotonic()
+        assert strategy.pop("q", timeout=0.0) is None
+        assert strategy.pop_with_ack("q", timeout=0.0) == (None, None)
+        elapsed = time.monotonic() - started
+    finally:
+        strategy._gate_lock.release()
+
+    assert elapsed < 0.5
+    backend.pop.assert_not_called()
+
+
 def test_throttle_expired_deadline_still_probes_nonblocking() -> None:
     """An already-expired deadline must not skip the backend probe entirely."""
     manager, _backend = _manager()

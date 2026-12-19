@@ -178,8 +178,10 @@ class ThrottleQueueStrategy(QueueStrategy):
                 return 0.0
             return timeout
         if deadline is None:
-            self._gate_lock.acquire()
-            return timeout
+            # timeout=0 is the non-blocking contract: never wait behind
+            # another caller's gate (which may be held across a long backend
+            # blocking pop). Report "no item" immediately instead.
+            return None
         remaining = max(0.0, deadline - time.monotonic())
         if remaining <= 0:
             return None
