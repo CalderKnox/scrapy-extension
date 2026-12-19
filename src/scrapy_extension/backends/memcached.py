@@ -27,6 +27,9 @@ from functools import wraps
 from threading import Condition, Lock
 from typing import Any, ParamSpec, TypeVar
 
+from scrapy_extension.backends._cleanup import (
+    run_bounded_cleanup as _run_bounded_cleanup,
+)
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -106,21 +109,6 @@ _MEMCACHED_CLEAR_STORAGE_CAPABILITY_MESSAGES: frozenset[str] = frozenset(
         _MEMCACHED_CLEAR_STORAGE_DISABLED_MESSAGE,
     }
 )
-_CLEANUP_ATTEMPTS = 3
-
-
-def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
-    """Run one idempotent cleanup action, retrying bounded control interrupts."""
-    pending: BaseException | None = None
-    for _ in range(_CLEANUP_ATTEMPTS):
-        try:
-            action()
-        except BaseException as error:
-            if pending is None:
-                pending = error
-        else:
-            return pending
-    return pending
 
 
 def _memcached_connect_reentry_boundary(

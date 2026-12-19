@@ -15,11 +15,17 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from scrapy_extension.backends._cleanup import (
+    release_lease_token as _release_lease_token,
+)
+from scrapy_extension.backends._cleanup import (
+    run_bounded_cleanup as _run_bounded_cleanup,
+)
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -134,7 +140,6 @@ _MONGODB_QUEUE_POP_ERROR = "MongoDB queue pop failed."
 _MONGODB_QUEUE_LENGTH_ERROR = "MongoDB queue length read failed."
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
-_CLEANUP_ATTEMPTS = 3
 _QUEUE_COUNT_LIMIT = 100000
 _MISSING = object()
 _MALFORMED = object()
@@ -206,37 +211,6 @@ def _deleted_one_result(result: object) -> bool | None:
     if type(deleted_count) is not int or deleted_count not in (0, 1):
         return None
     return deleted_count == 1
-
-
-def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
-    """Run one idempotent cleanup action, retrying bounded control interrupts."""
-    pending: BaseException | None = None
-    for _ in range(_CLEANUP_ATTEMPTS):
-        try:
-            action()
-        except BaseException as error:
-            if pending is None:
-                pending = error
-        else:
-            return pending
-    return pending
-
-
-def _release_lease_token(
-    condition: threading.Condition,
-    tokens: set[object],
-    token: object,
-) -> None:
-    """Discard one lease token idempotently and wake teardown waiters."""
-
-    def release() -> None:
-        with condition:
-            tokens.discard(token)
-            condition.notify_all()
-
-    pending = _run_bounded_cleanup(release)
-    if pending is not None:
-        raise pending
 
 
 # MongoDB's ``number`` query alias excludes booleans. Decimal128 bounds retain

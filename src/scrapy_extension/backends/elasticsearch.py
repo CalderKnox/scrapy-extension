@@ -10,7 +10,7 @@ import logging
 import math
 import threading
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -18,6 +18,12 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from scrapy_extension.backends._cleanup import (
+    release_lease_token as _release_lease_token,
+)
+from scrapy_extension.backends._cleanup import (
+    run_bounded_cleanup as _run_bounded_cleanup,
+)
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -123,7 +129,6 @@ _ELASTICSEARCH_QUEUE_POISON_QUARANTINE_LIMIT = 32
 # Reject oversize logical names before I/O with a static diagnostic instead of
 # accepting writes that later become invisible or unqueryable.
 _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES = 256
-_CLEANUP_ATTEMPTS = 3
 _MISSING = object()
 _MALFORMED = object()
 
@@ -203,37 +208,6 @@ def _normalize_exists_response(response: object) -> bool:
     raise BackendConnectionError(
         _ELASTICSEARCH_SET_CONTAINS_ERROR, backend_type="elasticsearch"
     )
-
-
-def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
-    """Run one idempotent cleanup action, retrying bounded control interrupts."""
-    pending: BaseException | None = None
-    for _ in range(_CLEANUP_ATTEMPTS):
-        try:
-            action()
-        except BaseException as error:
-            if pending is None:
-                pending = error
-        else:
-            return pending
-    return pending
-
-
-def _release_lease_token(
-    condition: threading.Condition,
-    tokens: set[object],
-    token: object,
-) -> None:
-    """Discard one lease token idempotently and wake teardown waiters."""
-
-    def release() -> None:
-        with condition:
-            tokens.discard(token)
-            condition.notify_all()
-
-    pending = _run_bounded_cleanup(release)
-    if pending is not None:
-        raise pending
 
 
 def _logical_name_field_mapping() -> dict[str, Any]:

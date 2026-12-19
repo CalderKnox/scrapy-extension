@@ -17,12 +17,18 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from scrapy_extension.backends._cleanup import (
+    release_lease_token as _release_lease_token,
+)
+from scrapy_extension.backends._cleanup import (
+    run_bounded_cleanup as _run_bounded_cleanup,
+)
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
 from scrapy_extension.backends._redaction import _redact
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
@@ -154,7 +160,6 @@ _REDIS_OPERATION_ERRORS = (
     TypeError,
     ValueError,
 )
-_CLEANUP_ATTEMPTS = 3
 
 
 def _is_falsey_exact_builtin(value: object) -> bool:
@@ -179,37 +184,6 @@ def _is_falsey_exact_builtin(value: object) -> bool:
     ):
         return len(cast(Any, value)) == 0
     return False
-
-
-def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
-    """Run one idempotent cleanup action, retrying bounded control interrupts."""
-    pending: BaseException | None = None
-    for _ in range(_CLEANUP_ATTEMPTS):
-        try:
-            action()
-        except BaseException as error:
-            if pending is None:
-                pending = error
-        else:
-            return pending
-    return pending
-
-
-def _release_lease_token(
-    condition: threading.Condition,
-    tokens: set[object],
-    token: object,
-) -> None:
-    """Discard one lease token idempotently and wake teardown waiters."""
-
-    def release() -> None:
-        with condition:
-            tokens.discard(token)
-            condition.notify_all()
-
-    pending = _run_bounded_cleanup(release)
-    if pending is not None:
-        raise pending
 
 
 _POP_LUA = """

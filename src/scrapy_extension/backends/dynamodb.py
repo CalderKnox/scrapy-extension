@@ -25,13 +25,16 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import wraps
 from typing import Any
 
+from scrapy_extension.backends._cleanup import (
+    run_bounded_cleanup as _run_bounded_cleanup,
+)
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -150,21 +153,6 @@ _DYNAMODB_SAFE_STORAGE_MESSAGES: frozenset[str] = frozenset(
 )
 _MISSING = object()
 _DDB_USABLE_TABLE_STATUSES = frozenset({"ACTIVE", "UPDATING"})
-_CLEANUP_ATTEMPTS = 3
-
-
-def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
-    """Run one idempotent cleanup action, retrying bounded control interrupts."""
-    pending: BaseException | None = None
-    for _ in range(_CLEANUP_ATTEMPTS):
-        try:
-            action()
-        except BaseException as error:
-            if pending is None:
-                pending = error
-        else:
-            return pending
-    return pending
 
 
 def _dynamodb_connect_reentry_boundary(
