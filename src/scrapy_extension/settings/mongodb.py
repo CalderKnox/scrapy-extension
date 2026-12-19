@@ -283,6 +283,17 @@ _LOCAL_PLAINTEXT_BLOCKED_TOPOLOGY_OPTIONS: frozenset[str] = frozenset(
 )
 
 
+def _mongodb_database_characters_are_valid(value: str) -> bool:
+    """Return whether a database name uses the shared safe character grammar."""
+    return not (
+        any(
+            character.isspace() or unicodedata.category(character).startswith("C")
+            for character in value
+        )
+        or any(character in value for character in '.\\/$"')
+    )
+
+
 @configuration_error_boundary(
     _MONGODB_CONFIGURATION_ERROR,
     _MONGODB_CONFIGURATION_FIELD_NAMES,
@@ -355,11 +366,7 @@ def _validate_mongodb_uri(value: object) -> str:
         # database names at ``.`` and would otherwise accept a backslash that
         # the explicit setting rejects, and the wire limit is 63 UTF-8 bytes.
         if (
-            any(character in decoded_database for character in '.\\/ "$')
-            or any(
-                unicodedata.category(character).startswith("C")
-                for character in decoded_database
-            )
+            not _mongodb_database_characters_are_valid(decoded_database)
             or len(decoded_database.encode("utf-8")) > _MONGODB_MAX_DATABASE_NAME_BYTES
         ):
             raise ConfigurationError("MongoDB URI is malformed.", setting_name="uri")
@@ -420,10 +427,7 @@ def _validate_mongodb_database(value: object) -> str:
             "MongoDB 'database' name must be a non-empty string of at most 63 UTF-8 bytes.",
             setting_name="database",
         )
-    if any(
-        character.isspace() or unicodedata.category(character).startswith("C")
-        for character in value
-    ) or any(character in value for character in '.\\/$"'):
+    if not _mongodb_database_characters_are_valid(value):
         raise ConfigurationError(
             "MongoDB 'database' name contains unsupported characters.",
             setting_name="database",

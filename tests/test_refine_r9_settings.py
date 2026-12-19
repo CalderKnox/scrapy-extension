@@ -58,6 +58,8 @@ def _assert_marker_absent(error: BaseException, marker: str) -> None:
         "mongodb://localhost:27017/..",
         "mongodb://localhost:27017/db%FF",
         "mongodb://localhost:27017/" + "a" * 64,
+        "mongodb://localhost:27017/bad%20name",
+        "mongodb://localhost:27017/bad%C2%A0name",
     ],
 )
 def test_mongodb_uri_database_path_matches_dedicated_database_grammar(uri: str) -> None:
@@ -71,6 +73,11 @@ def test_mongodb_uri_database_path_matches_dedicated_database_grammar(uri: str) 
 def test_mongodb_uri_database_path_keeps_valid_utf8_under_byte_limit() -> None:
     uri = "mongodb://localhost:27017/caf%C3%A9_db"
     assert MongoDBSettings(uri=uri).uri == uri
+
+
+def test_mongodb_direct_database_rejects_unicode_whitespace() -> None:
+    with pytest.raises(ConfigurationError):
+        MongoDBSettings(database="bad\u00a0name")
 
 
 @pytest.mark.parametrize(
