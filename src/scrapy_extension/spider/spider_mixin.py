@@ -2376,6 +2376,16 @@ class BackendSpiderMixin(Spider):
                     queue_name,
                     construction.previous_claim,
                 )
+                if candidate is not None:
+                    attached_dupefilter = getattr(candidate, "dupefilter", None)
+                    if (
+                        attached_dupefilter is not None
+                        and self._dupefilter is attached_dupefilter
+                    ):
+                        # The failed candidate owns the filter from attachment
+                        # onward; its cleanup closes it. Do not leave the mixin
+                        # pointing at a closed/owned filter on the next getter.
+                        self._dupefilter = None
             if candidate is not None:
                 self._retain_orphan_candidate("scheduler", candidate)
                 try:

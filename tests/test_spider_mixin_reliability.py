@@ -1113,6 +1113,33 @@ def test_close_backend_async_success_clears_scheduler_owned_dupefilter(mocker) -
     assert spider._connection_manager is None
 
 
+def test_get_scheduler_failure_clears_attached_dupefilter_reference(mocker) -> None:
+    spider = _spider_with_manager(mocker)
+    manager = spider._connection_manager
+    assert manager is not None
+    dupefilter = mocker.MagicMock(name="dupefilter")
+    spider._dupefilter = dupefilter
+    candidate = mocker.MagicMock(name="candidate-scheduler")
+    candidate.connection_manager = manager
+    candidate._snapshot_connection_manager = None
+    candidate.close.return_value = None
+    mocker.patch(
+        "scrapy_extension.schedule.scheduler.BackendScheduler.from_settings",
+        return_value=candidate,
+    )
+    mocker.patch(
+        "scrapy_extension.schedule.scheduler.BackendScheduler._resolve_monitor_for_spider",
+        side_effect=RuntimeError("monitor resolution failed"),
+    )
+
+    with pytest.raises(RuntimeError, match="monitor resolution failed"):
+        spider.get_scheduler()
+
+    assert spider._scheduler is None
+    assert spider._dupefilter is None
+    candidate.close.assert_called_once_with("mixin-scheduler-factory-failed")
+
+
 def test_get_queue_failed_cleanup_adopts_queue_lease_without_snapshot(mocker) -> None:
     spider = _spider_with_manager(mocker)
     manager = spider._connection_manager
