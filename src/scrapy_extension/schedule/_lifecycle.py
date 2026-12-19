@@ -11,13 +11,10 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from twisted.internet.defer import Deferred
 from twisted.python.failure import Failure as TwistedFailure
-
-if TYPE_CHECKING:
-    from twisted.internet.defer import Deferred
 
 
 @dataclass(frozen=True)

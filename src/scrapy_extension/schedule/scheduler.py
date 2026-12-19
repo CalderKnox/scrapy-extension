@@ -82,7 +82,6 @@ if TYPE_CHECKING:
     from scrapy.http import Response
     from scrapy.settings import Settings
     from scrapy.statscollectors import StatsCollector
-    from twisted.internet.defer import Deferred
     from twisted.python.failure import Failure
 
     from scrapy_extension.queue.strategies.base import QueueStrategy
@@ -111,12 +110,6 @@ from scrapy_extension.schedule._lifecycle import (
     _DeferredLifecycleResult as _DeferredLifecycleResult,
 )
 from scrapy_extension.schedule._lifecycle import (
-    _lifecycle_operation as _lifecycle_operation,
-)
-from scrapy_extension.schedule._lifecycle import (
-    _LifecycleContinuation as _LifecycleContinuation,
-)
-from scrapy_extension.schedule._lifecycle import (
     _ResponseSignalReceiver as _ResponseSignalReceiver,
 )
 from scrapy_extension.schedule._lifecycle import (
@@ -124,9 +117,6 @@ from scrapy_extension.schedule._lifecycle import (
 )
 from scrapy_extension.schedule._lifecycle import (
     _SignalLease as _SignalLease,
-)
-from scrapy_extension.schedule._lifecycle import (
-    _SignalReceiver as _SignalReceiver,
 )
 from scrapy_extension.schedule._lifecycle import (
     _SpiderErrorSignalReceiver as _SpiderErrorSignalReceiver,
