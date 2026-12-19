@@ -101,6 +101,9 @@ class _QueueComponentConfig:
     ) -> _QueueComponentConfig:
         """Capture the strategy selector and validate the ring-buffer policy."""
         from scrapy_extension.queue.strategies.factory import QueueStrategyType
+        from scrapy_extension.queue.strategies.ring_buffer import (
+            DEFAULT_RING_BUFFER_FULL_POLICY,
+        )
 
         strategy_value = settings.get(
             "SCRAPY_QUEUE_STRATEGY",
@@ -108,7 +111,7 @@ class _QueueComponentConfig:
         )
         ring_buffer_full_policy = settings.get(
             "SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY",
-            "reject",
+            DEFAULT_RING_BUFFER_FULL_POLICY,
         )
         if type(ring_buffer_full_policy) is not str or (
             ring_buffer_full_policy not in _RING_BUFFER_FULL_POLICIES
@@ -235,11 +238,24 @@ class _QueueComponentConfig:
     def with_strategy_settings(self, settings: Settings) -> _QueueComponentConfig:
         """Parse strategy construction settings after the ack-concurrency gate."""
         from scrapy_extension.queue.strategies.factory import QueueStrategyType
-        from scrapy_extension.queue.strategies.priority import MAX_PRIORITY_LEVELS
+        from scrapy_extension.queue.strategies.priority import (
+            DEFAULT_PRIORITY_LEVELS,
+            MAX_PRIORITY_LEVELS,
+        )
+        from scrapy_extension.queue.strategies.ring_buffer import (
+            DEFAULT_RING_BUFFER_CAPACITY,
+        )
         from scrapy_extension.queue.strategies.throttle import (
             THROTTLE_MAX_MIN_INTERVAL_S,
         )
-        from scrapy_extension.queue.strategies.time_wheel import MAX_WHEEL_SIZE
+        from scrapy_extension.queue.strategies.time_wheel import (
+            DEFAULT_TICKS_PER_SECOND,
+            DEFAULT_WHEEL_SIZE,
+            MAX_WHEEL_SIZE,
+        )
+        from scrapy_extension.queue.strategies.work_stealing import (
+            DEFAULT_STEAL_TIMEOUT,
+        )
 
         strategy_value = self.strategy_value
         valid_strategy_values = tuple(member.value for member in QueueStrategyType)
@@ -274,30 +290,35 @@ class _QueueComponentConfig:
             else None
         )
         priority_levels = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_PRIORITY_LEVELS", 3),
+            settings.get("SCRAPY_QUEUE_PRIORITY_LEVELS", DEFAULT_PRIORITY_LEVELS),
             "SCRAPY_QUEUE_PRIORITY_LEVELS",
             minimum=1,
             maximum=MAX_PRIORITY_LEVELS,
         )
         wheel_size = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_TIME_WHEEL_SIZE", 60),
+            settings.get("SCRAPY_QUEUE_TIME_WHEEL_SIZE", DEFAULT_WHEEL_SIZE),
             "SCRAPY_QUEUE_TIME_WHEEL_SIZE",
             minimum=1,
             maximum=MAX_WHEEL_SIZE,
         )
         ticks_per_second = parse_float_setting(
-            settings.get("SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND", 1.0),
+            settings.get(
+                "SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND",
+                DEFAULT_TICKS_PER_SECOND,
+            ),
             "SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND",
             minimum=0.0,
             minimum_exclusive=True,
         )
         steal_timeout = parse_float_setting(
-            settings.get("SCRAPY_QUEUE_STEAL_TIMEOUT", 0.05),
+            settings.get("SCRAPY_QUEUE_STEAL_TIMEOUT", DEFAULT_STEAL_TIMEOUT),
             "SCRAPY_QUEUE_STEAL_TIMEOUT",
             minimum=0.0,
         )
         capacity = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_RING_BUFFER_CAPACITY", 1024),
+            settings.get(
+                "SCRAPY_QUEUE_RING_BUFFER_CAPACITY", DEFAULT_RING_BUFFER_CAPACITY
+            ),
             "SCRAPY_QUEUE_RING_BUFFER_CAPACITY",
             minimum=1,
         )

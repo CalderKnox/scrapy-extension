@@ -13,6 +13,9 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.exceptions import ConfigurationError
+from scrapy_extension.queue.strategies._names import (
+    CURRENT_FANOUT_NAME_GENERATION,
+)
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     _safe_class_name,
@@ -20,12 +23,26 @@ from scrapy_extension.queue.strategies.base import (
 )
 from scrapy_extension.queue.strategies.delay import DelayQueueStrategy
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy
-from scrapy_extension.queue.strategies.priority import PriorityQueueStrategy
-from scrapy_extension.queue.strategies.ring_buffer import RingBufferQueueStrategy
+from scrapy_extension.queue.strategies.priority import (
+    DEFAULT_PRIORITY_LEVELS,
+    PriorityQueueStrategy,
+)
+from scrapy_extension.queue.strategies.ring_buffer import (
+    DEFAULT_RING_BUFFER_CAPACITY,
+    DEFAULT_RING_BUFFER_FULL_POLICY,
+    RingBufferQueueStrategy,
+)
 from scrapy_extension.queue.strategies.round_robin import RoundRobinQueueStrategy
 from scrapy_extension.queue.strategies.throttle import ThrottleQueueStrategy
-from scrapy_extension.queue.strategies.time_wheel import TimeWheelQueueStrategy
-from scrapy_extension.queue.strategies.work_stealing import WorkStealingQueueStrategy
+from scrapy_extension.queue.strategies.time_wheel import (
+    DEFAULT_TICKS_PER_SECOND,
+    DEFAULT_WHEEL_SIZE,
+    TimeWheelQueueStrategy,
+)
+from scrapy_extension.queue.strategies.work_stealing import (
+    DEFAULT_STEAL_TIMEOUT,
+    WorkStealingQueueStrategy,
+)
 
 if TYPE_CHECKING:
     from scrapy_extension.backends.connectors import ConnectionManager
@@ -97,15 +114,15 @@ def build_queue_strategy(
     default_delay: float = 0.0,
     min_interval: float = 0.0,
     max_held: int | None = None,
-    priority_levels: int = 3,
-    wheel_size: int = 60,
-    ticks_per_second: float = 1.0,
+    priority_levels: int = DEFAULT_PRIORITY_LEVELS,
+    wheel_size: int = DEFAULT_WHEEL_SIZE,
+    ticks_per_second: float = DEFAULT_TICKS_PER_SECOND,
     worker_id: str | None = None,
     peer_ids: tuple[str, ...] = (),
-    steal_timeout: float = 0.05,
-    capacity: int = 1024,
-    full_policy: str = "reject",
-    name_generation: str = "v2",
+    steal_timeout: float = DEFAULT_STEAL_TIMEOUT,
+    capacity: int = DEFAULT_RING_BUFFER_CAPACITY,
+    full_policy: str = DEFAULT_RING_BUFFER_FULL_POLICY,
+    name_generation: str = CURRENT_FANOUT_NAME_GENERATION,
 ) -> QueueStrategy:
     """Build the queue strategy for ``strategy_type``.
 
