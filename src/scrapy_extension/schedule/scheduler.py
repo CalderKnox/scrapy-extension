@@ -39,7 +39,15 @@ from scrapy_extension.exceptions import (
     QueueError,
     SerializationError,
 )
-from scrapy_extension.queue.queue import BACKEND_ACK_TOKEN_META_KEY, BackendQueue
+from scrapy_extension.monitor import (
+    DEFAULT_BACKPRESSURE_THRESHOLD,
+    DEFAULT_POP_RATE_WINDOW_S,
+)
+from scrapy_extension.queue.queue import (
+    BACKEND_ACK_TOKEN_META_KEY,
+    DEFAULT_QUEUE_MAX_ITEM_BYTES,
+    BackendQueue,
+)
 from scrapy_extension.queue.snapshot import (
     DEFAULT_SNAPSHOT_CHUNK_BYTES,
     DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -62,6 +70,7 @@ from scrapy_extension.utils.identity import (
 )
 from scrapy_extension.utils.reactor import (
     DEFAULT_REACTOR_IO_TIMEOUT_S,
+    _submit_thread_with,
     bounded_deferred,
     defer_to_thread_ordered,
     reactor_is_running,
@@ -138,13 +147,7 @@ def _submit_thread(
     Returning an already-failed Deferred lets the surrounding lifecycle chain
     perform its normal rollback and leaves a later close/open attempt retryable.
     """
-    try:
-        return deferToThread(function, *args, **kwargs)
-    except BaseException as exc:
-        failed: Deferred[Any] = Deferred()
-        failed._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
-        failed.errback(exc)
-        return failed
+    return _submit_thread_with(deferToThread, function, *args, **kwargs)
 
 
 def _emit_diagnostic(method: Any, message: str, *args: Any) -> None:
@@ -746,10 +749,10 @@ class BackendScheduler:
         *,
         backpressure_pause_at: int | None = None,
         backpressure_resume_at: int | None = None,
-        queue_depth_sample_every: int = 100,
-        queue_max_item_bytes: int = 1_048_576,
-        monitor_backpressure_threshold: int = 1_000,
-        monitor_pop_rate_window_s: float = 60.0,
+        queue_depth_sample_every: int = BackendQueue.DEFAULT_DEPTH_SAMPLE_EVERY,
+        queue_max_item_bytes: int = DEFAULT_QUEUE_MAX_ITEM_BYTES,
+        monitor_backpressure_threshold: int = DEFAULT_BACKPRESSURE_THRESHOLD,
+        monitor_pop_rate_window_s: float = DEFAULT_POP_RATE_WINDOW_S,
         queue_snapshot_owner: str | None = None,
         queue_snapshot_max_bytes: int = DEFAULT_SNAPSHOT_MAX_BYTES,
         queue_snapshot_chunk_bytes: int = DEFAULT_SNAPSHOT_CHUNK_BYTES,

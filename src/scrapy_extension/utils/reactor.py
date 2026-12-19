@@ -62,6 +62,26 @@ _BASE_EXCEPTION_ARGS: Any = BaseException.__dict__["args"]
 _UNSET = object()
 
 
+def _submit_thread_with(
+    submit: Callable[..., Deferred[Any]],
+    function: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Deferred[Any]:
+    """Return a settled Deferred when thread submission is rejected synchronously.
+
+    ``submit`` is supplied by the caller so each component keeps its module-level
+    thread-submission seam.
+    """
+    try:
+        return submit(function, *args, **kwargs)
+    except BaseException as exc:
+        failed: Deferred[Any] = Deferred()
+        failed._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
+        failed.errback(exc)
+        return failed
+
+
 def _has_custom_exception_new(error_type: type[BaseException]) -> bool:
     """Return whether an exception class defines a non-builtin ``__new__``.
 

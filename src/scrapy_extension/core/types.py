@@ -25,6 +25,26 @@ __all__ = [
     "validate_key_name",
 ]
 
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+
+
+def _safe_class_name(cls: object) -> str:
+    """Return a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _safe_type_name(value: object) -> str:
+    """Return the type name of ``value`` without hostile metaclass dispatch."""
+    try:
+        value_type = type(value)
+    except BaseException:
+        return "object"
+    return _safe_class_name(value_type)
+
 
 class BackendType(str, Enum):
     """Supported backend types for distributed crawling.

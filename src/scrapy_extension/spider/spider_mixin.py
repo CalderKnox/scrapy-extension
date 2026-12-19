@@ -22,7 +22,11 @@ from twisted.python.failure import Failure as TwistedFailure
 
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import ConfigurationError
-from scrapy_extension.monitor import NullMonitor
+from scrapy_extension.monitor import (
+    DEFAULT_BACKPRESSURE_THRESHOLD,
+    DEFAULT_POP_RATE_WINDOW_S,
+    NullMonitor,
+)
 from scrapy_extension.schedule._dupefilter_compat import (
     _backend_dupefilter_lifecycle,
 )
@@ -44,6 +48,7 @@ from scrapy_extension.utils.identity import (
 )
 from scrapy_extension.utils.reactor import (
     DEFAULT_REACTOR_IO_TIMEOUT_S,
+    _submit_thread_with,
     bounded_deferred,
     defer_to_thread_ordered,
     reactor_is_running,
@@ -56,13 +61,7 @@ def _submit_thread(
     function: Callable[..., Any], *args: Any, **kwargs: Any
 ) -> Deferred[Any]:
     """Submit lifecycle work as a settled Deferred even when the adapter rejects it."""
-    try:
-        return deferToThread(function, *args, **kwargs)
-    except BaseException as exc:
-        failed: Deferred[Any] = Deferred()
-        failed._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
-        failed.errback(exc)
-        return failed
+    return _submit_thread_with(deferToThread, function, *args, **kwargs)
 
 
 def _emit_diagnostic(method: Any, message: str, *args: Any) -> None:
@@ -1243,12 +1242,18 @@ class BackendSpiderMixin(Spider):
 
         settings = self._crawler_settings() or {}
         backpressure_threshold = parse_int_setting(
-            settings.get("SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD", 1_000),
+            settings.get(
+                "SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD",
+                DEFAULT_BACKPRESSURE_THRESHOLD,
+            ),
             "SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD",
             minimum=0,
         )
         pop_rate_window_s = parse_float_setting(
-            settings.get("SCRAPY_MONITOR_POP_RATE_WINDOW_S", 60.0),
+            settings.get(
+                "SCRAPY_MONITOR_POP_RATE_WINDOW_S",
+                DEFAULT_POP_RATE_WINDOW_S,
+            ),
             "SCRAPY_MONITOR_POP_RATE_WINDOW_S",
             minimum=0.0,
             minimum_exclusive=True,

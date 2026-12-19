@@ -12,25 +12,8 @@ __all__ = ["FilterFull", "MembershipFilter"]
 
 from abc import ABC, abstractmethod
 
-_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
-
-
-def _safe_class_name(cls: object) -> str:
-    """Return a class name without dispatching hostile metaclass hooks."""
-    try:
-        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
-    except BaseException:
-        return "object"
-    return name if type(name) is str else "object"
-
-
-def _safe_type_name(value: object) -> str:
-    """Return the type name of ``value`` without hostile metaclass dispatch."""
-    try:
-        value_type = type(value)
-    except BaseException:
-        return "object"
-    return _safe_class_name(value_type)
+from scrapy_extension.core.types import _safe_class_name as _safe_class_name
+from scrapy_extension.core.types import _safe_type_name
 
 
 class FilterFull(RuntimeError):

@@ -22,6 +22,10 @@ from typing import TYPE_CHECKING, Any, cast
 from scrapy.http import FormRequest, JsonRequest, Request, XmlRpcRequest
 
 from scrapy_extension.backends.base import JSONSerializer, QueueBackend
+from scrapy_extension.core.types import (
+    _safe_class_name,
+    _safe_type_name,
+)
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
     QueueError,
@@ -154,23 +158,6 @@ class _CloseOwnerToken:
                 return False
             frame = frame.f_back
         return False
-
-
-_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
-
-
-def _safe_class_name(cls: object) -> str:
-    """Return a class name without dispatching hostile metaclass hooks."""
-    try:
-        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
-    except BaseException:
-        return "object"
-    return name if type(name) is str else "object"
-
-
-def _safe_type_name(value: object) -> str:
-    """Return the type name of ``value`` without hostile metaclass dispatch."""
-    return _safe_class_name(type(value))
 
 
 def _invalid_routing_value_description(value: object) -> str:

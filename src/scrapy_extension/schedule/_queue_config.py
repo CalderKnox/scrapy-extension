@@ -13,6 +13,14 @@ from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
     ConfigurationError,
 )
+from scrapy_extension.monitor import (
+    DEFAULT_BACKPRESSURE_THRESHOLD,
+    DEFAULT_POP_RATE_WINDOW_S,
+)
+from scrapy_extension.queue.queue import (
+    DEFAULT_QUEUE_MAX_ITEM_BYTES,
+    BackendQueue,
+)
 from scrapy_extension.queue.snapshot import (
     DEFAULT_SNAPSHOT_CHUNK_BYTES,
     DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -396,22 +404,34 @@ class _QueueComponentConfig:
                 setting_value=resume_raw,
             )
         queue_depth_sample_every = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_DEPTH_SAMPLE_EVERY", 100),
+            settings.get(
+                "SCRAPY_QUEUE_DEPTH_SAMPLE_EVERY",
+                BackendQueue.DEFAULT_DEPTH_SAMPLE_EVERY,
+            ),
             "SCRAPY_QUEUE_DEPTH_SAMPLE_EVERY",
             minimum=1,
         )
         queue_max_item_bytes = parse_int_setting(
-            settings.get("SCRAPY_QUEUE_MAX_ITEM_BYTES", 1_048_576),
+            settings.get(
+                "SCRAPY_QUEUE_MAX_ITEM_BYTES",
+                DEFAULT_QUEUE_MAX_ITEM_BYTES,
+            ),
             "SCRAPY_QUEUE_MAX_ITEM_BYTES",
             minimum=1,
         )
         monitor_backpressure_threshold = parse_int_setting(
-            settings.get("SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD", 1_000),
+            settings.get(
+                "SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD",
+                DEFAULT_BACKPRESSURE_THRESHOLD,
+            ),
             "SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD",
             minimum=0,
         )
         monitor_pop_rate_window_s = parse_float_setting(
-            settings.get("SCRAPY_MONITOR_POP_RATE_WINDOW_S", 60.0),
+            settings.get(
+                "SCRAPY_MONITOR_POP_RATE_WINDOW_S",
+                DEFAULT_POP_RATE_WINDOW_S,
+            ),
             "SCRAPY_MONITOR_POP_RATE_WINDOW_S",
             minimum=0.0,
             minimum_exclusive=True,

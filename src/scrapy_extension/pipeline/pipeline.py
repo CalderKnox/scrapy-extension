@@ -19,6 +19,8 @@ from twisted.internet.threads import deferToThread
 from twisted.python.failure import Failure as TwistedFailure
 
 from scrapy_extension.backends.base import JSONSerializer
+from scrapy_extension.core.types import _safe_class_name as _safe_class_name
+from scrapy_extension.core.types import _safe_type_name
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -45,6 +47,7 @@ from scrapy_extension.utils.policy import DEFAULT_PIPELINE_MAX_STORAGE_ERRORS
 from scrapy_extension.utils.reactor import (
     DEFAULT_REACTOR_IO_TIMEOUT_S,
     MAX_REACTOR_IO_TIMEOUT_S,
+    _submit_thread_with,
     bounded_deferred,
     defer_to_thread_ordered,
     reactor_is_running,
@@ -67,13 +70,7 @@ def _submit_thread(
     function: Callable[..., Any], *args: Any, **kwargs: Any
 ) -> Deferred[Any]:
     """Return a settled Deferred when thread submission is rejected synchronously."""
-    try:
-        return deferToThread(function, *args, **kwargs)
-    except BaseException as exc:
-        failed: Deferred[Any] = Deferred()
-        failed._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
-        failed.errback(exc)
-        return failed
+    return _submit_thread_with(deferToThread, function, *args, **kwargs)
 
 
 _P = ParamSpec("_P")
@@ -98,26 +95,6 @@ _PIPELINE_SERIALIZATION_FAILURE_MESSAGE = "Failed to serialize item."
 _PIPELINE_SERIALIZATION_MONITOR_FAILURE = "Pipeline item serialization failed."
 _PIPELINE_CLOSE_FAILURE_MESSAGE = "Pipeline storage close failed."
 _BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE = "Batched storage flush failed."
-
-_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
-
-
-def _safe_class_name(cls: object) -> str:
-    """Return a class name without dispatching hostile metaclass hooks."""
-    try:
-        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
-    except BaseException:
-        return "object"
-    return name if type(name) is str else "object"
-
-
-def _safe_type_name(value: object) -> str:
-    """Return the type name of ``value`` without hostile metaclass dispatch."""
-    try:
-        value_type = type(value)
-    except BaseException:
-        return "object"
-    return _safe_class_name(value_type)
 
 
 class _PipelineStorageFailureThresholdExceeded(Exception):

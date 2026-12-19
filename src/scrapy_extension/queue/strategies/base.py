@@ -20,32 +20,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from scrapy_extension.core.types import normalize_pop_timeout
+from scrapy_extension.core.types import _safe_class_name as _safe_class_name
+from scrapy_extension.core.types import (
+    _safe_type_name,
+    normalize_pop_timeout,
+)
 from scrapy_extension.exceptions import QueueError
 
 if TYPE_CHECKING:
     from scrapy_extension.backends.base import QueueBackend
     from scrapy_extension.backends.connectors import ConnectionManager
-
-_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
-
-
-def _safe_class_name(cls: object) -> str:
-    """Return a class name without dispatching hostile metaclass hooks."""
-    try:
-        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
-    except BaseException:
-        return "object"
-    return name if type(name) is str else "object"
-
-
-def _safe_type_name(value: object) -> str:
-    """Return the type name of ``value`` without hostile metaclass dispatch."""
-    try:
-        value_type = type(value)
-    except BaseException:
-        return "object"
-    return _safe_class_name(value_type)
 
 
 def _safe_value_repr(value: object) -> str:

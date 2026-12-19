@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from scrapy.http import Request
 
+import scrapy_extension.core.types as core_types_module
 import scrapy_extension.dupefilter.dupefilter as dupefilter_module
 import scrapy_extension.dupefilter.filters.base as filter_base_module
 from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
@@ -82,7 +83,7 @@ def test_safe_type_name_handles_interrupted_type_lookup(
     def fail_type(_value: object) -> type:
         raise KeyboardInterrupt("type lookup interrupted")
 
-    monkeypatch.setattr(filter_base_module, "type", fail_type, raising=False)
+    monkeypatch.setattr(core_types_module, "type", fail_type, raising=False)
     assert filter_base_module._safe_type_name(object()) == "object"
 
 

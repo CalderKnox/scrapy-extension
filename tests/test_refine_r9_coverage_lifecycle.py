@@ -11,6 +11,7 @@ from scrapy.http import Request
 from twisted.internet.defer import Deferred
 from twisted.python.failure import Failure as TwistedFailure
 
+import scrapy_extension.core.types as core_types_module
 import scrapy_extension.pipeline.pipeline as pipeline_module
 import scrapy_extension.schedule.scheduler as scheduler_module
 import scrapy_extension.utils.reactor as reactor_module
@@ -215,7 +216,7 @@ def test_safe_name_helpers_fall_back_for_hostile_inputs(
             del value
             raise RuntimeError("type dispatch unavailable")
 
-    monkeypatch.setattr(pipeline_module, "type", _UnavailableType(), raising=False)
+    monkeypatch.setattr(core_types_module, "type", _UnavailableType(), raising=False)
     assert pipeline_module._safe_type_name(object()) == "object"
 
 

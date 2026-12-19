@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import scrapy_extension.core.types as core_types_module
 import scrapy_extension.queue.strategies.base as base_module
 import scrapy_extension.queue.strategies.delay as delay_module
 import scrapy_extension.queue.strategies.priority as priority_module
@@ -95,7 +96,7 @@ def test_safe_type_name_falls_back_when_type_lookup_fails(
     def exploding_type(_value: object) -> type:
         raise RuntimeError("hostile type dispatch")
 
-    monkeypatch.setattr(base_module, "type", exploding_type, raising=False)
+    monkeypatch.setattr(core_types_module, "type", exploding_type, raising=False)
     assert _safe_type_name("value") == "object"
 
 
