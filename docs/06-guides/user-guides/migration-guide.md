@@ -315,10 +315,11 @@ platform wait primitive.
 Unauthenticated connections to a non-loopback endpoint now fail at settings
 validation unless an operator explicitly accepts the trusted-network risk.
 Direct standalone loopback defaults (`localhost` and literal loopback IP
-addresses) remain unchanged; Redis Sentinel/Cluster discovery modes require the
-plaintext opt-in even when their configured seeds are loopback. Set the
-matching environment variable to exact boolean `true` only when the network
-boundary is intentionally private and controlled:
+addresses, including the deprecated primary-only `master_slave` alias) remain
+unchanged; Redis Sentinel/Cluster discovery modes require the plaintext opt-in
+even when their configured seeds are loopback. Set the matching environment
+variable to exact boolean `true` only when the network boundary is
+intentionally private and controlled:
 
 | Backend | Explicit acknowledgement setting | Plaintext condition |
 |---|---|---|

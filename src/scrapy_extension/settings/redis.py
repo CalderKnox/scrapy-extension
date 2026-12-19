@@ -313,11 +313,13 @@ def _redis_transport_is_provably_loopback(settings: RedisSettings) -> bool:
 
     Sentinel and Cluster discovery can resolve non-loopback masters/shards, so
     loopback seed addresses alone do not prove every eventual connection stays
-    local; only a direct standalone literal-loopback host does.
+    local; only a direct standalone (or its primary-only ``master_slave``
+    alias) literal-loopback host does.
     """
-    return settings.mode is RedisMode.STANDALONE and is_redis_loopback_host(
-        settings.host
-    )
+    return settings.mode in (
+        RedisMode.STANDALONE,
+        RedisMode.MASTER_SLAVE,
+    ) and is_redis_loopback_host(settings.host)
 
 
 class RedisSettings(RedactedBaseSettings):

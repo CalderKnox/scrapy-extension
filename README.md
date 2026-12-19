@@ -777,7 +777,8 @@ path excludes Redis Sentinel/Cluster and MongoDB replica-set/sharded/Atlas
 modes, even when a discovery seed is loopback. For Redis discovery modes the
 anonymous-plaintext exemption is excluded too: `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True`
 is required even when every configured Sentinel or Cluster seed is loopback.
-Remote authenticated Redis and MongoDB connections require verified TLS;
+The deprecated primary-only `master_slave` alias is a direct connection mode
+and keeps the standalone loopback behavior. Remote authenticated Redis and MongoDB connections require verified TLS;
 `ALLOW_REMOTE_PLAINTEXT` authorizes only remote anonymous plaintext on an
 explicitly trusted network and never weakens credential transport requirements.
 

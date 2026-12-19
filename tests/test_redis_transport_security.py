@@ -76,6 +76,13 @@ def test_lookalike_localhost_is_remote_for_authenticated_redis() -> None:
     assert "lookalike-redis-secret" not in str(exc_info.value)
 
 
+def test_deprecated_master_slave_loopback_keeps_local_plaintext_path() -> None:
+    """The primary-only master_slave alias is direct, not discovery-based."""
+    settings = RedisSettings(mode=RedisMode.MASTER_SLAVE, host="localhost")
+
+    assert settings.ssl_enabled is False
+
+
 @pytest.mark.parametrize(
     "settings_kwargs",
     [
