@@ -87,6 +87,12 @@ upgrading.
     literal-loopback standalone Redis and MongoDB development connections. Remote
     authenticated Redis and MongoDB connections require verified TLS; the remote
     plaintext override never weakens credential transport requirements.
+  - **Redis discovery-mode loopback seeds no longer exempt anonymous
+    plaintext.** Sentinel and Cluster can resolve non-loopback masters/shards,
+    so loopback seed addresses now require
+    `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` (or TLS) for anonymous plaintext,
+    matching the discovery-nonlocality rule already used for authenticated
+    connections; direct standalone loopback Redis is unchanged.
   - **Remote TLS verification can no longer be disabled anonymously.** Redis
     requires hostname checks, Elasticsearch requires certificate verification,
     and Pulsar requires certificate and hostname verification for non-loopback
@@ -883,6 +889,20 @@ upgrading.
     release-evidence gate requiring at least one successful `push`-event CI
     run and no completed non-successful CI run from any event for the tagged
     commit.
+  - **Ruff now targets Python 3.11 and stdlib syntax is modernized.** The lint
+    target matches `requires-python = ">=3.11"`; UP017 (`datetime.UTC`), UP035
+    (alphabetized `collections.abc` imports), and I001 import ordering are
+    applied across `src`, `tests`, `tools`, and `conftest.py`. UP042 (`StrEnum`)
+    stays explicitly ignored because changing `str()`/`format()` behavior for
+    public enums needs its own compatibility change. Redundant casts and
+    boolean coercions flagged by pyrefly were removed, leaving only intentional
+    hostile-return safety and untyped third-party import warnings.
+  - **Documentation pyramids were tightened.** The CHANGELOG's historical
+    Round 8/8d/9/10 narratives moved to
+    [changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md),
+    redundant Summary/Reference layers were removed from reference documents,
+    and stale type-checker, Python-matrix, release-evidence, security-guard,
+    and Elasticsearch/batched-storage claims were aligned with runtime.
   - The architecture index and [Decision 0002](../docs/02-design/01-decisions/0002-fail-closed-lifecycle-boundaries.md)
     define fail-closed ownership, settlement, redaction, and snapshot invariants;
     regression tests are linked from the decision.
@@ -944,6 +964,29 @@ upgrading.
   - Malformed queue envelopes, snapshot manifests, backend replies, priorities,
     TTLs, and serialized requests take deterministic poison/error paths rather
     than retrying indefinitely or deleting unverified state.
+  - **A failed scheduler construction no longer leaves a stale dupefilter
+    reference.** When `BackendSpiderMixin.get_scheduler()` fails after attaching
+    the mixin's dupefilter to the candidate, the candidate owns teardown and the
+    mixin clears its reference so the next `get_dupefilter()` cannot return a
+    closed/owned filter.
+  - **Throttled non-blocking pops stay non-blocking.** `ThrottleQueueStrategy`
+    (`pop`/`pop_with_ack` with `timeout=0`) returns no item immediately when
+    another thread holds the rate gate, instead of blocking behind that
+    caller's long backend pop.
+  - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
+    asynchronous exception landing after `append()` but before a flag
+    assignment can no longer leave `capacity + 1` items after rollback.
+  - **RabbitMQ reconnect preserves drain control exceptions.** `connect()`
+    captures the `KeyboardInterrupt`/`SystemExit` returned by
+    `GenerationLeaseGate.drain()` and re-raises it after cleanup, matching the
+    other drain callsites.
+  - **Connection retry telemetry only reports performed retries.**
+    `on_retry` is emitted after the deadline check and backoff interrupt check,
+    so deadline-truncated or interrupted connects no longer report attempts
+    that never started.
+  - **Single-chunk snapshot restore skips redundant assembly copying.** The
+    validated immutable chunk is used directly; multi-chunk snapshots still
+    join once.
   - **Matching Scrapy breaker apply now promotes env-fallback provenance.**
     A matching explicit policy still keeps the live breaker instance and
     its CLOSED / OPEN / HALF_OPEN state. It now clears the env-fallback
@@ -1073,6 +1116,10 @@ upgrading.
     already allocated (previously leaked one pool per retry under network
     instability).
 - **Configuration bounds, validation, and connection diagnostics.**
+  - **MongoDB URI database paths share the direct database character grammar.**
+    Percent-encoded whitespace such as `%20` or Unicode `%C2%A0` is rejected by
+    the URI validator just like the dedicated `database` field, through one
+    shared predicate.
   - **P0-3: Connect-failure messages report attempts made, not the configured
     maximum.** When the reactor IO deadline or a concurrent retirement truncated
     the retry loop, the error claimed all configured attempts ran while the
@@ -1128,6 +1175,10 @@ upgrading.
     logging, and serialization can expose the underlying SDK credential by
     design; this is a documentation correction with no runtime behavior change.
 - **Broker and datastore correctness.**
+  - **Elasticsearch delete-by-query response validation accepts huge integers.**
+    `requests_per_second` now checks `math.isfinite` only for floats, so a
+    huge JSON integer can no longer raise a raw `OverflowError` past the
+    sanitized response-error boundary.
   - **Elasticsearch pop retries a DELETE 404 the same way it retries 409.**
     Concurrent CAS losers commonly see 404 after the winner deleted the
     hit; three losses still return `None` instead of a hard `QueueError`.
@@ -1204,6 +1255,19 @@ upgrading.
     `RecursionError`, keeping deep-input behavior identical on Python 3.11
     (C-scanner recursion limit) and 3.12+. Python 3.12+ `PurePath` decoding
     now reads `_tail_cached` without dispatching hostile path hooks.
+  - **Audit-waiver validation is stricter and timezone-independent.**
+    Advisory IDs and `@owner` handles use anchored grammars, package names use
+    PEP 503 canonicalization for lock/fixture lookup, missing lock package names
+    raise `WaiverPolicyError`, the exactly-one-waiver invariant lives in
+    `validate_waivers()`, and expiry uses UTC.
+  - **Packaging excludes and manifest guards mirror `.gitignore`.** Generated
+    build outputs, editor/OS artifacts, and local tool state (for example
+    `build/`, `dist/`, `.idea/`, `.history/`, `MANIFEST`, `*.spec`, translation
+    catalogs, and `$RECYCLE.BIN`) are excluded from sdist/wheel sources and
+    rejected by both CI and release manifest guards.
+  - **The artifact floor test isolates uv's cache and bounds its runtime.**
+    `tests/test_scrapy_version_safety.py` gives `uv build` a temporary
+    `UV_CACHE_DIR` and a timeout instead of depending on a writable home cache.
   - **P1-5: `JSONSerializer.deserialize` decodes in a single pass.** The
     marker decode (bytes/datetime/date tags, escaped dicts, legacy
     `__b64__`) previously re-walked the fully-built value tree after
