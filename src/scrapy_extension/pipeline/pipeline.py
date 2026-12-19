@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import cached_property, wraps
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
 from itemadapter import ItemAdapter, is_item
 from twisted.internet.defer import Deferred, succeed
@@ -98,6 +98,26 @@ _PIPELINE_SERIALIZATION_FAILURE_MESSAGE = "Failed to serialize item."
 _PIPELINE_SERIALIZATION_MONITOR_FAILURE = "Pipeline item serialization failed."
 _PIPELINE_CLOSE_FAILURE_MESSAGE = "Pipeline storage close failed."
 _BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE = "Batched storage flush failed."
+
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+
+
+def _safe_class_name(cls: object) -> str:
+    """Return a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _safe_type_name(value: object) -> str:
+    """Return the type name of ``value`` without hostile metaclass dispatch."""
+    try:
+        value_type = type(value)
+    except BaseException:
+        return "object"
+    return _safe_class_name(value_type)
 
 
 class _PipelineStorageFailureThresholdExceeded(Exception):
@@ -228,7 +248,11 @@ class BackendPipeline:
                 operation moved to Twisted's thread pool. The underlying operation
                 remains ordered until its worker returns if this budget expires.
         """
-        _validate_key_name(key_prefix, "key_prefix")
+        try:
+            _validate_key_name(key_prefix, "key_prefix")
+        except BaseException:
+            key_prefix = ""
+            raise
         self.connection_manager = connection_manager
         self.key_prefix = key_prefix
         self.ttl = ttl
@@ -326,6 +350,7 @@ class BackendPipeline:
                     logger.error,
                     "Failed to release pipeline manager after strategy setup failure",
                 )
+            key_prefix = ""
             raise strategy_setup_failure
 
     @property
@@ -375,9 +400,10 @@ class BackendPipeline:
             backend_type=backend_type,
             settings=backend_settings,
         )
-        manager_lease = ConnectionManager._adopt_latest_legacy_lease(manager)
+        manager_lease: ConnectionManagerLease | None = None
         factory_failure: BaseException | None = None
         try:
+            manager_lease = ConnectionManager._adopt_latest_legacy_lease(manager)
             storage_strategy_name = settings.get(
                 "SCRAPY_STORAGE_STRATEGY", "passthrough"
             )
@@ -486,19 +512,28 @@ class BackendPipeline:
             )
             key_prefix = settings.get("SCRAPY_PIPELINE_KEY_PREFIX", "items")
             if type(key_prefix) is not str:
+                key_prefix = ""
                 raise ConfigurationError(
                     "SCRAPY_PIPELINE_KEY_PREFIX must be a string.",
                     setting_name="SCRAPY_PIPELINE_KEY_PREFIX",
                     setting_value=None,
                 )
+            key_prefix_invalid = False
             try:
                 _validate_key_name(key_prefix, "SCRAPY_PIPELINE_KEY_PREFIX")
-            except ValueError as exc:
-                raise ConfigurationError(
-                    str(exc),
+            except ValueError:
+                key_prefix_invalid = True
+            if key_prefix_invalid:
+                invalid_prefix = key_prefix
+                key_prefix = ""
+                config_error = ConfigurationError(
+                    "Invalid SCRAPY_PIPELINE_KEY_PREFIX. Only alphanumeric, "
+                    "dots, underscores, hyphens, and colons allowed.",
                     setting_name="SCRAPY_PIPELINE_KEY_PREFIX",
-                    setting_value=key_prefix,
-                ) from None
+                    setting_value=invalid_prefix,
+                )
+                invalid_prefix = ""
+                raise config_error
             # The constructor rolls back a strategy-attachment failure for
             # direct callers.  The factory remains the owner of its acquire until
             # construction succeeds, so it must temporarily lend ownership here
@@ -521,6 +556,10 @@ class BackendPipeline:
             # acquire.  This prevents a logging handler from receiving the raw
             # factory exception graph through sys.exc_info().
             factory_failure = exc
+            key_prefix = ""
+            storage_strategy_name = ""
+            raw_age = None
+            raw_max_pending = None
 
         assert factory_failure is not None
         release_failed = False
@@ -914,6 +953,8 @@ class BackendPipeline:
         # FIFO deadlock). Provider callbacks run outside ``_lifecycle_lock``.
         public_result: Deferred[None] = Deferred()
         submission_failed = False
+        close_started = False
+        close_binding_rejected = False
         resolved_spider: Spider | None = None
 
         def release_rejected_close() -> None:
@@ -928,8 +969,11 @@ class BackendPipeline:
                     self._store_condition.notify_all()
                 self._async_tail = succeed(None)
 
-        def start_close(_ignored: Any) -> Deferred[None]:
-            nonlocal submission_failed
+        def start_close(_ignored: Any) -> Any:
+            nonlocal submission_failed, close_started
+            if close_started or close_binding_rejected:
+                return _ignored
+            close_started = True
 
             def run_reserved_close() -> None:
                 # Transfer the reserved close to _close_locked rather than
@@ -1052,22 +1096,100 @@ class BackendPipeline:
                 # probing the backend. Queue close behind that exact operation so
                 # manager ownership cannot race the probe. Preserve a late open
                 # failure as the close result after teardown completes.
-                def continue_after_open(_ignored: Any) -> Any:
+                def continue_after_open(open_outcome: Any) -> Any:
+                    with self._lifecycle_lock:
+                        if (
+                            self._opening
+                            and self._opening_operation is opening_operation
+                        ):
+                            if isinstance(open_outcome, TwistedFailure):
+                                self._opening_failure = open_outcome
+                            self._opening = False
+                            self._opening_generation = None
+                            self._opening_owner_thread_id = None
+                            self._opening_operation = None
+                            self._open_close_requested = False
+                            self._store_condition.notify_all()
+                        opening_failure = self._opening_failure
+                        if opening_failure is None and isinstance(
+                            open_outcome, TwistedFailure
+                        ):
+                            opening_failure = open_outcome
                     close_result = self._close_spider_async(spider)
-                    opening_failure = self._opening_failure
                     if opening_failure is None:
                         return close_result
-                    return close_result.addBoth(lambda _value: opening_failure)
 
-                return opening_operation.addBoth(continue_after_open)
+                    def preserve_opening_failure(_value: Any) -> Any:
+                        return opening_failure
+
+                    try:
+                        return close_result.addBoth(preserve_opening_failure)
+                    except BaseException:
+                        try:
+                            return close_result.addBoth(preserve_opening_failure)
+                        except BaseException:
+                            return opening_failure
+
+                open_attach_failure: BaseException | None = None
+                try:
+                    return opening_operation.addBoth(continue_after_open)
+                except BaseException as exc:
+                    open_attach_failure = exc
+                    try:
+                        return opening_operation.addBoth(continue_after_open)
+                    except BaseException:
+                        pass
+                assert open_attach_failure is not None
+                with self._lifecycle_lock:
+                    # The open completion still owns teardown; clear the pending
+                    # wait so its success/failure path closes instead of waiting
+                    # for a continuation that could not be attached.
+                    self._close_async_pending = False
+                    if self._opening_operation is opening_operation:
+                        if opening_operation.called:
+                            open_result = getattr(opening_operation, "result", None)
+                            if isinstance(open_result, TwistedFailure):
+                                self._opening_failure = open_result
+                            self._opening = False
+                            self._opening_generation = None
+                            self._opening_owner_thread_id = None
+                            self._opening_operation = None
+                    self._store_condition.notify_all()
+                failed: Deferred[None] = Deferred()
+                try:
+                    failed.errback(open_attach_failure)
+                except BaseException:
+                    pass
+                return failed
 
             # ``_async_tail`` is an operation-completion chain, not the
             # caller-facing timeout Deferred. This preserves FIFO writes and
             # prevents close from releasing the manager while a timed-out worker
             # is still using it.
+            close_operation: Deferred[Any] | None = None
+            tail_bind_failure: BaseException | None = None
             try:
                 close_operation = self._async_tail.addBoth(start_close)
             except BaseException as exc:
+                tail_bind_failure = exc
+                try:
+                    close_operation = self._async_tail.addBoth(start_close)
+                    tail_bind_failure = None
+                except BaseException:
+                    pass
+            if tail_bind_failure is not None:
+                if close_started:
+                    # A worker was admitted before the attachment error; keep
+                    # the close reservation and report the failure without
+                    # racing a second teardown.
+                    if not public_result.called:
+                        try:
+                            public_result.errback(tail_bind_failure)
+                        except BaseException:
+                            pass
+                    self._async_tail = succeed(None)
+                    return public_result
+                close_binding_rejected = True
                 # No close worker was admitted. Make this attempt retryable
                 # without disturbing the prior FIFO tail, and settle the
                 # caller-facing result.
@@ -1078,17 +1200,21 @@ class BackendPipeline:
                     self._store_condition.notify_all()
                 if not public_result.called:
                     try:
-                        public_result.errback(exc)
+                        public_result.errback(tail_bind_failure)
                     except BaseException:
                         pass
                 self._async_tail = succeed(None)
                 return public_result
+            assert close_operation is not None
             self._async_tail = close_operation
             if submission_failed:
                 try:
                     close_operation.addErrback(lambda _failure: None)
                 except BaseException:
-                    pass
+                    try:
+                        close_operation.addErrback(lambda _failure: None)
+                    except BaseException:
+                        pass
                 with self._lifecycle_lock:
                     self._closing = False
                     self._close_async_pending = False
@@ -1377,7 +1503,14 @@ class BackendPipeline:
                     # consuming the admission; release it with the worker outcome.
                     self._release_item_admission(admission_token)
 
-            def start(_ignored: Any) -> Deferred[Any]:
+            start_started = False
+            start_binding_rejected = False
+
+            def start(_ignored: Any) -> Any:
+                nonlocal start_started
+                if start_started or start_binding_rejected:
+                    return _ignored
+                start_started = True
                 try:
                     operation, bounded = defer_to_thread_ordered(
                         run_admitted,
@@ -1458,9 +1591,15 @@ class BackendPipeline:
 
             try:
                 operation = self._async_tail.addBoth(start)
-            except BaseException:
-                self._release_item_admission(admission_token)
-                raise
+            except BaseException as first_exc:
+                try:
+                    operation = self._async_tail.addBoth(start)
+                except BaseException:
+                    if not start_started:
+                        start_binding_rejected = True
+                        self._release_item_admission(admission_token)
+                    self._async_tail = succeed(None)
+                    raise first_exc from None
             self._async_tail = operation
         return public_result
 
@@ -1475,32 +1614,40 @@ class BackendPipeline:
     def _process_item_sync(self, item: Any, spider: Spider | None = None) -> Any:
         """Process one admitted item while fencing terminal teardown."""
         thread_id = threading.get_ident()
-        token = getattr(self._item_admission_context, "token", None)
-        with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("pipeline is closed")
-            admitted_before_close = token is not None and (
-                token in self._pending_item_admissions
-            )
-            if (
-                self._closing or self._pending_close_error is not None
-            ) and not admitted_before_close:
-                raise RuntimeError("pipeline close must be retried")
-            resolved_spider = self._resolve_spider(spider)
-            if admitted_before_close:
-                # Transfer the reservation atomically to an active store so a
-                # waiting close still observes one outstanding writer.
-                self._pending_item_admissions.discard(token)
-            self._active_store_count += 1
-            self._active_store_threads[thread_id] = (
-                self._active_store_threads.get(thread_id, 0) + 1
-            )
         try:
-            # Storage strategy, backend, monitor, stats, and logging hooks are all
-            # extension callbacks. Keep them outside the lifecycle state lock.
-            return self._process_item_unlocked(item, resolved_spider)
-        finally:
-            self._leave_store(thread_id)
+            token = getattr(self._item_admission_context, "token", None)
+            with self._lifecycle_lock:
+                if self._closed:
+                    raise RuntimeError("pipeline is closed")
+                admitted_before_close = token is not None and (
+                    token in self._pending_item_admissions
+                )
+                if self._opening and not admitted_before_close:
+                    raise RuntimeError("pipeline open is still in progress")
+                if (
+                    self._closing or self._pending_close_error is not None
+                ) and not admitted_before_close:
+                    raise RuntimeError("pipeline close must be retried")
+                resolved_spider = self._resolve_spider(spider)
+                if admitted_before_close:
+                    # Transfer the reservation atomically to an active store so a
+                    # waiting close still observes one outstanding writer.
+                    self._pending_item_admissions.discard(token)
+                self._active_store_count += 1
+                self._active_store_threads[thread_id] = (
+                    self._active_store_threads.get(thread_id, 0) + 1
+                )
+            try:
+                # Storage strategy, backend, monitor, stats, and logging hooks are all
+                # extension callbacks. Keep them outside the lifecycle state lock.
+                return self._process_item_unlocked(item, resolved_spider)
+            finally:
+                self._leave_store(thread_id)
+        except BaseException:
+            item = None
+            spider = None
+            resolved_spider = None
+            raise
 
     def _release_unstarted_close_reservation_locked(self) -> None:
         """Release a close reservation whose worker never reached teardown.
@@ -1589,122 +1736,129 @@ class BackendPipeline:
         Returns:
             The processed item (always).
         """
-        if self._storage_supported is False:
-            self._inc_stat(spider, "pipeline/storage_skipped")
-            return item
-
-        key = self._generate_item_key(spider)
-        serialization_failed = False
         try:
-            data = self._serialize_item(item)
-        except SerializationError:
-            raise
-        except Exception:
-            # The stat collector can be application-provided. Run it only after the
-            # serializer failure has left this frame so it cannot inspect private
-            # item state through ``sys.exc_info()``.
-            serialization_failed = True
-        if serialization_failed:
-            self._inc_stat(spider, "pipeline/serialization_errors")
-            raise SerializationError(
-                _PIPELINE_SERIALIZATION_MONITOR_FAILURE,
-                serializer="json",
-            ) from None
+            if self._storage_supported is False:
+                self._inc_stat(spider, "pipeline/storage_skipped")
+                return item
 
-        # D2: reject oversize payloads loudly (DoS guard). Unlike a transient
-        # storage error (swallowed below to keep the spider alive), this is a
-        # deterministic validation failure — surfacing it prevents the silent
-        # drop that capped storage backends (Memcached 1 MB, DynamoDB 400 KB)
-        # would otherwise cause.
-        if len(data) > self.max_item_bytes:
-            # Risk 5: renamed ``oversize_dropped`` → ``oversize_rejected`` (the item
-            # is rejected+raised, not silently dropped — the old name misled). The
-            # legacy key is still incremented for one release so existing dashboards
-            # keep working (mirrors monitor/stats.py ``queue/pop_count`` aliasing).
-            self._inc_stat(spider, "pipeline/oversize_dropped")
-            self._inc_stat(spider, "pipeline/oversize_rejected")
-            raise SerializationError(
-                _PIPELINE_SERIALIZATION_FAILURE_MESSAGE,
-                serializer="json",
-            )
-
-        storage_failed = False
-        try:
-            self._store_item(key, data)
-        except StorageBackpressureError:
-            # This item was never admitted to the volatile strategy buffer. It is
-            # not a retryable backend failure, so best-effort storage handling must
-            # not return success-shaped data to Scrapy.  The public boundary rebuilds
-            # a fresh result only after this frame releases key, payload, and item.
-            raise
-        except (
-            ConfigurationError,
-            SerializationError,
-            TypeError,
-            ValueError,
-            OverflowError,
-        ):
-            # Local validation/configuration failures are deterministic. Returning
-            # the item would report success-shaped data loss and retrying cannot heal
-            # it, so preserve their original typed failure for Scrapy/operator policy.
-            raise
-        except Exception:
-            # Do not invoke logging, stats, or a custom monitor from this suite: a
-            # handler can otherwise observe the raw backend failure via
-            # ``sys.exc_info()`` even when the record itself is static.
-            storage_failed = True
-
-        if storage_failed:
-            reported_error = StorageError(
-                _PIPELINE_STORAGE_FAILURE_MESSAGE,
-                operation="store",
-            )
-            _emit_diagnostic(
-                logger.warning,
-                "Failed to store item. Item will not be persisted.",
-            )
-            self._inc_stat(spider, "pipeline/storage_errors")
-            # R32-B: emit one sanitized store error for observability parity with the
-            # sibling serialization arm (above), the batched age-flusher, queue, and
-            # dupefilter — so a ScrapyStatsMonitor increments the documented
-            # ``errors/store`` counter for synchronous store failures (the most common
-            # storage failure mode), not just serialization + batched-flush failures.
-            monitor_failed = False
+            key = self._generate_item_key(spider)
+            serialization_failed = False
             try:
-                self._monitor.on_error("store", reported_error)
-            except Exception:  # noqa: BLE001 - telemetry cannot mask storage
-                monitor_failed = True
-            if monitor_failed:
-                _emit_diagnostic(
-                    logger.debug,
-                    "Pipeline store monitor callback raised; ignored.",
+                data = self._serialize_item(item)
+            except SerializationError:
+                raise
+            except Exception:
+                # The stat collector can be application-provided. Run it only after the
+                # serializer failure has left this frame so it cannot inspect private
+                # item state through ``sys.exc_info()``.
+                serialization_failed = True
+            if serialization_failed:
+                self._inc_stat(spider, "pipeline/serialization_errors")
+                raise SerializationError(
+                    _PIPELINE_SERIALIZATION_MONITOR_FAILURE,
+                    serializer="json",
+                ) from None
+
+            # D2: reject oversize payloads loudly (DoS guard). Unlike a transient
+            # storage error (swallowed below to keep the spider alive), this is a
+            # deterministic validation failure — surfacing it prevents the silent
+            # drop that capped storage backends (Memcached 1 MB, DynamoDB 400 KB)
+            # would otherwise cause.
+            if len(data) > self.max_item_bytes:
+                # Risk 5: renamed ``oversize_dropped`` → ``oversize_rejected`` (the item
+                # is rejected+raised, not silently dropped — the old name misled). The
+                # legacy key is still incremented for one release so existing dashboards
+                # keep working (mirrors monitor/stats.py ``queue/pop_count`` aliasing).
+                self._inc_stat(spider, "pipeline/oversize_dropped")
+                self._inc_stat(spider, "pipeline/oversize_rejected")
+                raise SerializationError(
+                    _PIPELINE_SERIALIZATION_FAILURE_MESSAGE,
+                    serializer="json",
                 )
-            # C2: reliability-safe default is a finite ceiling. Track consecutive
-            # failures and re-raise a fixed error once the count exceeds N. The
-            # explicit ``max_storage_errors=None`` opt-in retains best-effort
-            # swallow-and-stat behavior for applications that accept item loss.
-            if self.max_storage_errors is not None:
-                self._consecutive_storage_errors += 1
-                if self._consecutive_storage_errors > self.max_storage_errors:
-                    raise _PipelineStorageFailureThresholdExceeded
+
+            storage_failed = False
+            try:
+                self._store_item(key, data)
+            except StorageBackpressureError:
+                # This item was never admitted to the volatile strategy buffer. It is
+                # not a retryable backend failure, so best-effort storage handling must
+                # not return success-shaped data to Scrapy.  The public boundary rebuilds
+                # a fresh result only after this frame releases key, payload, and item.
+                raise
+            except (
+                ConfigurationError,
+                SerializationError,
+                TypeError,
+                ValueError,
+                OverflowError,
+            ):
+                # Local validation/configuration failures are deterministic. Returning
+                # the item would report success-shaped data loss and retrying cannot heal
+                # it, so preserve their original typed failure for Scrapy/operator policy.
+                raise
+            except Exception:
+                # Do not invoke logging, stats, or a custom monitor from this suite: a
+                # handler can otherwise observe the raw backend failure via
+                # ``sys.exc_info()`` even when the record itself is static.
+                storage_failed = True
+
+            if storage_failed:
+                reported_error = StorageError(
+                    _PIPELINE_STORAGE_FAILURE_MESSAGE,
+                    operation="store",
+                )
+                _emit_diagnostic(
+                    logger.warning,
+                    "Failed to store item. Item will not be persisted.",
+                )
+                self._inc_stat(spider, "pipeline/storage_errors")
+                # R32-B: emit one sanitized store error for observability parity with the
+                # sibling serialization arm (above), the batched age-flusher, queue, and
+                # dupefilter — so a ScrapyStatsMonitor increments the documented
+                # ``errors/store`` counter for synchronous store failures (the most common
+                # storage failure mode), not just serialization + batched-flush failures.
+                monitor_failed = False
+                try:
+                    self._monitor.on_error("store", reported_error)
+                except Exception:  # noqa: BLE001 - telemetry cannot mask storage
+                    monitor_failed = True
+                if monitor_failed:
+                    _emit_diagnostic(
+                        logger.debug,
+                        "Pipeline store monitor callback raised; ignored.",
+                    )
+                # C2: reliability-safe default is a finite ceiling. Track consecutive
+                # failures and re-raise a fixed error once the count exceeds N. The
+                # explicit ``max_storage_errors=None`` opt-in retains best-effort
+                # swallow-and-stat behavior for applications that accept item loss.
+                if self.max_storage_errors is not None:
+                    self._consecutive_storage_errors += 1
+                    if self._consecutive_storage_errors > self.max_storage_errors:
+                        raise _PipelineStorageFailureThresholdExceeded
+                return item
+            # Strategy acceptance resets the consecutive error counter. Direct
+            # strategies emit on_store here; buffering strategies emit it only when
+            # their later durable backend write succeeds.
+            self._consecutive_storage_errors = 0
+            if not self.storage_strategy.emits_store_events:
+                monitor_failed = False
+                try:
+                    self._monitor.on_store(key)
+                except Exception:  # noqa: BLE001 - storage has already succeeded
+                    monitor_failed = True
+                if monitor_failed:
+                    _emit_diagnostic(
+                        logger.debug,
+                        "Pipeline store-success monitor callback raised; ignored.",
+                    )
+            _emit_diagnostic(logger.debug, "Stored item: %s", key)
             return item
-        # Strategy acceptance resets the consecutive error counter. Direct
-        # strategies emit on_store here; buffering strategies emit it only when
-        # their later durable backend write succeeds.
-        self._consecutive_storage_errors = 0
-        if not self.storage_strategy.emits_store_events:
-            monitor_failed = False
-            try:
-                self._monitor.on_store(key)
-            except Exception:  # noqa: BLE001 - storage has already succeeded
-                monitor_failed = True
-            if monitor_failed:
-                _emit_diagnostic(
-                    logger.debug,
-                    "Pipeline store-success monitor callback raised; ignored.",
-                )
-        _emit_diagnostic(logger.debug, "Stored item: %s", key)
-        return item
+        except BaseException:
+            item = None
+            spider = cast("Spider", None)
+            key = None
+            data = None
+            raise
 
     @staticmethod
     def _inc_stat(spider: Spider, stat_name: str) -> None:
@@ -1757,10 +1911,23 @@ class BackendPipeline:
         Returns:
             Serialized item bytes.
         """
-        if not is_item(item):
-            raise TypeError(f"Unsupported pipeline item type: {type(item).__name__}")
-        item_dict = ItemAdapter(item).asdict()
-        return self._serializer.serialize(item_dict)
+        item_dict: dict[str, Any] | None = None
+        item_supported = False
+        try:
+            item_supported = is_item(item)
+        except Exception:
+            item_supported = False
+        if not item_supported:
+            type_name = _safe_type_name(item)
+            item = None
+            raise TypeError(f"Unsupported pipeline item type: {type_name}")
+        try:
+            item_dict = ItemAdapter(item).asdict()
+            return self._serializer.serialize(item_dict)
+        except BaseException:
+            item = None
+            item_dict = None
+            raise
 
     def _store_item(self, key: str, data: bytes) -> None:
         """Store serialized item via the configured storage strategy.
@@ -1773,9 +1940,14 @@ class BackendPipeline:
             key: Storage key.
             data: Serialized item data.
         """
-        self.storage_strategy.store(
-            self.connection_manager.get_storage_backend(),
-            key,
-            data,
-            ttl=self.ttl,
-        )
+        try:
+            self.storage_strategy.store(
+                self.connection_manager.get_storage_backend(),
+                key,
+                data,
+                ttl=self.ttl,
+            )
+        except BaseException:
+            key = ""
+            data = b""
+            raise

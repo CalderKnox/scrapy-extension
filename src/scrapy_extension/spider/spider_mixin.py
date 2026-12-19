@@ -73,6 +73,226 @@ def _emit_diagnostic(method: Any, message: str, *args: Any) -> None:
         pass
 
 
+_SELECTOR_UNWRAP_MISSING = "_backend_spider_selector_unwrap_missing"
+
+
+def _consume_failure(_failure: Any) -> None:
+    return None
+
+
+def _attach_errback_retrying(
+    operation: Any,
+    errback: Callable[[Any], Any],
+) -> BaseException | None:
+    """Attach one failure observer, retrying once if the provider rejects it."""
+    first_failure: BaseException | None = None
+    for subscribe in (
+        lambda: operation.addErrback(errback),
+        lambda: operation.addErrback(errback),
+    ):
+        try:
+            subscribe()
+        except BaseException as exc:
+            if first_failure is None:
+                first_failure = exc
+            continue
+        return None
+    return first_failure
+
+
+def _observe_both(
+    operation: Any,
+    callback: Callable[[Any], Any],
+) -> BaseException | None:
+    """Attach one both-outcome observer, retrying once if the provider rejects it.
+
+    Duplicate registrations caused by an effect-then-raise provider call share
+    a one-shot guard so the lifecycle callback still runs at most once.
+    """
+    fired = False
+
+    def observe(outcome: Any) -> Any:
+        nonlocal fired
+        if fired:
+            return outcome
+        fired = True
+        return callback(outcome)
+
+    first_failure: BaseException | None = None
+    for subscribe in (
+        lambda: operation.addBoth(observe),
+        lambda: operation.addBoth(observe),
+    ):
+        try:
+            subscribe()
+        except BaseException as exc:
+            if first_failure is None:
+                first_failure = exc
+            continue
+        return None
+    return first_failure
+
+
+def _attach_callbacks_retrying(
+    operation: Any,
+    success: Callable[[Any], Any],
+    failure: Callable[[Any], Any],
+) -> BaseException | None:
+    """Attach distinct outcome observers with a one-shot retry."""
+    fired = False
+
+    def on_success(value: Any) -> Any:
+        nonlocal fired
+        if fired:
+            return value
+        fired = True
+        return success(value)
+
+    def on_failure(error: Any) -> Any:
+        nonlocal fired
+        if fired:
+            return error
+        fired = True
+        return failure(error)
+
+    first_failure: BaseException | None = None
+    for subscribe in (
+        lambda: operation.addCallbacks(on_success, on_failure),
+        lambda: operation.addCallbacks(on_success, on_failure),
+    ):
+        try:
+            subscribe()
+        except BaseException as exc:
+            if first_failure is None:
+                first_failure = exc
+            continue
+        return None
+    return first_failure
+
+
+def _attach_selector(operation: Any, selector: Callable[[Any], Any]) -> bool:
+    """Attach the offloaded-result selector, retrying once if rejected."""
+    for subscribe in (
+        lambda: operation.addCallback(selector),
+        lambda: operation.addCallback(selector),
+    ):
+        try:
+            subscribe()
+        except BaseException:
+            pass
+        else:
+            return True
+    try:
+        setattr(operation, _SELECTOR_UNWRAP_MISSING, True)
+    except BaseException:
+        pass
+    return False
+
+
+def _component_cleanup_authority(owner: Any, result: Any) -> Any:
+    """Return the authoritative cleanup operation behind a bounded public view."""
+    if not isinstance(result, Deferred):
+        return result
+    try:
+        authoritative = getattr(owner, "_close_completion_deferred", None)
+    except BaseException:
+        authoritative = None
+    if isinstance(authoritative, Deferred) and authoritative is not result:
+        if _attach_errback_retrying(result, _consume_failure) is not None:
+            # Consuming the bounded view is observability only; the
+            # authoritative completion still owns teardown.
+            _emit_diagnostic(
+                logger.error,
+                "Failed to observe bounded backend close result",
+            )
+        return authoritative
+    return result
+
+
+def _observe_owner_result(
+    owner: Any,
+    operation: Any,
+    callback: Callable[[Any], Any],
+) -> Callable[[Any], Any]:
+    """Adapt a selector-less offloaded worker result before a phase callback.
+
+    When the provider rejected the selector callback, the worker resolves with
+    its ``(True, result)`` transport tuple. Resolve the nested Deferred
+    authority before reporting the component outcome so a pending close is
+    never mistaken for a completed one.
+    """
+
+    def observe(outcome: Any) -> Any:
+        try:
+            selector_missing = bool(getattr(operation, _SELECTOR_UNWRAP_MISSING, False))
+        except BaseException:
+            selector_missing = False
+        if (
+            not selector_missing
+            or not isinstance(outcome, tuple)
+            or len(outcome) != 2
+            or outcome[0] is not True
+        ):
+            return callback(outcome)
+        returned = outcome[1]
+        authoritative = _component_cleanup_authority(owner, returned)
+        if not isinstance(authoritative, Deferred):
+            return callback(authoritative)
+        gate: Deferred[Any] = Deferred()
+
+        def relay(inner_outcome: Any) -> Any:
+            try:
+                next_result = callback(inner_outcome)
+            except BaseException as exc:
+                if not gate.called:
+                    try:
+                        gate.errback(exc)
+                    except BaseException:
+                        pass
+                return None
+            if isinstance(next_result, Deferred):
+                next_fired = False
+
+                def forward(value: Any) -> Any:
+                    nonlocal next_fired
+                    if next_fired:
+                        return value
+                    next_fired = True
+                    if isinstance(value, TwistedFailure):
+                        if not gate.called:
+                            try:
+                                gate.errback(value)
+                            except BaseException:
+                                pass
+                    elif not gate.called:
+                        try:
+                            gate.callback(value)
+                        except BaseException:
+                            pass
+                    return value
+
+                forward_failure = _observe_both(next_result, forward)
+                if forward_failure is not None and not gate.called:
+                    try:
+                        gate.errback(forward_failure)
+                    except BaseException:
+                        pass
+                return None
+            if not gate.called:
+                try:
+                    gate.callback(next_result)
+                except BaseException:
+                    pass
+            return None
+
+        relay_failure = _observe_both(authoritative, relay)
+        if relay_failure is not None:
+            return callback(TwistedFailure(relay_failure))
+        return gate
+
+    return observe
+
+
 @dataclass(slots=True)
 class _ComponentConstruction:
     """One lazy component build that is allowed to publish one generation."""
@@ -363,7 +583,12 @@ class BackendSpiderMixin(Spider):
         initial_signal_manager = self._connected_signals
         try:
             if manager is None:
-                assert configured_backend_type is not None
+                if configured_backend_type is None:
+                    msg = (
+                        f"{self.__class__.__name__}.backend_type must be set. "
+                        "Use BackendType.REDIS, BackendType.MONGODB, etc."
+                    )
+                    raise RuntimeError(msg)
                 manager = ConnectionManager.get_manager(
                     backend_type=configured_backend_type,
                     settings=settings,
@@ -832,10 +1057,7 @@ class BackendSpiderMixin(Spider):
                     "manager-connect",
                     operation,
                 )
-                try:
-                    operation.addErrback(lambda _failure: None)
-                except BaseException:
-                    pass
+                _attach_errback_retrying(operation, _consume_failure)
                 return public
         if manager is not None:
             manager.connect()
@@ -915,7 +1137,14 @@ class BackendSpiderMixin(Spider):
                 return None
             return failure
 
-        return close_result.addErrback(finish_close)
+        if _attach_errback_retrying(close_result, finish_close) is not None:
+            # The returned close operation remains authoritative; the caller can
+            # still await it even though the advisory errback could not attach.
+            _emit_diagnostic(
+                logger.error,
+                "Failed to observe close_backend() result during spider_closed signal",
+            )
+        return close_result
 
     def _crawler_settings(self) -> Any | None:
         """Return ``crawler.settings`` if a crawler is attached, else None.
@@ -1096,14 +1325,10 @@ class BackendSpiderMixin(Spider):
         """Return the real cleanup operation behind a bounded public Deferred."""
         if not isinstance(public_result, Deferred):
             return None
-        authoritative = getattr(component, "_close_completion_deferred", None)
-        if isinstance(authoritative, Deferred) and authoritative is not public_result:
-            # The public timeout is no longer lifecycle authority. Observe its
-            # failure separately so handing cleanup to the authoritative worker
-            # cannot create a second unhandled Deferred.
-            public_result.addErrback(lambda _failure: None)
-            return authoritative
-        return public_result
+        return cast(
+            Deferred[Any] | None,
+            _component_cleanup_authority(component, public_result),
+        )
 
     def _request_close_after_construction(self) -> None:
         """Let a recursive close finish without replacing construction errors."""
@@ -1234,17 +1459,7 @@ class BackendSpiderMixin(Spider):
             authoritative = self._authoritative_component_cleanup(component, result)
             return authoritative if authoritative is not None else result
 
-        try:
-            operation.addCallback(select_authority)
-        except BaseException:
-            try:
-                operation.addCallback(select_authority)
-            except BaseException:
-                # The accepted worker remains the only ownership authority. Its
-                # failure/success is still returned to the composite caller; a
-                # second close pass can conservatively retry the component if the
-                # adapter could not expose its nested Deferred.
-                pass
+        _attach_selector(operation, select_authority)
         return operation, None, False
 
     def _finish_orphan_candidate_close(
@@ -1315,22 +1530,11 @@ class BackendSpiderMixin(Spider):
                     on_settled()
                 return outcome
 
-            observed = False
-            try:
-                operation.addBoth(finish)
-                observed = True
-            except BaseException:
-                try:
-                    operation.addBoth(finish)
-                    observed = True
-                except BaseException:
-                    pass
+            observed_operation = _observe_owner_result(candidate, operation, finish)
+            observed = _observe_both(operation, observed_operation) is None
             # Construction's primary exception is already being raised; the
             # authoritative cleanup branch is retained for close_backend retry.
-            try:
-                operation.addErrback(lambda _failure: None)
-            except BaseException:
-                pass
+            _attach_errback_retrying(operation, _consume_failure)
             return observed or cleanup_settled
         self._capture_candidate_leases(candidate)
         if succeeded:
@@ -1398,13 +1602,7 @@ class BackendSpiderMixin(Spider):
             authoritative = self._authoritative_component_cleanup(owner, returned)
             return authoritative if authoritative is not None else returned
 
-        try:
-            operation.addCallback(select_authority)
-        except BaseException:
-            try:
-                operation.addCallback(select_authority)
-            except BaseException:
-                pass
+        _attach_selector(operation, select_authority)
         return operation, None, False
 
     def _finish_orphan_lease(
@@ -1548,14 +1746,12 @@ class BackendSpiderMixin(Spider):
                     operation = self._orphan_candidate_operations.get(id(owner))
                 immediate_error: BaseException | None = None
                 succeeded = False
-                prior_failure: BaseException | None = None
                 if operation is None:
                     with self._lifecycle_lock:
-                        prior_failure = self._orphan_candidate_failures.pop(
-                            id(owner),
-                            None,
-                        )
-                    remember(prior_failure)
+                        # A fresh retry owns the outcome. Clear any prior
+                        # recorded failure so a successful cleanup is not
+                        # reported as a stale failure to the caller.
+                        self._orphan_candidate_failures.pop(id(owner), None)
                     operation, immediate_error, succeeded = self._start_component_close(
                         kind,
                         owner,
@@ -1565,23 +1761,28 @@ class BackendSpiderMixin(Spider):
                         with self._lifecycle_lock:
                             self._orphan_candidate_operations[id(owner)] = operation
                 if operation is not None:
-                    success = lambda value: finish_phase(phase, value)
-                    failure = lambda error: finish_phase(phase, error)
-                    try:
-                        operation.addCallbacks(success, failure)
-                    except BaseException:
-                        try:
-                            operation.addCallbacks(success, failure)
-                        except BaseException as exc:
-                            remember(exc)
-                            finish_phase(
-                                phase,
-                                TwistedFailure(exc),
-                            )
-                    try:
-                        operation.addErrback(lambda _failure: None)
-                    except BaseException:
-                        pass
+                    success = _observe_owner_result(
+                        owner,
+                        operation,
+                        lambda value: finish_phase(phase, value),
+                    )
+                    failure = _observe_owner_result(
+                        owner,
+                        operation,
+                        lambda error: finish_phase(phase, error),
+                    )
+                    attach_failure = _attach_callbacks_retrying(
+                        operation,
+                        success,
+                        failure,
+                    )
+                    if attach_failure is not None:
+                        remember(attach_failure)
+                        finish_phase(
+                            phase,
+                            TwistedFailure(attach_failure),
+                        )
+                    _attach_errback_retrying(operation, _consume_failure)
                     return
                 if immediate_error is not None:
                     remember(immediate_error)
@@ -1627,19 +1828,24 @@ class BackendSpiderMixin(Spider):
                     owner,
                 )
             if operation is not None:
-                success = lambda value: finish_phase(phase, value)
-                failure = lambda error: finish_phase(phase, error)
-                try:
-                    operation.addCallbacks(success, failure)
-                except BaseException:
-                    try:
-                        operation.addCallbacks(success, failure)
-                    except BaseException as exc:
-                        finish_phase(phase, TwistedFailure(exc))
-                try:
-                    operation.addErrback(lambda _failure: None)
-                except BaseException:
-                    pass
+                success = _observe_owner_result(
+                    owner,
+                    operation,
+                    lambda value: finish_phase(phase, value),
+                )
+                failure = _observe_owner_result(
+                    owner,
+                    operation,
+                    lambda error: finish_phase(phase, error),
+                )
+                attach_failure = _attach_callbacks_retrying(
+                    operation,
+                    success,
+                    failure,
+                )
+                if attach_failure is not None:
+                    finish_phase(phase, TwistedFailure(attach_failure))
+                _attach_errback_retrying(operation, _consume_failure)
                 return
             remember(immediate_error)
             if succeeded:
@@ -1874,6 +2080,10 @@ class BackendSpiderMixin(Spider):
                                 # construction reservation forever. Treat it like
                                 # a cleanup failure so resources stay reachable
                                 # for the close retry and waiters are released.
+                                _attach_errback_retrying(
+                                    authoritative_cleanup,
+                                    _consume_failure,
+                                )
                                 finish_factory_cleanup(TwistedFailure(exc))
                     elif had_snapshot_manager and not construction.invalidated:
                         close_parent_after_cleanup = True
@@ -1939,10 +2149,7 @@ class BackendSpiderMixin(Spider):
         # The caller owns the bounded view; the operation remains lifecycle
         # authority and is observed independently so a late constructor failure
         # cannot become an unhandled Deferred.
-        try:
-            operation.addErrback(lambda _failure: None)
-        except BaseException:
-            pass
+        _attach_errback_retrying(operation, _consume_failure)
         return public
 
     def get_dupefilter(self) -> BackendDupeFilter:
@@ -2044,12 +2251,16 @@ class BackendSpiderMixin(Spider):
                     if construction.invalidated:
                         self._request_close_after_construction()
 
-                cleanup_pending = self._dispose_invalidated_candidate(
-                    "dupefilter",
-                    candidate,
-                    "mixin-dupefilter-factory-failed",
-                    on_settled=finish_dupefilter_cleanup,
-                )
+                cleanup_pending = False
+                try:
+                    cleanup_pending = self._dispose_invalidated_candidate(
+                        "dupefilter",
+                        candidate,
+                        "mixin-dupefilter-factory-failed",
+                        on_settled=finish_dupefilter_cleanup,
+                    )
+                except BaseException:
+                    cleanup_pending = False
                 if not cleanup_pending:
                     finish_dupefilter_cleanup()
             else:
@@ -2202,6 +2413,10 @@ class BackendSpiderMixin(Spider):
                             try:
                                 authoritative.addBoth(finish_candidate_cleanup)
                             except BaseException as exc:
+                                _attach_errback_retrying(
+                                    authoritative,
+                                    _consume_failure,
+                                )
                                 finish_candidate_cleanup(TwistedFailure(exc))
                     else:
                         self._capture_candidate_leases(candidate)
@@ -2233,6 +2448,16 @@ class BackendSpiderMixin(Spider):
             for waiter in waiters:
                 waiter.wait()
 
+        if operations:
+            seen_ids: set[int] = set()
+            unique: list[Deferred[Any]] = []
+            for operation in operations:
+                marker = id(operation)
+                if marker in seen_ids:
+                    continue
+                seen_ids.add(marker)
+                unique.append(operation)
+            operations = tuple(unique)
         wait_operation = _submit_thread(wait_for_construction)
         gate: Deferred[Any] = Deferred()
         remaining = len(operations) + 1
@@ -2350,6 +2575,12 @@ class BackendSpiderMixin(Spider):
             except BaseException as exc:
                 if not composite.called:
                     composite.errback(TwistedFailure(exc))
+                with self._lifecycle_lock:
+                    self._close_wait_finishing = False
+                    self._close_in_progress = False
+                    self._close_owner_thread_id = None
+                    if self._close_deferred is public:
+                        self._close_deferred = None
                 return None
             finally:
                 with self._lifecycle_lock:
@@ -2374,10 +2605,12 @@ class BackendSpiderMixin(Spider):
                     except BaseException:
                         if not composite.called:
                             composite.errback(exc)
-                try:
-                    inner.addErrback(lambda _failure: None)
-                except BaseException:
-                    pass
+                        with self._lifecycle_lock:
+                            self._close_in_progress = False
+                            self._close_owner_thread_id = None
+                            if self._close_deferred is public:
+                                self._close_deferred = None
+                _attach_errback_retrying(inner, _consume_failure)
             elif not composite.called:
                 composite.callback(inner)
             return None
@@ -2446,6 +2679,19 @@ class BackendSpiderMixin(Spider):
                     if operation.called:
                         self._async_component_operations.pop(key, None)
                 async_operations = tuple(self._async_component_operations.values())
+                if async_operations:
+                    # The tracking table keys by operation identity plus name;
+                    # the same Deferred tracked under two names must only count
+                    # once in the construction close wait.
+                    seen_operations: set[int] = set()
+                    unique_operations: list[Deferred[Any]] = []
+                    for tracked_operation in async_operations:
+                        marker = id(tracked_operation)
+                        if marker in seen_operations:
+                            continue
+                        seen_operations.add(marker)
+                        unique_operations.append(tracked_operation)
+                    async_operations = tuple(unique_operations)
                 if setup_waiter is not None:
                     waiters = (setup_waiter,)
                 elif not active and not async_operations:
@@ -2553,8 +2799,6 @@ class BackendSpiderMixin(Spider):
                         "",
                     )
                     if operation is not None:
-                        if not operation.called:
-                            asynchronous = True
 
                         def finish_queue(outcome: Any) -> Any:
                             nonlocal primary_error
@@ -2574,14 +2818,25 @@ class BackendSpiderMixin(Spider):
                                 self._queue_name = None
                             return continue_after_scheduler()
 
-                        try:
-                            operation.addBoth(finish_queue)
-                        except BaseException:
+                        observe_queue = _observe_owner_result(
+                            queue,
+                            operation,
+                            finish_queue,
+                        )
+                        attach_failure = _observe_both(operation, observe_queue)
+                        if attach_failure is None:
+                            if not operation.called:
+                                asynchronous = True
+                            return operation
+                        if primary_error is None:
+                            primary_error = attach_failure
+                        if isinstance(attach_failure, Exception):
                             try:
-                                operation.addBoth(finish_queue)
+                                logger.error(
+                                    "Failed to observe backend component close"
+                                )
                             except BaseException:
                                 pass
-                        return operation
                     queue_error = immediate_error
                     if queue_error is not None:
                         if primary_error is None:
@@ -2641,7 +2896,17 @@ class BackendSpiderMixin(Spider):
                                 isinstance(bounded_close, Deferred)
                                 and bounded_close is not operation
                             ):
-                                bounded_close.addErrback(lambda _failure: None)
+                                if (
+                                    _attach_errback_retrying(
+                                        bounded_close,
+                                        _consume_failure,
+                                    )
+                                    is not None
+                                ):
+                                    _emit_diagnostic(
+                                        logger.error,
+                                        "Failed to observe bounded backend close result",
+                                    )
                             # Publish asynchronous ownership only after adapter
                             # setup succeeds. A synchronous BaseException from the
                             # adapter follows the ordinary close path above instead
@@ -2666,20 +2931,20 @@ class BackendSpiderMixin(Spider):
                                     self._dupefilter = None
                                 return continue_after_scheduler()
 
-                            try:
-                                result = operation.addBoth(
-                                    finish_async_dupefilter_close
-                                )
-                            except BaseException:
-                                try:
-                                    result = operation.addBoth(
-                                        finish_async_dupefilter_close
-                                    )
-                                except BaseException as exc:
-                                    failed: Deferred[Any] = Deferred()
-                                    failed.errback(exc)
-                                    return failed
-                            return result
+                            observe_dupefilter = _observe_owner_result(
+                                dupefilter,
+                                operation,
+                                finish_async_dupefilter_close,
+                            )
+                            attach_failure = _observe_both(
+                                operation,
+                                observe_dupefilter,
+                            )
+                            if attach_failure is None:
+                                return operation
+                            failed: Deferred[Any] = Deferred()
+                            failed.errback(attach_failure)
+                            return failed
 
                     dupefilter_error: BaseException | None = None
                     dupefilter_ordinary_error = False
@@ -2715,8 +2980,6 @@ class BackendSpiderMixin(Spider):
                         self._start_release_operation(snapshot_lease)
                     )
                     if operation is not None:
-                        if not operation.called:
-                            asynchronous = True
 
                         def finish_snapshot_release(outcome: Any) -> Any:
                             nonlocal primary_error
@@ -2736,14 +2999,25 @@ class BackendSpiderMixin(Spider):
                                 self._snapshot_connection_manager = None
                             return continue_after_scheduler()
 
-                        try:
-                            operation.addBoth(finish_snapshot_release)
-                        except BaseException:
+                        observe_snapshot = _observe_owner_result(
+                            snapshot_lease,
+                            operation,
+                            finish_snapshot_release,
+                        )
+                        attach_failure = _observe_both(operation, observe_snapshot)
+                        if attach_failure is None:
+                            if not operation.called:
+                                asynchronous = True
+                            return operation
+                        if primary_error is None:
+                            primary_error = attach_failure
+                        if isinstance(attach_failure, Exception):
                             try:
-                                operation.addBoth(finish_snapshot_release)
+                                logger.error(
+                                    "Failed to release snapshot connection lease"
+                                )
                             except BaseException:
                                 pass
-                        return operation
                     if immediate_error is not None:
                         if primary_error is None:
                             primary_error = immediate_error
@@ -2775,8 +3049,6 @@ class BackendSpiderMixin(Spider):
                         self._start_release_operation(queue_lease)
                     )
                     if operation is not None:
-                        if not operation.called:
-                            asynchronous = True
 
                         def finish_queue_release(outcome: Any) -> Any:
                             nonlocal primary_error
@@ -2796,14 +3068,26 @@ class BackendSpiderMixin(Spider):
                                 self._queue_connection_manager = None
                             return continue_after_scheduler()
 
-                        try:
-                            operation.addBoth(finish_queue_release)
-                        except BaseException:
+                        observe_queue_release = _observe_owner_result(
+                            queue_lease,
+                            operation,
+                            finish_queue_release,
+                        )
+                        attach_failure = _observe_both(
+                            operation,
+                            observe_queue_release,
+                        )
+                        if attach_failure is None:
+                            if not operation.called:
+                                asynchronous = True
+                            return operation
+                        if primary_error is None:
+                            primary_error = attach_failure
+                        if isinstance(attach_failure, Exception):
                             try:
-                                operation.addBoth(finish_queue_release)
+                                logger.error("Failed to release queue connection lease")
                             except BaseException:
                                 pass
-                        return operation
                     if immediate_error is not None:
                         if primary_error is None:
                             primary_error = immediate_error
@@ -2823,8 +3107,6 @@ class BackendSpiderMixin(Spider):
                         "spider-mixin-close"
                     )
                     if isinstance(orphan_cleanup, Deferred):
-                        if not orphan_cleanup.called:
-                            asynchronous = True
 
                         def finish_orphan_cleanup(outcome: Any) -> Any:
                             nonlocal primary_error
@@ -2841,21 +3123,34 @@ class BackendSpiderMixin(Spider):
                                         pass
                             return continue_after_scheduler()
 
-                        try:
-                            orphan_cleanup.addBoth(finish_orphan_cleanup)
-                        except BaseException:
+                        observe_orphans = _observe_owner_result(
+                            None,
+                            orphan_cleanup,
+                            finish_orphan_cleanup,
+                        )
+                        attach_failure = _observe_both(
+                            orphan_cleanup,
+                            observe_orphans,
+                        )
+                        if attach_failure is None:
+                            if not orphan_cleanup.called:
+                                asynchronous = True
+                            return orphan_cleanup
+                        if primary_error is None:
+                            primary_error = attach_failure
+                        if isinstance(attach_failure, Exception):
                             try:
-                                orphan_cleanup.addBoth(finish_orphan_cleanup)
+                                logger.error("Failed to close backend candidate")
                             except BaseException:
                                 pass
-                        return orphan_cleanup
-                    if orphan_cleanup is not None and primary_error is None:
-                        primary_error = orphan_cleanup
-                    if isinstance(orphan_cleanup, Exception):
-                        try:
-                            logger.error("Failed to close backend candidate")
-                        except BaseException:
-                            pass
+                    else:
+                        if orphan_cleanup is not None and primary_error is None:
+                            primary_error = orphan_cleanup
+                        if isinstance(orphan_cleanup, Exception):
+                            try:
+                                logger.error("Failed to close backend candidate")
+                            except BaseException:
+                                pass
 
                 # Never release the shared manager while any required provider
                 # still has ownership. This is the retry fence for async scheduler
@@ -2896,8 +3191,6 @@ class BackendSpiderMixin(Spider):
                             self._start_manager_operation(manager)
                         )
                     if operation is not None:
-                        if not operation.called:
-                            asynchronous = True
 
                         def finish_parent_release(outcome: Any) -> Any:
                             nonlocal primary_error
@@ -2940,14 +3233,26 @@ class BackendSpiderMixin(Spider):
                                 self._connection_manager_lease = None
                             return continue_after_scheduler()
 
-                        try:
-                            operation.addBoth(finish_parent_release)
-                        except BaseException:
+                        owner = manager_lease if manager_lease is not None else manager
+                        observe_parent = _observe_owner_result(
+                            owner,
+                            operation,
+                            finish_parent_release,
+                        )
+                        attach_failure = _observe_both(operation, observe_parent)
+                        if attach_failure is None:
+                            if not operation.called:
+                                asynchronous = True
+                            return operation
+                        if primary_error is None:
+                            primary_error = attach_failure
+                        if isinstance(attach_failure, Exception):
                             try:
-                                operation.addBoth(finish_parent_release)
+                                logger.error(
+                                    "Failed to close backend connection manager"
+                                )
                             except BaseException:
                                 pass
-                        return operation
                     if immediate_error is not None:
                         if primary_error is None:
                             primary_error = immediate_error
@@ -3124,6 +3429,7 @@ class BackendSpiderMixin(Spider):
                                 except BaseException:
                                     if not composite.called:
                                         composite.errback(exc)
+                                    reset_close_state()
                                     return continuation
                         return finish_siblings()
 
@@ -3132,30 +3438,18 @@ class BackendSpiderMixin(Spider):
                         # its failure for that caller. Whenever authority is a
                         # distinct worker Deferred, the explicit fork below can
                         # consume a late failure independently of its public view.
-                        def settle_public_success(result: Any) -> Any:
-                            return scheduler_settled(result)
-
-                        def settle_public_failure(failure: Any) -> Any:
-                            return scheduler_settled(failure)
-
-                        try:
-                            authoritative.addCallbacks(
-                                settle_public_success,
-                                settle_public_failure,
-                            )
-                        except BaseException:
-                            try:
-                                authoritative.addCallbacks(
-                                    settle_public_success,
-                                    settle_public_failure,
-                                )
-                            except BaseException:
-                                if not composite.called:
-                                    composite.errback(
-                                        RuntimeError(
-                                            "scheduler close callback attachment failed"
-                                        )
+                        attach_failure = _observe_both(
+                            authoritative,
+                            scheduler_settled,
+                        )
+                        if attach_failure is not None:
+                            if not composite.called:
+                                composite.errback(
+                                    RuntimeError(
+                                        "scheduler close callback attachment failed"
                                     )
+                                )
+                            reset_close_state()
                     else:
                         # Do not infer ownership from ``addBoth``'s return identity:
                         # Twisted may return the source Deferred, leaving a late
@@ -3178,7 +3472,15 @@ class BackendSpiderMixin(Spider):
                         def observe_authority_success(result: Any) -> Any:
                             settled = scheduler_settled(result)
                             if isinstance(settled, Deferred):
-                                return settled.addBoth(mirror_authority)
+                                attach_failure = _observe_both(
+                                    settled,
+                                    mirror_authority,
+                                )
+                                if attach_failure is not None:
+                                    return mirror_authority(
+                                        TwistedFailure(attach_failure)
+                                    )
+                                return settled
                             return mirror_authority(settled)
 
                         def observe_authority_failure(failure: Any) -> Any:
@@ -3187,33 +3489,43 @@ class BackendSpiderMixin(Spider):
                             except BaseException as exc:
                                 settled = TwistedFailure(exc)
                             if isinstance(settled, Deferred):
-                                return settled.addBoth(mirror_authority)
+                                attach_failure = _observe_both(
+                                    settled,
+                                    mirror_authority,
+                                )
+                                if attach_failure is not None:
+                                    return mirror_authority(
+                                        TwistedFailure(attach_failure)
+                                    )
+                                return settled
                             mirror_authority(settled)
                             # The source failure is consumed by this explicit
                             # observer; the public bounded view already settled on
                             # its timeout and must not receive a second error.
                             return None
 
-                        try:
-                            authoritative.addCallbacks(
-                                observe_authority_success,
-                                observe_authority_failure,
-                            )
-                        except BaseException:
-                            try:
-                                authoritative.addCallbacks(
-                                    observe_authority_success,
-                                    observe_authority_failure,
-                                )
-                            except BaseException as exc:
-                                if not composite.called:
-                                    composite.errback(exc)
+                        def observe_authority(outcome: Any) -> Any:
+                            if isinstance(outcome, TwistedFailure):
+                                return observe_authority_failure(outcome)
+                            return observe_authority_success(outcome)
+
+                        attach_failure = _observe_both(
+                            authoritative,
+                            observe_authority,
+                        )
+                        if attach_failure is not None:
+                            if not composite.called:
+                                composite.errback(attach_failure)
+                            reset_close_state()
                     if public_result is not scheduler_result:
                         # The composite owns the public failure while the
                         # scheduler's bounded/authoritative branch is only an
                         # internal trigger. Consume that separate branch after
                         # its outcome has been mirrored into ``composite``.
-                        scheduler_result.addErrback(lambda _failure: None)
+                        _attach_errback_retrying(
+                            scheduler_result,
+                            _consume_failure,
+                        )
                     if public_result is not composite:
                         composite.addErrback(lambda _failure: None)
                     return public_result
@@ -3237,14 +3549,13 @@ class BackendSpiderMixin(Spider):
                     reset_close_state()
                     return value
 
-                try:
-                    authoritative_result = result.addBoth(settle_direct_close)
-                except BaseException as exc:
-                    try:
-                        authoritative_result = result.addBoth(settle_direct_close)
-                    except BaseException:
-                        authoritative_result = Deferred()
-                        authoritative_result.errback(exc)
+                settle_failure = _observe_both(result, settle_direct_close)
+                if settle_failure is None:
+                    authoritative_result = result
+                else:
+                    reset_close_state()
+                    authoritative_result = Deferred()
+                    authoritative_result.errback(settle_failure)
                 public_result = (
                     bounded_deferred(
                         authoritative_result,
@@ -3258,7 +3569,10 @@ class BackendSpiderMixin(Spider):
                     # The bounded Deferred is the caller-facing failure surface;
                     # consume the late authoritative branch after it has mirrored
                     # its outcome so a timeout/failure cannot become unhandled.
-                    authoritative_result.addErrback(lambda _failure: None)
+                    _attach_errback_retrying(
+                        authoritative_result,
+                        _consume_failure,
+                    )
                 with self._lifecycle_lock:
                     if self._close_in_progress:
                         # If the authoritative operation was already settled, its
