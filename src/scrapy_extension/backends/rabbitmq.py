@@ -12,6 +12,7 @@ Note: RabbitMQ does not support SetBackend or StorageBackend operations.
 from __future__ import annotations
 
 import logging
+import math
 import ssl
 import threading
 import time
@@ -61,6 +62,8 @@ from scrapy_extension.exceptions import (
 from scrapy_extension.settings import RabbitMQMode, RabbitMQSettings
 from scrapy_extension.settings.rabbitmq import (
     validate_rabbitmq_connection,
+    validate_rabbitmq_prefetch_size,
+    validate_rabbitmq_standalone_cluster_nodes,
     validate_rabbitmq_virtual_host,
 )
 
@@ -73,6 +76,17 @@ _RABBITMQ_SAFE_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
     {
         "Unsupported RabbitMQ mode.",
         "RabbitMQ's guest user is restricted to loopback endpoints.",
+        (
+            "RabbitMQ does not implement byte-based prefetch; "
+            "prefetch_size must be 0. A nonzero value is rejected by "
+            "the broker and closes the channel at connect."
+        ),
+        (
+            "RabbitMQ cluster_nodes require mode='cluster' or mode='mirrored_queues'. "
+            "STANDALONE mode connects to a single host:port and would silently "
+            "ignore the configured nodes, so they are rejected rather than "
+            "ignored — remove cluster_nodes or switch the mode."
+        ),
     }
 )
 _RABBITMQ_SAFE_CONNECTION_MESSAGES: frozenset[str] = frozenset(
@@ -108,6 +122,27 @@ def _validate_queue_name_argument(
     _validate_key_name(queue_name, "queue_name")
 
 
+def _validate_queue_push_arguments(
+    _backend: object,
+    queue_name: str,
+    item: bytes,
+    priority: float = 0.0,
+    *_args: Any,
+    **_kwargs: Any,
+) -> None:
+    """Validate queue push inputs before the push lock or driver I/O."""
+    _validate_key_name(queue_name, "queue_name")
+    del item
+    valid_priority = False
+    if type(priority) in (int, float):
+        try:
+            valid_priority = math.isfinite(float(priority))
+        except (OverflowError, ValueError):
+            valid_priority = False
+    if not valid_priority:
+        raise ValueError("priority must be a finite non-boolean number")
+
+
 def _validate_pop_arguments(
     _backend: object,
     queue_name: str,
@@ -133,9 +168,9 @@ def _rabbitmq_durable_push_error_boundary(
 
     @wraps(function)
     def wrapped(*args: Any, **kwargs: Any) -> _QueuePushReceipt:
-        _validate_queue_name_argument(*args, **kwargs)
         caught_error: Exception | None = None
         try:
+            _validate_queue_push_arguments(*args, **kwargs)
             return function(*args, **kwargs)
         except _DurablePushRequired:
             del args, kwargs
@@ -612,6 +647,7 @@ class RabbitMQBackend(Backend, QueueBackend):
                 "RabbitMQ cluster_nodes must be an iterable of host values.",
                 setting_name="cluster_nodes",
             ) from None
+        validate_rabbitmq_standalone_cluster_nodes(mode, raw_cluster_nodes)
         username = self.config.username
         raw_password = secret_value(self.config.password)
         virtual_host = self.config.virtual_host
@@ -674,6 +710,7 @@ class RabbitMQBackend(Backend, QueueBackend):
                     f"RabbitMQ {setting_name} must be an integer >= {minimum}.",
                     setting_name=setting_name,
                 )
+        validate_rabbitmq_prefetch_size(prefetch_size)
         if heartbeat > 65535:
             raise ConfigurationError(
                 "RabbitMQ heartbeat must be an integer between 0 and 65535.",
@@ -1368,7 +1405,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         "push",
         "Failed to push RabbitMQ message.",
         safe_messages=_RABBITMQ_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_queue_push_arguments,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Push item to priority queue.

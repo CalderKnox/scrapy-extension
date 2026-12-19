@@ -489,6 +489,116 @@ def test_rabbitmq_backend_push_clamps_negative_priority_to_zero(mocker):
     assert properties.priority == 0
 
 
+def test_rabbitmq_backend_push_accepts_finite_float_priority(mocker):
+    """Valid finite floats retain their integer-clamped priority semantics."""
+    config = RabbitMQSettings()
+    backend = RabbitMQBackend(config)
+
+    mock_instance = mocker.MagicMock()
+    mock_channel = mocker.MagicMock()
+    mock_instance.channel.return_value = mock_channel
+    mocker.patch("pika.BlockingConnection", return_value=mock_instance)
+
+    backend.connect()
+    backend.push("test_queue", b"test_item", priority=2.9)
+
+    properties = mock_channel.basic_publish.call_args[1]["properties"]
+    assert properties.priority == 2
+
+
+@pytest.mark.parametrize(
+    "priority",
+    [
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param("5", id="str"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="neg-inf"),
+        pytest.param(10**400, id="overflowing-int"),
+        pytest.param(None, id="none"),
+    ],
+)
+def test_rabbitmq_backend_push_rejects_invalid_priority_before_io(mocker, priority):
+    """Invalid priorities fail statically before the push lock or driver I/O."""
+    config = RabbitMQSettings()
+    backend = RabbitMQBackend(config)
+
+    mock_instance = mocker.MagicMock()
+    mock_channel = mocker.MagicMock()
+    mock_instance.channel.return_value = mock_channel
+    mocker.patch("pika.BlockingConnection", return_value=mock_instance)
+
+    backend.connect()
+    with pytest.raises(ValueError) as exc_info:
+        backend.push("test_queue", b"test_item", priority=priority)
+
+    assert type(exc_info.value) is ValueError
+    assert str(exc_info.value) == "priority must be a finite non-boolean number"
+    mock_channel.basic_publish.assert_not_called()
+    mock_channel.queue_declare.assert_not_called()
+
+
+def test_rabbitmq_backend_push_rejects_hostile_priority_subclasses(mocker):
+    """Hostile int/float subclasses are rejected without invoking numeric hooks."""
+
+    class _HostileInt(int):
+        def __int__(self) -> int:
+            raise AssertionError("hostile int conversion invoked")
+
+        def __float__(self) -> float:
+            raise AssertionError("hostile float conversion invoked")
+
+        def __index__(self) -> int:
+            raise AssertionError("hostile index invocation")
+
+    class _HostileFloat(float):
+        def __int__(self) -> int:
+            raise AssertionError("hostile int conversion invoked")
+
+        def __float__(self) -> float:
+            raise AssertionError("hostile float conversion invoked")
+
+        def __index__(self) -> int:
+            raise AssertionError("hostile index invocation")
+
+    config = RabbitMQSettings()
+    backend = RabbitMQBackend(config)
+
+    mock_instance = mocker.MagicMock()
+    mock_channel = mocker.MagicMock()
+    mock_instance.channel.return_value = mock_channel
+    mocker.patch("pika.BlockingConnection", return_value=mock_instance)
+
+    backend.connect()
+    for hostile in (_HostileInt(1), _HostileFloat(1.0)):
+        with pytest.raises(ValueError) as exc_info:
+            backend.push("test_queue", b"test_item", priority=hostile)
+
+        assert str(exc_info.value) == "priority must be a finite non-boolean number"
+    mock_channel.basic_publish.assert_not_called()
+    mock_channel.queue_declare.assert_not_called()
+
+
+def test_rabbitmq_durable_push_rejects_invalid_priority_before_io(mocker):
+    """The direct durable-push path validates priority before any broker I/O."""
+    config = RabbitMQSettings()
+    backend = RabbitMQBackend(config)
+
+    mock_instance = mocker.MagicMock()
+    mock_channel = mocker.MagicMock()
+    mock_instance.channel.return_value = mock_channel
+    mocker.patch("pika.BlockingConnection", return_value=mock_instance)
+
+    backend.connect()
+    with pytest.raises(QueueError) as exc_info:
+        backend._push_with_durability("test_queue", b"test_item", priority=float("nan"))
+
+    assert str(exc_info.value) == "Failed to push RabbitMQ message."
+    assert exc_info.value.operation == "push"
+    mock_channel.basic_publish.assert_not_called()
+
+
 def test_rabbitmq_backend_pop_does_not_auto_ack_after_round_12(mocker):
     """Round 12: pop no longer auto-acks — ack is driven by Scrapy signals.
 
@@ -979,7 +1089,7 @@ def test_rabbitmq_backend_setup_qos(mocker):
     """Test _setup_qos calls basic_qos with prefetch settings (lines 244-248)."""
     config = RabbitMQSettings()
     config.prefetch_count = 10
-    config.prefetch_size = 5
+    config.prefetch_size = 0
     backend = RabbitMQBackend(config)
 
     mock_instance = mocker.MagicMock()
@@ -992,8 +1102,73 @@ def test_rabbitmq_backend_setup_qos(mocker):
 
     mock_channel.basic_qos.assert_called_once_with(
         prefetch_count=10,
-        prefetch_size=5,
+        prefetch_size=0,
     )
+
+
+def test_rabbitmq_backend_rejects_mutated_nonzero_prefetch_size():
+    """Runtime snapshot revalidation rejects byte-based prefetch like settings."""
+    config = RabbitMQSettings()
+    config.prefetch_size = 5
+    backend = RabbitMQBackend(config)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        backend._capture_connection_snapshot()
+
+    assert exc_info.value.setting_name == "prefetch_size"
+    assert str(exc_info.value) == (
+        "RabbitMQ does not implement byte-based prefetch; prefetch_size must be 0. "
+        "A nonzero value is rejected by the broker and closes the channel at connect."
+    )
+
+
+def test_rabbitmq_backend_connect_rejects_mutated_prefetch_size_before_sdk(mocker):
+    """Nonzero prefetch_size fails before SDK connection construction."""
+    config = RabbitMQSettings()
+    config.prefetch_size = 5
+    backend = RabbitMQBackend(config)
+    blocking_connection = mocker.patch("pika.BlockingConnection")
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        backend.connect()
+
+    assert exc_info.value.setting_name == "prefetch_size"
+    blocking_connection.assert_not_called()
+
+
+def test_rabbitmq_backend_rejects_mutated_standalone_cluster_nodes():
+    """STANDALONE mode rejects cluster_nodes instead of silently ignoring them."""
+    config = RabbitMQSettings()
+    config.mode = RabbitMQMode.STANDALONE
+    config.cluster_nodes = ["localhost:5672"]
+    backend = RabbitMQBackend(config)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        backend._capture_connection_snapshot()
+
+    assert exc_info.value.setting_name == "cluster_nodes"
+    assert str(exc_info.value) == (
+        "RabbitMQ cluster_nodes require mode='cluster' or mode='mirrored_queues'. "
+        "STANDALONE mode connects to a single host:port and would silently "
+        "ignore the configured nodes, so they are rejected rather than "
+        "ignored — remove cluster_nodes or switch the mode."
+    )
+
+
+def test_rabbitmq_backend_connect_rejects_standalone_cluster_nodes_before_sdk(
+    mocker,
+):
+    """Standalone topology contradiction fails before SDK connection construction."""
+    config = RabbitMQSettings()
+    config.cluster_nodes = ["localhost:5672"]
+    backend = RabbitMQBackend(config)
+    blocking_connection = mocker.patch("pika.BlockingConnection")
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        backend.connect()
+
+    assert exc_info.value.setting_name == "cluster_nodes"
+    blocking_connection.assert_not_called()
 
 
 def test_rabbitmq_backend_disconnect_channel_amqp_error(mocker):

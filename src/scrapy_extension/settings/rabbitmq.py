@@ -78,6 +78,49 @@ def validate_rabbitmq_virtual_host(value: object) -> str:
     return value
 
 
+def validate_rabbitmq_prefetch_size(value: int) -> int:
+    """Validate the byte-based prefetch size against the broker contract.
+
+    RabbitMQ does not implement byte-based prefetch: a nonzero
+    ``prefetch_size`` is rejected by the broker with NOT_IMPLEMENTED and closes
+    the just-opened channel at connect. Both settings construction and runtime
+    snapshot revalidation reject it fail-fast; callers validate the integer
+    type and lower bound before invoking this predicate.
+    """
+    if value != 0:
+        raise ConfigurationError(
+            (
+                "RabbitMQ does not implement byte-based prefetch; "
+                "prefetch_size must be 0. A nonzero value is rejected by "
+                "the broker and closes the channel at connect."
+            ),
+            setting_name="prefetch_size",
+        )
+    return value
+
+
+def validate_rabbitmq_standalone_cluster_nodes(
+    mode: RabbitMQMode,
+    cluster_nodes: list[str] | tuple[str, ...],
+) -> None:
+    """Reject configured cluster nodes when the selected mode ignores them.
+
+    STANDALONE mode connects to a single host:port and would silently ignore
+    ``cluster_nodes``, so non-empty nodes are rejected rather than ignored,
+    mirroring the Redis mode-intent rejection contract.
+    """
+    if mode == RabbitMQMode.STANDALONE and cluster_nodes:
+        raise ConfigurationError(
+            (
+                "RabbitMQ cluster_nodes require mode='cluster' or mode='mirrored_queues'. "
+                "STANDALONE mode connects to a single host:port and would silently "
+                "ignore the configured nodes, so they are rejected rather than "
+                "ignored — remove cluster_nodes or switch the mode."
+            ),
+            setting_name="cluster_nodes",
+        )
+
+
 def _decode_rabbitmq_virtual_host(path: str | None) -> str:
     """Decode a URL vhost while rejecting malformed escapes and controls."""
     raw_path = path or ""
@@ -428,16 +471,7 @@ class RabbitMQSettings(RedactedBaseSettings):
         just-opened channel at connect. Failing fast here turns a runtime
         channel-killing connect into an explicit configuration error.
         """
-        if value != 0:
-            raise ConfigurationError(
-                (
-                    "RabbitMQ does not implement byte-based prefetch; "
-                    "prefetch_size must be 0. A nonzero value is rejected by "
-                    "the broker and closes the channel at connect."
-                ),
-                setting_name="prefetch_size",
-            )
-        return value
+        return validate_rabbitmq_prefetch_size(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -593,16 +627,7 @@ class RabbitMQSettings(RedactedBaseSettings):
             )
         # R141-F16: standalone mode would silently ignore ``cluster_nodes`` for
         # connecting while the nodes still drove TLS/guest classification.
-        if self.mode == RabbitMQMode.STANDALONE and self.cluster_nodes:
-            raise ConfigurationError(
-                (
-                    "RabbitMQ cluster_nodes require mode='cluster' or mode='mirrored_queues'. "
-                    "STANDALONE mode connects to a single host:port and would silently "
-                    "ignore the configured nodes, so they are rejected rather than "
-                    "ignored — remove cluster_nodes or switch the mode."
-                ),
-                setting_name="cluster_nodes",
-            )
+        validate_rabbitmq_standalone_cluster_nodes(self.mode, self.cluster_nodes)
         # R30-B: strip-aware — whitespace ``ha_mode`` (``not "  "`` is False)
         # bypassed the bare truthiness check and surfaced later as a misleading
         # 'ha_mode required' at connect. Mirrors R29-D's pattern.
