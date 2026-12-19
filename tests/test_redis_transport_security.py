@@ -76,6 +76,29 @@ def test_lookalike_localhost_is_remote_for_authenticated_redis() -> None:
     assert "lookalike-redis-secret" not in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "settings_kwargs",
+    [
+        {
+            "mode": RedisMode.SENTINEL,
+            "sentinels": ["localhost:26379"],
+        },
+        {
+            "mode": RedisMode.CLUSTER,
+            "cluster_startup_nodes": ["localhost:6379"],
+        },
+    ],
+)
+def test_redis_discovery_modes_require_plaintext_opt_in_for_loopback_seeds(
+    settings_kwargs,
+) -> None:
+    """Loopback seeds cannot prove discovery returns local masters or shards."""
+    with pytest.raises(ConfigurationError) as exc_info:
+        RedisSettings(**settings_kwargs)
+
+    assert exc_info.value.setting_name == "allow_remote_plaintext"
+
+
 def test_authenticated_remote_redis_requires_hostname_verification() -> None:
     with pytest.raises(ConfigurationError) as exc_info:
         RedisSettings(
@@ -181,7 +204,12 @@ def test_connect_rejects_mutated_authenticated_redis_before_sdk_io(
     mocker, mode: RedisMode, mutate, constructor_path: str
 ) -> None:
     """Mutable settings reapply the authenticated transport policy at connect."""
-    settings_kwargs: dict[str, object] = {"mode": mode}
+    settings_kwargs: dict[str, object] = {
+        "mode": mode,
+        # Loopback discovery seeds are not provably local; opt in to plaintext
+        # explicitly so this test reaches the mutated-auth TLS policy check.
+        "allow_remote_plaintext": True,
+    }
     if mode is RedisMode.SENTINEL:
         settings_kwargs["sentinels"] = ["localhost:26379"]
     elif mode is RedisMode.CLUSTER:

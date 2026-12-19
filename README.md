@@ -774,10 +774,12 @@ being coerced.
 Authenticated plaintext is preserved only for direct, literal-loopback
 standalone Redis and MongoDB development connections. This narrow compatibility
 path excludes Redis Sentinel/Cluster and MongoDB replica-set/sharded/Atlas
-modes, even when a discovery seed is loopback. Remote authenticated Redis and
-MongoDB connections require verified TLS; `ALLOW_REMOTE_PLAINTEXT` authorizes
-only remote anonymous plaintext on an explicitly trusted network and never
-weakens credential transport requirements.
+modes, even when a discovery seed is loopback. For Redis discovery modes the
+anonymous-plaintext exemption is excluded too: `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True`
+is required even when every configured Sentinel or Cluster seed is loopback.
+Remote authenticated Redis and MongoDB connections require verified TLS;
+`ALLOW_REMOTE_PLAINTEXT` authorizes only remote anonymous plaintext on an
+explicitly trusted network and never weakens credential transport requirements.
 
 ### MongoDB (standalone, replica_set, sharded_cluster, atlas)
 

@@ -16,9 +16,17 @@ def _env_endpoint_list(name: str, default: str) -> list[str]:
     return [part.strip() for part in default.split(",") if part.strip()]
 
 
-ALLOW_REMOTE_PLAINTEXT = os.environ.get(
-    "SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT", ""
-).strip().lower() in {"1", "true", "yes", "on"}
+def _allow_remote_plaintext(endpoint_env: str) -> bool:
+    """Resolve the trusted-network opt-in for one local-dev example config.
+
+    Loopback defaults opt in automatically so the example runs locally; a
+    custom endpoint override requires the explicit opt-in setting.
+    """
+    configured = os.environ.get("SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT")
+    if configured is not None:
+        return configured.strip().lower() in {"1", "true", "yes", "on"}
+    return endpoint_env not in os.environ
+
 
 SENTINEL_CONFIG = {
     "mode": "sentinel",
@@ -33,7 +41,9 @@ SENTINEL_CONFIG = {
     ),
     "sentinel_password": os.environ.get("REDIS_SENTINEL_PASSWORD") or None,
     "password": os.environ.get("REDIS_PASSWORD") or None,
-    "allow_remote_plaintext": ALLOW_REMOTE_PLAINTEXT,
+    "allow_remote_plaintext": _allow_remote_plaintext(
+        "SCRAPY_EXAMPLE_REDIS_SENTINELS"
+    ),
     "db": 0,
 }
 
@@ -43,7 +53,9 @@ CLUSTER_CONFIG = {
         "SCRAPY_EXAMPLE_REDIS_CLUSTER_NODES", "127.0.0.1:7000"
     ),
     "password": os.environ.get("REDIS_PASSWORD") or None,
-    "allow_remote_plaintext": ALLOW_REMOTE_PLAINTEXT,
+    "allow_remote_plaintext": _allow_remote_plaintext(
+        "SCRAPY_EXAMPLE_REDIS_CLUSTER_NODES"
+    ),
     "db": 0,
     "cluster_max_redirects": 5,
 }

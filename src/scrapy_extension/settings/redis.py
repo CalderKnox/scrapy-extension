@@ -308,21 +308,15 @@ def validate_redis_transport_security(
         )
 
 
-def _redis_configured_endpoints_are_loopback(settings: RedisSettings) -> bool:
-    """Return whether every configured Redis transport endpoint is local."""
-    if settings.mode is RedisMode.SENTINEL:
-        endpoints = tuple(settings.sentinels)
-    elif settings.mode is RedisMode.CLUSTER:
-        endpoints = tuple(settings.cluster_startup_nodes) or (
-            format_redis_endpoint(settings.host, settings.port),
-        )
-    else:
-        return is_redis_loopback_host(settings.host)
-    return bool(endpoints) and all(
-        is_redis_loopback_host(
-            parse_redis_endpoint(endpoint, setting_name="transport_endpoint")[0]
-        )
-        for endpoint in endpoints
+def _redis_transport_is_provably_loopback(settings: RedisSettings) -> bool:
+    """Return whether the configured transport is provably local.
+
+    Sentinel and Cluster discovery can resolve non-loopback masters/shards, so
+    loopback seed addresses alone do not prove every eventual connection stays
+    local; only a direct standalone literal-loopback host does.
+    """
+    return settings.mode is RedisMode.STANDALONE and is_redis_loopback_host(
+        settings.host
     )
 
 
@@ -867,7 +861,7 @@ class RedisSettings(RedactedBaseSettings):
                 self.sentinel_password,
             )
         )
-        endpoints_are_loopback = _redis_configured_endpoints_are_loopback(self)
+        endpoints_are_loopback = _redis_transport_is_provably_loopback(self)
         if (
             self.ssl_enabled
             and not endpoints_are_loopback
