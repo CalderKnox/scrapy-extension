@@ -1359,5 +1359,5 @@ upgrading.
     (`.cursor`, `.codegraph`, `.benchmarks`, `.mcp.json`) now stays outside Git.
   - 29 unused test dependencies (see Changed: test group trimmed).
 
-_Historical pre-1.0 round narratives (Rounds 8, 8d, 9, and 10) live in
-[changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md)._
+Historical pre-1.0 round narratives (Rounds 8, 8d, 9, and 10) live in
+[changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md).
