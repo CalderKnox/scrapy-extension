@@ -385,14 +385,17 @@ class TestMemcachedConnect:
     ) -> None:
         """A server that accepts but never replies cannot wedge ``connect()``."""
         del socket_enabled
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server: socket.socket | None = None
         try:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             server.bind(("127.0.0.1", 0))
             server.listen(1)
         except PermissionError:
-            server.close()
+            if server is not None:
+                server.close()
             pytest.skip("loopback bind unavailable: local TCP bind is restricted")
+        assert server is not None
         _host, port = server.getsockname()
         accepted = Event()
         release_server = Event()
