@@ -33,6 +33,7 @@ with active code or documentation, the active source wins.
 | [insight/](insight/) | Round-based SPEC/PLAN/TASK records, deep-insight reports, execution index, and ledger |
 | [codebase-maps/](codebase-maps/) | Source-bound architecture maps and deep-code snapshots |
 | [superpowers/](superpowers/) | Historical implementation plans and design specs |
+| [Changelog round notes](changelog-round-notes.md) | Pre-1.0 changelog round narratives moved out of `[Unreleased]` |
 | [November 2026 codebase map](codebase-maps/codegraph-deep-map-2026-11-25.md) | Historical snapshot of commit `d0b49f1` |
 | [Codebase deep insight](codebase-deep-insight.md) | Historical 2026-07 component deep dive, superseded by the active architecture docs |
 | [Devil's Critic Code Review 2026-06-15](code-review-2026-06-15.md) | Round-81 full-codebase critical review |

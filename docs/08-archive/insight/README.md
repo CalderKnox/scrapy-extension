@@ -22,6 +22,8 @@ when an archived record differs from present behavior.
   post-R144 maintenance audit; 14 runtime-verified open findings.
 - [Baseline spec](SPEC.md) · [baseline plan](PLAN.md) — original hardening
   pass context.
+- [Changelog round notes](../changelog-round-notes.md) — pre-1.0 changelog
+  round narratives (Rounds 8, 8d, 9, and 10) moved out of `[Unreleased]`.
 - [Archive root](../README.md)
 
 Round records use the `PLAN-*`, `SPEC-*`, and `TASK-*` prefixes. Later numbered
