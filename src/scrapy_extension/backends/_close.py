@@ -17,9 +17,19 @@ diagnostic at all). This module is the shared discipline:
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-__all__ = ["close_handles", "swallow_close_failures"]
+__all__ = ["close_handles", "log_suppressed_cleanup_error", "swallow_close_failures"]
+
+
+def log_suppressed_cleanup_error(logger: logging.Logger, message: str) -> None:
+    """Emit one static cleanup diagnostic without masking the caller's outcome."""
+    try:
+        logger.debug(message)
+    except BaseException:
+        # Diagnostics must not stop later handle cleanup or replace terminal errors.
+        pass
 
 
 class swallow_close_failures:

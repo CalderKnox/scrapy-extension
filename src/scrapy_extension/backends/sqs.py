@@ -49,7 +49,10 @@ except ImportError as e:
         "SQS backend requires 'boto3'. Install with: pip install scrapy-extension[sqs]"
     ) from e
 
-from scrapy_extension.backends._close import swallow_close_failures
+from scrapy_extension.backends._close import (
+    log_suppressed_cleanup_error,
+    swallow_close_failures,
+)
 from scrapy_extension.backends._redaction import _diagnostic_repr
 from scrapy_extension.backends.base import (
     Backend,
@@ -1690,11 +1693,7 @@ _swallow = swallow_close_failures
 
 def _log_suppressed_cleanup_error() -> None:
     """Report a suppressed cleanup failure after its exception context unwinds."""
-    try:
-        logger.debug("Suppressed SQS cleanup error")
-    except BaseException:
-        # A diagnostic handler must not turn best-effort teardown into a failure.
-        pass
+    log_suppressed_cleanup_error(logger, "Suppressed SQS cleanup error")
 
 
 def _log_malformed_message_delete_failure() -> None:

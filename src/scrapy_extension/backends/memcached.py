@@ -40,7 +40,11 @@ except ImportError as e:
         "Install with: pip install scrapy-extension[memcached]"
     ) from e
 
-from scrapy_extension.backends._close import close_handles, swallow_close_failures
+from scrapy_extension.backends._close import (
+    close_handles,
+    log_suppressed_cleanup_error,
+    swallow_close_failures,
+)
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -887,11 +891,7 @@ _swallow = swallow_close_failures
 
 def _log_suppressed_cleanup_error() -> None:
     """Report a suppressed cleanup failure after its exception context unwinds."""
-    try:
-        logger.debug("Suppressed memcached cleanup error")
-    except BaseException:
-        # A diagnostic handler must not turn best-effort teardown into a failure.
-        pass
+    log_suppressed_cleanup_error(logger, "Suppressed memcached cleanup error")
 
 
 def _close_failed_candidate(candidate: Any) -> None:

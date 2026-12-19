@@ -27,6 +27,10 @@ from threading import Condition, Event, Lock, RLock, Thread, current_thread
 from time import monotonic
 from typing import Any, cast
 
+from scrapy_extension.backends._close import (
+    log_suppressed_cleanup_error,
+    swallow_close_failures,
+)
 from scrapy_extension.backends._generation import (
     GenerationLeaseGate,
     GenerationRecord,
@@ -2687,29 +2691,9 @@ def _message_bytes(msg: Any) -> bytes:
     return str(msg).encode("utf-8")
 
 
-class _suppress_pulsar_errors:
-    """Suppress regular cleanup errors while preserving control exceptions."""
-
-    def __init__(self) -> None:
-        self.did_suppress = False
-
-    def __enter__(self) -> _suppress_pulsar_errors:
-        self.did_suppress = False
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        if exc_type is None:
-            return False
-        if not isinstance(exc, Exception):
-            return False
-        self.did_suppress = True
-        return True
+_suppress_pulsar_errors = swallow_close_failures
 
 
 def _log_suppressed_cleanup_error() -> None:
     """Report a suppressed cleanup failure after its exception context unwinds."""
-    try:
-        logger.debug("Suppressed pulsar cleanup error")
-    except BaseException:
-        # Diagnostics must not stop later handle cleanup or replace terminal errors.
-        pass
+    log_suppressed_cleanup_error(logger, "Suppressed pulsar cleanup error")
