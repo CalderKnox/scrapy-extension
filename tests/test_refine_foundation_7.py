@@ -76,12 +76,12 @@ def test_environment_complex_list_overrides_invalid_dotenv_json(
     dotenv = tmp_path / ".env"
     dotenv.write_text("SCRAPY_KAFKA_CLUSTER_BROKERS=not-json\n", encoding="utf-8")
     monkeypatch.setenv(
-        "SCRAPY_KAFKA_CLUSTER_BROKERS", '["broker1:9092","broker2:9093"]'
+        "SCRAPY_KAFKA_CLUSTER_BROKERS", '["localhost:9092","localhost:9093"]'
     )
 
-    settings = KafkaSettings(_env_file=dotenv)
+    settings = KafkaSettings(mode="cluster", _env_file=dotenv)
 
-    assert settings.cluster_brokers == ["broker1:9092", "broker2:9093"]
+    assert settings.cluster_brokers == ["localhost:9092", "localhost:9093"]
 
 
 def test_init_complex_list_overrides_invalid_environment_json(
@@ -89,20 +89,20 @@ def test_init_complex_list_overrides_invalid_environment_json(
 ) -> None:
     monkeypatch.setenv("SCRAPY_KAFKA_CLUSTER_BROKERS", "not-json")
 
-    settings = KafkaSettings(cluster_brokers=["broker1:9092"])
+    settings = KafkaSettings(mode="cluster", cluster_brokers=["localhost:9092"])
 
-    assert settings.cluster_brokers == ["broker1:9092"]
+    assert settings.cluster_brokers == ["localhost:9092"]
 
 
 def test_environment_complex_list_overrides_invalid_secret_file_json(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (tmp_path / "SCRAPY_KAFKA_CLUSTER_BROKERS").write_text("not-json", encoding="utf-8")
-    monkeypatch.setenv("SCRAPY_KAFKA_CLUSTER_BROKERS", '["broker1:9092"]')
+    monkeypatch.setenv("SCRAPY_KAFKA_CLUSTER_BROKERS", '["localhost:9092"]')
 
-    settings = KafkaSettings(_secrets_dir=tmp_path)
+    settings = KafkaSettings(mode="cluster", _secrets_dir=tmp_path)
 
-    assert settings.cluster_brokers == ["broker1:9092"]
+    assert settings.cluster_brokers == ["localhost:9092"]
 
 
 def test_unshadowed_invalid_complex_json_still_fails(

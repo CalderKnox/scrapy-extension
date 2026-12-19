@@ -834,6 +834,21 @@ class KafkaSettings(RedactedBaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _require_mode_scoped_topology(self) -> KafkaSettings:
+        """Reject topology inputs ignored by the selected deployment mode."""
+        if self.mode is not KafkaMode.CLUSTER and self.cluster_brokers:
+            raise ConfigurationError(
+                "Kafka cluster_brokers requires mode='cluster'.",
+                setting_name="cluster_brokers",
+            )
+        if self.mode is not KafkaMode.CONFLUENT and self.confluent_bootstrap_servers:
+            raise ConfigurationError(
+                "Kafka confluent_bootstrap_servers requires mode='confluent'.",
+                setting_name="confluent_bootstrap_servers",
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_delivery_policy(self) -> KafkaSettings:
         """Require confirmed sends and a coherent new-topic durability policy."""
         validate_kafka_delivery_policy(

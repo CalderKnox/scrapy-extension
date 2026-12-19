@@ -953,6 +953,16 @@ def _validate_mongodb_transport_security(
     normalized_mongos_routers = _validate_mongodb_seed_endpoints(
         mongos_routers, "mongos_routers"
     )
+    if normalized_replica_set_members and mode is not MongoDBMode.REPLICA_SET:
+        raise ConfigurationError(
+            "MongoDB replica_set_members require mode='replica_set'.",
+            setting_name="replica_set_members",
+        )
+    if normalized_mongos_routers and mode is not MongoDBMode.SHARDED_CLUSTER:
+        raise ConfigurationError(
+            "MongoDB mongos_routers require mode='sharded_cluster'.",
+            setting_name="mongos_routers",
+        )
     if type(tls_enabled) is not bool:
         raise ConfigurationError(
             "MongoDB tls_enabled must be a boolean.", setting_name="tls_enabled"
@@ -1407,7 +1417,8 @@ class MongoDBSettings(RedactedBaseSettings):
             )
         if self.mode == MongoDBMode.REPLICA_SET:
             # PyMongo parses URI options case-insensitively, so match any-case
-            # ``replicaSet`` via the parsed query (helper at line 539) rather than
+            # ``replicaSet`` via the parsed query
+            # (helper ``_mongodb_uri_option_pairs``) rather than
             # a case-sensitive substring — the latter rejects valid lowercase/
             # UPPER forms and false-matches a substring nested in another
             # option's value (e.g. ``?appname=replicaSet=x``).

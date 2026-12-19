@@ -437,6 +437,16 @@ class ElasticSearchSettings(RedactedBaseSettings):
             raise ConfigurationError(
                 "Elasticsearch mode is unsupported.", setting_name="mode"
             )
+        if self.cloud_id is not None and self.mode is not ElasticSearchMode.CLOUD:
+            if type(self.cloud_id) is not str:
+                raise ConfigurationError(
+                    "cloud_id must be a string when explicitly configured.",
+                    setting_name="cloud_id",
+                )
+            raise ConfigurationError(
+                "ElasticSearch cloud_id requires mode='cloud'.",
+                setting_name="cloud_id",
+            )
         if self.mode == ElasticSearchMode.CLOUD:
             if self.cloud_id is not None and type(self.cloud_id) is not str:
                 raise ConfigurationError(

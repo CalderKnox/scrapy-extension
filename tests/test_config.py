@@ -435,7 +435,11 @@ def test_mongodb_replica_set_members_empty_element_rejected():
     from scrapy_extension.settings import MongoDBSettings
 
     with pytest.raises(ConfigurationError):
-        MongoDBSettings(replica_set_members=["host1:27017", ""])
+        MongoDBSettings(
+            mode="replica_set",
+            replica_set_name="rs",
+            replica_set_members=["host1:27017", ""],
+        )
 
 
 def test_mongodb_replica_set_name_whitespace_rejected():
@@ -1124,7 +1128,12 @@ def test_mongodb_seed_endpoints_normalize_bracketed_and_bare_ipv6():
     """IPv6 remains supported while the generated authority stays unambiguous."""
     from scrapy_extension.settings import MongoDBSettings
 
-    settings = MongoDBSettings(replica_set_members=["[::1]:27017", "2001:db8::7"])
+    settings = MongoDBSettings(
+        mode="replica_set",
+        replica_set_name="rs",
+        replica_set_members=["[::1]:27017", "2001:db8::7"],
+        allow_remote_plaintext=True,
+    )
 
     assert settings.replica_set_members == ["[::1]:27017", "[2001:db8::7]"]
 

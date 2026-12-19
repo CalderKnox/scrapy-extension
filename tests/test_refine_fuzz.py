@@ -454,7 +454,7 @@ def _hostile_settings_cases() -> list[Any]:
         ),
         lambda h: RedisSettings(password=h),
         lambda h: KafkaSettings(bootstrap_servers=h),
-        lambda h: KafkaSettings(cluster_brokers=h),
+        lambda h: KafkaSettings(mode="cluster", cluster_brokers=h),
         lambda h: MongoDBSettings(uri=h),
         lambda h: MongoDBSettings(
             mode="replica_set", replica_set_name="rs", replica_set_members=h
