@@ -138,13 +138,16 @@ an access-control mechanism.
 
 ### TLS / scheme guards (round-6 SEC-1..7 + round-9 SV3/SV4)
 
-The settings layer rejects insecure transport configurations at startup,
-before any network call. Each guard raises `ConfigurationError` with
-`setting_name` and `setting_value` context attributes.
+Settings-layer validation guards reject insecure transport configurations at
+startup, before any network call, raising `ConfigurationError` with
+`setting_name` and `setting_value` context attributes where available. Two rows
+are different in kind: SEC-1 is a repr-redaction helper in
+`backends/_redaction.py`, and SEC-7 revalidates credentials on the connect
+path before client construction.
 
 | Guard | Where | What it catches |
 |---|---|---|
-| SEC-1 | `backends/_redaction.py` | accidental credential exposure in repr-based client-config displays |
+| SEC-1 | `backends/_redaction.py` | repr-redaction helper (not a `ConfigurationError` guard): accidental credential exposure in repr-based client-config displays |
 | SEC-2 | `settings/mongodb.py` `validate_mongodb_transport_security` | `tls_allow_invalid_certificates=True` in production modes (disables cert verification) |
 | SEC-3 | `settings/elasticsearch.py` | credentials sent over cleartext `http://` |
 | SEC-4 | `settings/{sqs,dynamodb}.py` `_validate_endpoint_url_scheme` | `endpoint_url` without `http://` or `https://` scheme |
@@ -154,8 +157,8 @@ before any network call. Each guard raises `ConfigurationError` with
 | Redis endpoint boundary | `settings/redis.py` | URI/userinfo, path/query/fragment, control/whitespace, malformed DNS/IP, or invalid port in a scalar/node address; raw address is omitted from the error |
 | Endpoint grammar | `settings/{_endpoint_validation,_broker_endpoints,redis,mongodb,memcached,rabbitmq,pulsar,sqs,dynamodb}.py` | legacy numeric IPv4 lookalikes including `127.1`, `0177.0.0.1`, `2130706433`, `0x7f.0.0.1`, and bare `0x` labels such as `0x.1`; MongoDB replica/mongos seeds and URI authorities use the same strict seed grammar; rejected addresses are not echoed |
 | trusted network | `settings/memcached.py` | non-loopback unauthenticated plaintext without explicit `allow_remote_plaintext=True` acknowledgement |
-| SEC-7 | `backends/{sqs,dynamodb}.py` connect path | AWS credential XOR — half-configured `aws_access_key_id` / `aws_secret_access_key` caught before connect |
-| round-9 | `settings/{sqs,dynamodb}.py` `_validate_aws_credentials_both_or_neither` | both-or-neither AWS credential enforcement at config time (config-path sibling of SEC-7's connect-path check) |
+| SEC-7 | `backends/{sqs,dynamodb}.py` connect path | connect-time AWS credential XOR — half-configured `aws_access_key_id` / `aws_secret_access_key` caught by `validate_aws_credentials` with `ConfigurationError` before client construction |
+| round-9 | `settings/_aws.py` `validate_aws_credentials` (called by `settings/{sqs,dynamodb}.py` `_validate_aws_credentials_both_or_neither`) | both-or-neither AWS credential enforcement at config time (config-path sibling of SEC-7's connect-path check) |
 
 ### Input validation
 

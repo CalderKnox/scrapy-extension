@@ -113,7 +113,11 @@ These Stable contracts are security-relevant and fail closed:
 - Circuit-breaker transition observers are emitted outside the breaker lock but
   serialized in state-machine order; observer failures are swallowed.
 
-### Fresh hooks / settings (may evolve in a minor bump)
+### Fresh hooks and settings
+
+Newer surfaces are grouped here with their explicit tier: **Experimental**
+entries may still evolve in a minor bump with changelog notice, while
+**Stable** entries follow the general pre-1.0 rule above.
 
 | Surface | Tier | Why |
 |---|---|---|
