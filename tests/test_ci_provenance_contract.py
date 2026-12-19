@@ -419,7 +419,8 @@ def test_release_workflow_requires_a_green_ci_run_for_the_tagged_commit() -> Non
     assert "select(.headSha == $sha)" in run
     assert 'select(.status == "completed")' in run
     assert 'select(.event == "push" and .conclusion == "success")' in run
-    assert 'select(.event == "push" and .conclusion != "success")' in run
+    assert '[.[] | select(.conclusion != "success")] | length' in run
+    assert 'select(.event == "push" and .conclusion != "success")' not in run
     assert '[[ "$green" -lt 1 || "$red" -ne 0 ]]' in run
 
     # The gate must run before the release object exists.

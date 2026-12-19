@@ -114,7 +114,8 @@ def test_release_ci_precondition_requires_a_successful_push_event_run() -> None:
     assert 'select(.event == "push" and .conclusion == "success")' in run
     # Non-successful completed runs still block, regardless of which event made
     # them, so a failing PR or dispatch run for the same commit is not ignored.
-    assert 'select(.event == "push" and .conclusion != "success")' in run
+    assert '[.[] | select(.conclusion != "success")] | length' in run
+    assert 'select(.event == "push" and .conclusion != "success")' not in run
     assert "select(.headSha == $sha)" in run
     assert 'select(.status == "completed")' in run
 
