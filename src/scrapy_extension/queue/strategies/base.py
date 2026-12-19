@@ -27,6 +27,33 @@ if TYPE_CHECKING:
     from scrapy_extension.backends.base import QueueBackend
     from scrapy_extension.backends.connectors import ConnectionManager
 
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+
+
+def _safe_class_name(cls: object) -> str:
+    """Return a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _safe_type_name(value: object) -> str:
+    """Return the type name of ``value`` without hostile metaclass dispatch."""
+    try:
+        value_type = type(value)
+    except BaseException:
+        return "object"
+    return _safe_class_name(value_type)
+
+
+def _safe_value_repr(value: object) -> str:
+    """Render an exact string value without invoking hostile repr hooks."""
+    if type(value) is str:
+        return repr(value)
+    return f"<{_safe_type_name(value)}>"
+
 
 def normalize_queue_timeout(timeout: float) -> float:
     """Return a finite non-negative queue timeout.
@@ -136,19 +163,44 @@ class _BoundQueueAckToken(_QueueAckToken):
                 settle = self._backend.nack
             settle(self._queue_name, token=self._token)
         except BaseException:
-            with self._state_lock:
-                self._settlement_in_progress = False
+            # Clear the reservation with bounded retry so an interruption
+            # while clearing cannot leave the token permanently unresettable.
+            for attempt in range(3):
+                try:
+                    with self._state_lock:
+                        self._settlement_in_progress = False
+                    break
+                except BaseException:
+                    if attempt == 2:
+                        break
             raise
 
-        with self._state_lock:
-            self._state = terminal_state
-            self._settlement_in_progress = False
+        # The backend settlement already succeeded. Publish the terminal
+        # state with bounded rollback/retry so a process-control signal or
+        # hostile assignment between the two fields cannot strand the token in
+        # ``pending`` with settlement permanently reserved. The original
+        # interruption is still re-raised after publication succeeds.
+        publication_error: BaseException | None = None
+        for attempt in range(3):
+            try:
+                with self._state_lock:
+                    self._state = terminal_state
+                    self._settlement_in_progress = False
+                break
+            except BaseException as error:
+                if publication_error is None:
+                    publication_error = error
+                if attempt == 2:
+                    break
+        if publication_error is not None:
+            raise publication_error
 
     def __repr__(self) -> str:
         """Return diagnostics without exposing the raw token's representation."""
         return (
-            f"_BoundQueueAckToken(backend={type(self._backend).__name__}, "
-            f"queue_name={self._queue_name!r}, token_type={type(self._token).__name__}, "
+            f"_BoundQueueAckToken(backend={_safe_type_name(self._backend)}, "
+            f"queue_name={_safe_value_repr(self._queue_name)}, "
+            f"token_type={_safe_type_name(self._token)}, "
             f"state={self.state!r})"
         )
 
@@ -162,7 +214,11 @@ class _PreparedQueuePush:
 
     def commit(self, item: bytes, *, require_durable: bool = False) -> bool:
         """Commit ``item`` once; only literal ``True`` is durability evidence."""
-        return self._commit(item, require_durable) is True
+        try:
+            return self._commit(item, require_durable) is True
+        except BaseException:
+            item = b""
+            raise
 
     @classmethod
     def local(
@@ -175,14 +231,18 @@ class _PreparedQueuePush:
         """Build a known-process-local route with a pre-mutation durability gate."""
 
         def commit(item: bytes, require_durable: bool) -> bool:
-            if require_durable:
-                raise QueueError(
-                    f"Selected queue route {strategy_name} is not worker-crash durable",
-                    queue_name=queue_name,
-                    operation="push",
-                )
-            publish(item)
-            return False
+            try:
+                if require_durable:
+                    raise QueueError(
+                        f"Selected queue route {strategy_name} is not worker-crash durable",
+                        queue_name=queue_name,
+                        operation="push",
+                    )
+                publish(item)
+                return False
+            except BaseException:
+                item = b""
+                raise
 
         return cls(backend_route=False, _commit=commit)
 
@@ -236,13 +296,19 @@ class QueueStrategy(ABC):
     def _bind_single_queue(self, queue_name: str) -> None:
         """Bind in-process state to exactly one logical queue name."""
         with self._queue_binding_lock:
-            if self._bound_queue_name is None:
+            bound_queue_name = self._bound_queue_name
+            if bound_queue_name is None:
                 self._bound_queue_name = queue_name
                 return
-            if self._bound_queue_name != queue_name:
+            if (
+                type(queue_name) is not str
+                or type(bound_queue_name) is not str
+                or bound_queue_name != queue_name
+            ):
+                del queue_name
                 raise ValueError(
-                    f"{type(self).__name__} is already bound to logical queue "
-                    f"{self._bound_queue_name!r}; cannot reuse it for {queue_name!r}"
+                    "Queue strategy is already bound to logical queue; "
+                    "cannot reuse it for another queue"
                 )
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
@@ -274,17 +340,21 @@ class QueueStrategy(ABC):
         """
 
         def publish(item: bytes) -> None:
-            self.push(
-                queue_name,
-                item,
-                priority=priority,
-                delay=delay,
-                source=source,
-            )
+            try:
+                self.push(
+                    queue_name,
+                    item,
+                    priority=priority,
+                    delay=delay,
+                    source=source,
+                )
+            except BaseException:
+                item = b""
+                raise
 
         return _PreparedQueuePush.local(
             queue_name=queue_name,
-            strategy_name=type(self).__name__,
+            strategy_name=_safe_type_name(self),
             publish=publish,
         )
 
@@ -297,12 +367,16 @@ class QueueStrategy(ABC):
         """Freeze a physical backend route and bind receipt to its exact push."""
 
         def commit(item: bytes, require_durable: bool) -> bool:
-            return self._push_backend_prepared(
-                queue_name,
-                item,
-                priority=priority,
-                require_durable=require_durable,
-            )
+            try:
+                return self._push_backend_prepared(
+                    queue_name,
+                    item,
+                    priority=priority,
+                    require_durable=require_durable,
+                )
+            except BaseException:
+                item = b""
+                raise
 
         return _PreparedQueuePush(backend_route=True, _commit=commit)
 
@@ -315,12 +389,16 @@ class QueueStrategy(ABC):
         require_durable: bool = False,
     ) -> bool:
         """Execute one prepared backend push and normalize its private receipt."""
-        receipt = self._connection_manager._push_queue_with_durability(
-            queue_name,
-            item,
-            priority,
-            require_durable=require_durable,
-        )
+        try:
+            receipt = self._connection_manager._push_queue_with_durability(
+                queue_name,
+                item,
+                priority,
+                require_durable=require_durable,
+            )
+        except BaseException:
+            item = b""
+            raise
         return receipt.worker_crash_durable is True
 
     @abstractmethod

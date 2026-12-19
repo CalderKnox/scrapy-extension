@@ -95,7 +95,7 @@ def test_pop_with_ack_preserves_token_after_local_deadline(mocker):
 
 
 def test_next_release_lookup_inspects_wheel_size_not_held_entries():
-    """100k held entries still require exactly one scan of the slot minima."""
+    """100k held entries require neither a held-entry scan nor a full slot scan."""
 
     class IterationForbiddenDeque(deque):
         def __iter__(self):
@@ -119,7 +119,9 @@ def test_next_release_lookup_inspects_wheel_size_not_held_entries():
     s._slot_min_deadlines = minima
 
     assert s._next_release_at() == 5.0
-    assert minima.inspected == wheel_size
+    # Release lookup uses the maintained slot-release heap instead of
+    # iterating every slot's cached minimum on each pop.
+    assert minima.inspected == 0
 
 
 def test_next_release_cache_matches_brute_force_randomized():

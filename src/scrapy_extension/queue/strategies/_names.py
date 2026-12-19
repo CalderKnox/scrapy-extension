@@ -8,6 +8,10 @@ import threading
 from typing import TYPE_CHECKING
 
 from scrapy_extension.exceptions import ConfigurationError
+from scrapy_extension.queue.strategies.base import (
+    _safe_type_name,
+    _safe_value_repr,
+)
 
 if TYPE_CHECKING:
     from scrapy_extension.backends.connectors import ConnectionManager
@@ -54,8 +58,14 @@ _UNSUPPORTED_FANOUT_BACKENDS = {
 
 def _backend_type_name(connection_manager: ConnectionManager) -> str | None:
     """Return the manager's normalized backend registry name when available."""
-    raw = getattr(connection_manager, "backend_type", None)
-    value = getattr(raw, "value", raw)
+    try:
+        raw = getattr(connection_manager, "backend_type", None)
+    except Exception:
+        return None
+    try:
+        value = getattr(raw, "value", raw)
+    except Exception:
+        return None
     if type(value) is str:
         return value
     if isinstance(value, str):
@@ -77,8 +87,9 @@ def ensure_fanout_backend_supported(
     if reason is None:
         return
     raise ConfigurationError(
-        f"Queue strategy {strategy!r} is incompatible with backend "
-        f"{backend_type!r}: {reason}. Use 'passthrough' with this backend.",
+        f"Queue strategy {_safe_value_repr(strategy)} is incompatible with backend "
+        f"{_safe_value_repr(backend_type)}: {reason}. "
+        "Use 'passthrough' with this backend.",
         setting_name="SCRAPY_QUEUE_STRATEGY",
         setting_value=strategy,
     )
@@ -138,6 +149,7 @@ def physical_strategy_queue_name(
         type(name_generation) is not str
         or name_generation not in _FANOUT_NAME_GENERATIONS
     ):
+        name_generation = ""
         raise ValueError("name_generation must be 'v2' or 'legacy_v1'")
     for field_name, field_value in (
         ("queue_name", queue_name),
@@ -146,9 +158,10 @@ def physical_strategy_queue_name(
         ("legacy_name", legacy_name),
     ):
         if type(field_value) is not str:
-            raise ValueError(
-                f"{field_name} must be a string, got <{type(field_value).__name__}>"
-            )
+            type_name = _safe_type_name(field_value)
+            field_value = None
+            queue_name = namespace = discriminator = legacy_name = ""
+            raise ValueError(f"{field_name} must be a string, got <{type_name}>")
     backend_type = _backend_type_name(connection_manager)
     legacy_supported = backend_type in _LEGACY_COLON_QUEUE_BACKENDS
     rabbit_name_fits = backend_type != "rabbitmq" or (
@@ -197,9 +210,10 @@ def strategy_queue_name(
         ("discriminator", discriminator),
     ):
         if type(part) is not str:
-            raise ValueError(
-                f"{field_name} must be a string, got <{type(part).__name__}>"
-            )
+            type_name = _safe_type_name(part)
+            part = None
+            queue_name = namespace = discriminator = ""
+            raise ValueError(f"{field_name} must be a string, got <{type_name}>")
         encoded = part.encode("utf-8", "surrogatepass")
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)

@@ -47,6 +47,7 @@ from scrapy_extension.queue.strategies._names import (
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     _PreparedQueuePush,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -101,24 +102,35 @@ class WorkStealingQueueStrategy(QueueStrategy):
         """
         super().__init__(connection_manager)
         ensure_fanout_backend_supported(connection_manager, strategy="work_stealing")
+        steal_timeout_invalid = False
         try:
             normalized_steal_timeout = normalize_queue_timeout(steal_timeout)
         except ValueError:
+            steal_timeout_invalid = True
+            normalized_steal_timeout = 0.0
+        if steal_timeout_invalid:
+            type_name = _safe_type_name(steal_timeout)
+            steal_timeout = 0.0
             raise ValueError(
-                "steal_timeout must be finite and >= 0, "
-                f"got <{type(steal_timeout).__name__}>"
-            ) from None
+                f"steal_timeout must be finite and >= 0, got <{type_name}>"
+            )
         if worker_id is not None and (type(worker_id) is not str or not worker_id):
+            type_name = _safe_type_name(worker_id)
+            worker_id = ""
             raise ValueError(
-                "worker_id must be a non-empty string or None, "
-                f"got <{type(worker_id).__name__}>"
+                f"worker_id must be a non-empty string or None, got <{type_name}>"
             )
         if worker_id is not None:
-            _validate_key_name(worker_id, "worker_id")
+            try:
+                _validate_key_name(worker_id, "worker_id")
+            except BaseException:
+                worker_id = ""
+                raise
         if type(name_generation) is not str or name_generation not in {
             "v2",
             "legacy_v1",
         }:
+            name_generation = ""
             raise ValueError("name_generation must be 'v2' or 'legacy_v1'")
         self._name_generation = name_generation
         self._worker_id = worker_id if worker_id is not None else uuid.uuid4().hex
@@ -139,16 +151,23 @@ class WorkStealingQueueStrategy(QueueStrategy):
             except BaseException:
                 pass
         if isinstance(peer_ids, (str, bytes)):
+            peer_ids = ()
             raise ValueError("peer_ids must be an iterable of non-empty strings")
+        peer_iterator_failed = False
         try:
             peer_iterator = iter(peer_ids)
         except Exception:
-            raise ValueError(
-                "peer_ids must be an iterable of non-empty strings"
-            ) from None
+            peer_iterator_failed = True
+            peer_iterator = None
+        if peer_iterator_failed:
+            peer_ids = ()
+            raise ValueError("peer_ids must be an iterable of non-empty strings")
+        assert peer_iterator is not None
         normalized_peers: list[str] = []
         seen_peers = {self._worker_id}
         examined_peers = 0
+        peer: object = None
+        peer_iteration_failed = False
         try:
             for peer in peer_iterator:
                 examined_peers += 1
@@ -157,11 +176,17 @@ class WorkStealingQueueStrategy(QueueStrategy):
                         f"peer_ids must contain at most {MAX_STEAL_PEERS} peers"
                     )
                 if type(peer) is not str or not peer:
+                    type_name = _safe_type_name(peer)
+                    peer = None
                     raise ValueError(
                         "peer_ids must contain only non-empty strings, "
-                        f"got <{type(peer).__name__}>"
+                        f"got <{type_name}>"
                     )
-                _validate_key_name(peer, "peer_id")
+                try:
+                    _validate_key_name(peer, "peer_id")
+                except BaseException:
+                    peer = None
+                    raise
                 if peer in seen_peers:
                     continue
                 seen_peers.add(peer)
@@ -171,9 +196,17 @@ class WorkStealingQueueStrategy(QueueStrategy):
                         f"peer_ids must contain at most {MAX_STEAL_PEERS} peers"
                     )
         except ValueError:
+            peer_ids = ()
+            normalized_peers.clear()
+            peer = None
             raise
         except Exception:
-            raise ValueError("peer_ids must contain only non-empty strings") from None
+            peer_iteration_failed = True
+        if peer_iteration_failed:
+            peer_ids = ()
+            normalized_peers.clear()
+            peer = None
+            raise ValueError("peer_ids must contain only non-empty strings")
         self._peer_ids = tuple(normalized_peers)
         self._steal_timeout = normalized_steal_timeout
         self._steal_idx = 0
@@ -188,9 +221,9 @@ class WorkStealingQueueStrategy(QueueStrategy):
     @staticmethod
     def _require_queue_name(queue_name: object) -> None:
         if type(queue_name) is not str:
-            raise ValueError(
-                f"queue_name must be a string, got <{type(queue_name).__name__}>"
-            )
+            type_name = _safe_type_name(queue_name)
+            queue_name = ""
+            raise ValueError(f"queue_name must be a string, got <{type_name}>")
 
     def _own_queue(self, queue_name: str) -> str:
         return self._worker_queue(queue_name, self._worker_id)
@@ -206,9 +239,9 @@ class WorkStealingQueueStrategy(QueueStrategy):
         """
         self._require_queue_name(queue_name)
         if type(worker_id) is not str:
-            raise ValueError(
-                f"worker_id must be a string, got <{type(worker_id).__name__}>"
-            )
+            type_name = _safe_type_name(worker_id)
+            worker_id = ""
+            raise ValueError(f"worker_id must be a string, got <{type_name}>")
         key = (queue_name, worker_id)
         cached = self._physical_names.get(key)
         if cached is not None:
@@ -233,11 +266,15 @@ class WorkStealingQueueStrategy(QueueStrategy):
     def _acquire_steal_lock(self, deadline: float | None) -> bool:
         """Acquire the steal cursor lock without overshooting ``deadline``.
 
-        A contending caller still waits for a non-blocking ``timeout=0`` pop
-        (preserving serialized steal scans), while a timed pop waits at most
-        its remaining caller budget.  An uncontended acquisition takes the
-        fast non-blocking path so the caller-supplied timeout reaches the
-        blocking own-queue fallback unchanged.
+        The lock remains held across peer backend probes because concurrent
+        steal scans must serialize: they share the round-robin cursor, and the
+        concurrency regression pins that a second scanner cannot issue a peer
+        probe while the first is in flight. A contending caller still waits
+        for a non-blocking ``timeout=0`` pop (preserving that serialized scan
+        contract), while a timed pop waits at most its remaining caller
+        budget. An uncontended acquisition takes the fast non-blocking path so
+        the caller-supplied timeout reaches the blocking own-queue fallback
+        unchanged.
         """
         if self._steal_lock.acquire(blocking=False):
             return True

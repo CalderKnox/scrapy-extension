@@ -27,6 +27,7 @@ from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     QueueStrategyRestoreError,
     _PreparedQueuePush,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -57,16 +58,26 @@ def _require_finite(value: object, name: str) -> float:
     except Exception:
         valid = False
     if not valid:
-        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+        type_name = _safe_type_name(value)
+        value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     typed_value = cast("int | float", value)
+    conversion_failed = False
     try:
         normalized = float(typed_value)
     except Exception:
-        raise ValueError(
-            f"{name} must be finite, got <{type(value).__name__}>"
-        ) from None
+        conversion_failed = True
+        normalized = 0.0
+    if conversion_failed:
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     if not math.isfinite(normalized):
-        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     return normalized
 
 
@@ -129,10 +140,18 @@ class DelayQueueStrategy(QueueStrategy):
             ValueError: If default_delay is negative.
         """
         super().__init__(connection_manager)
-        default_delay = _require_finite(default_delay, "default_delay")
+        try:
+            default_delay = _require_finite(default_delay, "default_delay")
+        except BaseException:
+            default_delay = 0.0
+            clock = None  # type: ignore[assignment]
+            wall_clock = None  # type: ignore[assignment]
+            raise
         if default_delay < 0:
+            normalized_delay = default_delay
+            default_delay = 0.0
             raise ValueError(
-                f"default_delay must be finite and >= 0, got {default_delay}"
+                f"default_delay must be finite and >= 0, got {normalized_delay}"
             )
         self._default_delay = default_delay
         self._clock = clock
@@ -151,13 +170,19 @@ class DelayQueueStrategy(QueueStrategy):
         # item twice or pop a different item after racing on the same heap head.
         self._state_lock = threading.RLock()
         if isinstance(max_held, bool) or not isinstance(max_held, int):
-            raise ValueError(f"max_held must be an integer, got {max_held!r}")
+            type_name = _safe_type_name(max_held)
+            max_held = 0
+            raise ValueError(f"max_held must be an integer, got <{type_name}>")
         self._max_held = max_held
         self._monitor: Monitor = monitor if monitor is not None else NullMonitor()
 
     def bind(self, queue_name: str) -> None:
         """Bind this in-process heap to one logical queue."""
-        self._bind_single_queue(queue_name)
+        try:
+            self._bind_single_queue(queue_name)
+        except BaseException:
+            queue_name = ""
+            raise
 
     def set_monitor(self, monitor: Monitor) -> None:
         """Inject a monitor after construction (R21-B wiring).
@@ -259,39 +284,47 @@ class DelayQueueStrategy(QueueStrategy):
         if effective <= 0:
 
             def commit(item: bytes, require_durable: bool) -> bool:
+                try:
+                    normalized_delay = _require_finite(delay, "delay")
+                    normalized_priority = _require_finite(priority, "priority")
+                    if normalized_delay < 0:
+                        raise ValueError(f"delay must be >= 0, got {normalized_delay}")
+                    with self._state_lock:
+                        return self._push_backend_prepared(
+                            queue_name,
+                            item,
+                            priority=normalized_priority,
+                            require_durable=require_durable,
+                        )
+                except BaseException:
+                    item = b""
+                    raise
+
+            return _PreparedQueuePush(backend_route=True, _commit=commit)
+
+        def publish(item: bytes) -> None:
+            try:
                 normalized_delay = _require_finite(delay, "delay")
                 normalized_priority = _require_finite(priority, "priority")
                 if normalized_delay < 0:
                     raise ValueError(f"delay must be >= 0, got {normalized_delay}")
                 with self._state_lock:
-                    return self._push_backend_prepared(
-                        queue_name,
-                        item,
-                        priority=normalized_priority,
-                        require_durable=require_durable,
+                    now = _require_finite(self._clock(), "clock value")
+                    ready_at = _require_finite(now + effective, "ready_at")
+                    heapq.heappush(
+                        self._holding,
+                        (ready_at, next(self._seq), item, normalized_priority),
                     )
-
-            return _PreparedQueuePush(backend_route=True, _commit=commit)
-
-        def publish(item: bytes) -> None:
-            normalized_delay = _require_finite(delay, "delay")
-            normalized_priority = _require_finite(priority, "priority")
-            if normalized_delay < 0:
-                raise ValueError(f"delay must be >= 0, got {normalized_delay}")
-            with self._state_lock:
-                now = _require_finite(self._clock(), "clock value")
-                ready_at = _require_finite(now + effective, "ready_at")
-                heapq.heappush(
-                    self._holding,
-                    (ready_at, next(self._seq), item, normalized_priority),
-                )
-                held = len(self._holding)
-            self._emit_delay_depth(held)
-            self._warn_over_cap_once(held)
+                    held = len(self._holding)
+                self._emit_delay_depth(held)
+                self._warn_over_cap_once(held)
+            except BaseException:
+                item = b""
+                raise
 
         return _PreparedQueuePush.local(
             queue_name=queue_name,
-            strategy_name=type(self).__name__,
+            strategy_name=_safe_type_name(self),
             publish=publish,
         )
 
@@ -517,14 +550,24 @@ class DelayQueueStrategy(QueueStrategy):
                 return None
             snapshot_now = _require_finite(self._clock(), "clock value")
             snapshot_wall_time = _require_finite(self._wall_clock(), "wall clock value")
-            items = [
+            held_entries = list(self._holding)
+        # Sort on (ready_at, seq), whose seq tie-breaker is unique, and encode
+        # base64/JSON outside the state lock. held_entries is a coherent copy of
+        # the immutable heap records captured under the lock.
+        items: list[dict[str, Any]] = []
+        for ready_at, _seq, item, priority in sorted(
+            held_entries, key=lambda entry: (entry[0], entry[1])
+        ):
+            remaining = max(0.0, ready_at - snapshot_now)
+            if not math.isfinite(remaining):
+                raise ValueError(f"remaining delay must be finite, got {remaining}")
+            items.append(
                 {
-                    "remaining": max(0.0, ready_at - snapshot_now),
+                    "remaining": remaining,
                     "item_b64": base64.b64encode(item).decode("ascii"),
                     "priority": priority,
                 }
-                for ready_at, _seq, item, priority in sorted(self._holding)
-            ]
+            )
         return json.dumps(
             {
                 "version": 2,
@@ -618,8 +661,14 @@ class DelayQueueStrategy(QueueStrategy):
                 self._holding = rebuilt
                 self._seq = itertools.count(len(rebuilt))
             except BaseException:
-                self._holding = previous_holding
-                self._seq = previous_seq
+                for attempt in range(3):
+                    try:
+                        self._holding = previous_holding
+                        self._seq = previous_seq
+                        break
+                    except BaseException:
+                        if attempt == 2:
+                            break
                 raise
         # Restored held items are live again (or an existing heap was cleared);
         # publish the recovered depth so the gauge reflects the new heap.

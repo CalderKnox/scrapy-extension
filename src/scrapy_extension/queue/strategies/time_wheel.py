@@ -40,6 +40,7 @@ import itertools
 import json
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
@@ -50,6 +51,7 @@ from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     QueueStrategyRestoreError,
     _PreparedQueuePush,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -71,16 +73,26 @@ def _finite_number(value: object, name: str) -> float:
     except Exception:
         valid = False
     if not valid:
-        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+        type_name = _safe_type_name(value)
+        value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     typed_value = cast("int | float", value)
+    conversion_failed = False
     try:
         normalized = float(typed_value)
     except Exception:
-        raise ValueError(
-            f"{name} must be finite, got <{type(value).__name__}>"
-        ) from None
+        conversion_failed = True
+        normalized = 0.0
+    if conversion_failed:
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     if not math.isfinite(normalized):
-        raise ValueError(f"{name} must be finite, got <{type(value).__name__}>")
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
     return normalized
 
 
@@ -100,6 +112,9 @@ class TimeWheelQueueStrategy(QueueStrategy):
         _clock: Monotonic clock callable (injectable for tests).
         _wheel: ``[deque((item, priority), ...)]`` per slot.
         _slot_min_deadlines: Minimum ``ready_at`` held by each wheel slot.
+        _slot_release_heap: Lazy min-heap of ``(release_at, slot, ready_at)``
+            entries for non-empty slots; lets release lookup avoid scanning
+            every wheel slot on each pop.
         _overflow: Min-heap of ``(ready_at, seq, item, priority)`` for long delays.
         _seq: Tie-break counter for stable heap ordering.
         _last_tick: Tick up to which the wheel has been drained.
@@ -132,30 +147,48 @@ class TimeWheelQueueStrategy(QueueStrategy):
                 outside the supported finite range.
         """
         super().__init__(connection_manager)
-        if (
-            isinstance(wheel_size, bool)
-            or not isinstance(wheel_size, int)
-            or wheel_size < 1
-        ):
-            raise ValueError(f"wheel_size must be >= 1, got {wheel_size}")
+        if type(wheel_size) is not int or wheel_size < 1:
+            type_name = _safe_type_name(wheel_size)
+            wheel_size = 0
+            raise ValueError(f"wheel_size must be >= 1, got <{type_name}>")
         if wheel_size > MAX_WHEEL_SIZE:
+            wheel_size = 0
             raise ValueError(
-                f"wheel_size must be <= {MAX_WHEEL_SIZE}, got {wheel_size}; "
+                f"wheel_size must be <= {MAX_WHEEL_SIZE}; "
                 "each slot eagerly allocates a deque"
             )
-        ticks_per_second = _finite_number(ticks_per_second, "ticks_per_second")
+        try:
+            ticks_per_second = _finite_number(ticks_per_second, "ticks_per_second")
+        except BaseException:
+            ticks_per_second = 0.0
+            default_delay = 0.0
+            clock = None  # type: ignore[assignment]
+            wall_clock = None  # type: ignore[assignment]
+            raise
         if ticks_per_second <= 0:
-            raise ValueError(f"ticks_per_second must be > 0, got {ticks_per_second}")
-        default_delay = _finite_number(default_delay, "default_delay")
+            normalized_ticks = ticks_per_second
+            ticks_per_second = 0.0
+            raise ValueError(f"ticks_per_second must be > 0, got {normalized_ticks}")
+        try:
+            default_delay = _finite_number(default_delay, "default_delay")
+        except BaseException:
+            default_delay = 0.0
+            ticks_per_second = 0.0
+            clock = None  # type: ignore[assignment]
+            wall_clock = None  # type: ignore[assignment]
+            raise
         if default_delay < 0:
-            raise ValueError(f"default_delay must be >= 0, got {default_delay}")
+            normalized_delay = default_delay
+            default_delay = 0.0
+            raise ValueError(f"default_delay must be >= 0, got {normalized_delay}")
         self._wheel_size = wheel_size
         self._ticks_per_second = ticks_per_second
         self._wheel_duration = wheel_size / ticks_per_second
         if not math.isfinite(self._wheel_duration):
+            normalized_ticks = ticks_per_second
             raise ValueError(
                 "wheel duration must be finite; increase ticks_per_second "
-                f"(got {ticks_per_second})"
+                f"(got {normalized_ticks})"
             )
         self._default_delay = default_delay
         self._clock = clock
@@ -169,22 +202,38 @@ class TimeWheelQueueStrategy(QueueStrategy):
         # stable (ready_at, sequence) drain order across both structures.
         self._wheel_sequences: list[deque[int]] = [deque() for _ in range(wheel_size)]
         self._slot_min_deadlines: list[float | None] = [None] * wheel_size
+        self._slot_release_heap: list[tuple[float, int, float]] = []
         self._overflow: list[tuple[float, int, bytes, float]] = []
         self._seq = itertools.count()
         self._state_lock = threading.RLock()
-        self._last_tick = self._tick_at(self._clock_now())
+        try:
+            self._last_tick = self._tick_at(self._clock_now())
+        except BaseException:
+            clock = None  # type: ignore[assignment]
+            wall_clock = None  # type: ignore[assignment]
+            raise
 
     def bind(self, queue_name: str) -> None:
         """Bind this in-process wheel to one logical queue."""
-        self._bind_single_queue(queue_name)
+        try:
+            self._bind_single_queue(queue_name)
+        except BaseException:
+            queue_name = ""
+            raise
 
     def _clock_now(self) -> float:
         """Return a finite monotonic timestamp from the injected clock."""
         value = self._clock()
+        invalid_clock = False
         try:
-            return _finite_number(value, "clock")
-        except ValueError as e:
-            raise ValueError(f"clock must return a finite value, got {value!r}") from e
+            normalized = _finite_number(value, "clock")
+        except ValueError:
+            invalid_clock = True
+            normalized = 0.0
+        if invalid_clock:
+            value = None
+            raise ValueError("clock must return a finite value")
+        return normalized
 
     def _tick_at(self, timestamp: float) -> int:
         """Convert a timestamp to its wheel tick without accepting overflow."""
@@ -200,6 +249,35 @@ class TimeWheelQueueStrategy(QueueStrategy):
             raise ValueError(f"ready time tick must be finite, got {scaled}")
         return math.ceil(scaled) % self._wheel_size
 
+    def _rebuild_release_heap(self) -> None:
+        """Rebuild the derived slot-release heap from current slot minima."""
+        minima = self._slot_min_deadlines
+        rebuilt: list[tuple[float, int, float]] = []
+        for slot in range(min(self._wheel_size, len(minima))):
+            ready_at = minima[slot]
+            if ready_at is not None:
+                rebuilt.append((self._wheel_release_at(ready_at), slot, ready_at))
+        heapq.heapify(rebuilt)
+        self._slot_release_heap = rebuilt
+
+    def _restore_strategy_state(self, previous_state: tuple[Any, ...]) -> None:
+        """Publish a prior strategy state snapshot, retrying hostile hooks."""
+        for attempt in range(3):
+            try:
+                (
+                    self._wheel,
+                    self._wheel_sequences,
+                    self._slot_min_deadlines,
+                    self._slot_release_heap,
+                    self._overflow,
+                    self._seq,
+                    self._last_tick,
+                ) = previous_state
+                return
+            except BaseException:
+                if attempt == 2:
+                    return
+
     def _append_wheel_entry(self, slot: int, entry: tuple[float, bytes, float]) -> None:
         """Append one entry and update its slot's derived minimum in O(1)."""
         ready_at = entry[0]
@@ -207,31 +285,59 @@ class TimeWheelQueueStrategy(QueueStrategy):
         sequences = self._wheel_sequences[slot]
         entry_length = len(entries)
         sequence_length = len(sequences)
-        previous_minimum = self._slot_min_deadlines[slot]
+        minima = self._slot_min_deadlines
+        previous_minimum = minima[slot]
+        minimum_changed = previous_minimum is None or ready_at < previous_minimum
         try:
             entries.append(entry)
             sequences.append(next(self._seq))
-            current_minimum = previous_minimum
-            if current_minimum is None or ready_at < current_minimum:
-                current_minimum = ready_at
-            self._slot_min_deadlines[slot] = current_minimum
+            if minimum_changed:
+                minima[slot] = ready_at
+                heapq.heappush(
+                    self._slot_release_heap,
+                    (self._wheel_release_at(ready_at), slot, ready_at),
+                )
         except BaseException:
-            # Keep the parallel wheel and sequence deques, plus their derived
-            # minimum, in lockstep even when a process-control signal lands
-            # between the individual container mutations.
+            # Keep the parallel wheel and sequence deques, the derived minimum,
+            # and the release heap in lockstep even when a process-control
+            # signal lands between the individual container mutations.
             while len(entries) > entry_length:
                 entries.pop()
             while len(sequences) > sequence_length:
                 sequences.pop()
-            self._slot_min_deadlines[slot] = previous_minimum
+            if minimum_changed:
+                try:
+                    minima[slot] = previous_minimum
+                except BaseException:
+                    pass
+            try:
+                self._rebuild_release_heap()
+            except BaseException:
+                pass
             raise
 
     def _recompute_slot_min_deadline(self, slot: int) -> None:
         """Rebuild the derived minimum after a slot has been drained."""
-        self._slot_min_deadlines[slot] = min(
+        previous_minimum = self._slot_min_deadlines[slot]
+        minimum = min(
             (ready_at for ready_at, _item, _priority in self._wheel[slot]),
             default=None,
         )
+        if minimum == previous_minimum:
+            return
+        self._slot_min_deadlines[slot] = minimum
+        if minimum is not None:
+            try:
+                heapq.heappush(
+                    self._slot_release_heap,
+                    (self._wheel_release_at(minimum), slot, minimum),
+                )
+            except BaseException:
+                try:
+                    self._rebuild_release_heap()
+                except BaseException:
+                    pass
+                raise
 
     # ------------------------------------------------------------------ push
 
@@ -301,42 +407,50 @@ class TimeWheelQueueStrategy(QueueStrategy):
         if effective <= 0:
 
             def commit(item: bytes, require_durable: bool) -> bool:
-                normalized_priority = _finite_number(priority, "priority")
-                normalized_delay = _finite_number(delay, "delay")
-                if normalized_delay < 0:
-                    raise ValueError(f"delay must be >= 0, got {normalized_delay}")
-                return self._push_backend_prepared(
-                    queue_name,
-                    item,
-                    priority=normalized_priority,
-                    require_durable=require_durable,
-                )
+                try:
+                    normalized_priority = _finite_number(priority, "priority")
+                    normalized_delay = _finite_number(delay, "delay")
+                    if normalized_delay < 0:
+                        raise ValueError(f"delay must be >= 0, got {normalized_delay}")
+                    return self._push_backend_prepared(
+                        queue_name,
+                        item,
+                        priority=normalized_priority,
+                        require_durable=require_durable,
+                    )
+                except BaseException:
+                    item = b""
+                    raise
 
             return _PreparedQueuePush(backend_route=True, _commit=commit)
 
         def publish(item: bytes) -> None:
-            normalized_priority = _finite_number(priority, "priority")
-            normalized_delay = _finite_number(delay, "delay")
-            if normalized_delay < 0:
-                raise ValueError(f"delay must be >= 0, got {normalized_delay}")
-            with self._state_lock:
-                ready_at = self._clock_now() + effective
-                if not math.isfinite(ready_at):
-                    raise ValueError(f"ready time must be finite, got {ready_at}")
-                if effective <= self._wheel_duration:
-                    slot = self._slot_at(ready_at)
-                    self._append_wheel_entry(
-                        slot, (ready_at, item, normalized_priority)
-                    )
-                else:
-                    heapq.heappush(
-                        self._overflow,
-                        (ready_at, next(self._seq), item, normalized_priority),
-                    )
+            try:
+                normalized_priority = _finite_number(priority, "priority")
+                normalized_delay = _finite_number(delay, "delay")
+                if normalized_delay < 0:
+                    raise ValueError(f"delay must be >= 0, got {normalized_delay}")
+                with self._state_lock:
+                    ready_at = self._clock_now() + effective
+                    if not math.isfinite(ready_at):
+                        raise ValueError(f"ready time must be finite, got {ready_at}")
+                    if effective <= self._wheel_duration:
+                        slot = self._slot_at(ready_at)
+                        self._append_wheel_entry(
+                            slot, (ready_at, item, normalized_priority)
+                        )
+                    else:
+                        heapq.heappush(
+                            self._overflow,
+                            (ready_at, next(self._seq), item, normalized_priority),
+                        )
+            except BaseException:
+                item = b""
+                raise
 
         return _PreparedQueuePush.local(
             queue_name=queue_name,
-            strategy_name=type(self).__name__,
+            strategy_name=_safe_type_name(self),
             publish=publish,
         )
 
@@ -391,15 +505,25 @@ class TimeWheelQueueStrategy(QueueStrategy):
         return math.ceil(ready_at * self._ticks_per_second) / self._ticks_per_second
 
     def _next_release_at(self) -> float | None:
-        """Return the next release after scanning only slot minima + overflow head."""
+        """Return the next release using the slot-release heap + overflow head.
+
+        The heap is derived from ``_slot_min_deadlines`` and lazily discards
+        entries whose slot minimum changed. This avoids visiting every wheel
+        slot on each pop while preserving the cached-minimum equivalence.
+        """
         with self._state_lock:
-            next_release = self._overflow[0][0] if self._overflow else None
-            for ready_at in self._slot_min_deadlines:
-                if ready_at is None:
-                    continue
-                release_at = self._wheel_release_at(ready_at)
-                if next_release is None or release_at < next_release:
-                    next_release = release_at
+            release_heap = self._slot_release_heap
+            minima = self._slot_min_deadlines
+            while release_heap:
+                _release_at, slot, ready_at = release_heap[0]
+                if slot < len(minima) and minima[slot] == ready_at:
+                    break
+                heapq.heappop(release_heap)
+            next_release = release_heap[0][0] if release_heap else None
+            if self._overflow:
+                overflow_release = self._overflow[0][0]
+                if next_release is None or overflow_release < next_release:
+                    next_release = overflow_release
             return next_release
 
     def _pop_until_deadline(
@@ -564,10 +688,18 @@ class TimeWheelQueueStrategy(QueueStrategy):
                             # back the local mutation so a retry still owns exactly
                             # the same item and sequence pair.  (An ambiguous backend
                             # push remains conservatively retryable, as before.)
-                            if len(dq) < entry_count:
-                                dq.insert(entry_index, (ready_at, item, priority))
-                            if len(sequences) < sequence_count:
-                                sequences.insert(entry_index, sequence)
+                            for _attempt in range(3):
+                                try:
+                                    if len(dq) < entry_count:
+                                        dq.insert(
+                                            entry_index, (ready_at, item, priority)
+                                        )
+                                    if len(sequences) < sequence_count:
+                                        sequences.insert(entry_index, sequence)
+                                    break
+                                except BaseException:
+                                    if _attempt == 2:
+                                        break
                             raise
                         else:
                             recorded = removed_origins.setdefault(slot, [])
@@ -596,26 +728,53 @@ class TimeWheelQueueStrategy(QueueStrategy):
                         qb.push(queue_name, item, priority)
                         del self._overflow[entry_index]
                         heapq.heapify(self._overflow)
-                self._last_tick = now_tick
             finally:
-                for exact_slot in exact_slots:
-                    settled = settled_origins.get(exact_slot)
-                    if not settled:
-                        continue
-                    exact_dq = self._wheel[exact_slot]
-                    exact_sequences = self._wheel_sequences[exact_slot]
-                    self._wheel[exact_slot] = deque(
-                        entry
-                        for index, entry in enumerate(exact_dq)
-                        if index not in settled
-                    )
-                    self._wheel_sequences[exact_slot] = deque(
-                        sequence
-                        for index, sequence in enumerate(exact_sequences)
-                        if index not in settled
-                    )
-                for touched_slot in touched_slots:
-                    self._recompute_slot_min_deadline(touched_slot)
+                try:
+                    for exact_slot in exact_slots:
+                        settled = settled_origins.get(exact_slot)
+                        if not settled:
+                            continue
+                        exact_dq = self._wheel[exact_slot]
+                        exact_sequences = self._wheel_sequences[exact_slot]
+                        # Build both replacement deques before publishing either
+                        # one. A process-control interruption between the two
+                        # assignments must never leave mismatched entry/sequence
+                        # containers; publish with rollback as a single step.
+                        new_entries = deque(
+                            entry
+                            for index, entry in enumerate(exact_dq)
+                            if index not in settled
+                        )
+                        new_sequences = deque(
+                            sequence
+                            for index, sequence in enumerate(exact_sequences)
+                            if index not in settled
+                        )
+                        previous_entries = self._wheel[exact_slot]
+                        previous_sequences = self._wheel_sequences[exact_slot]
+                        try:
+                            self._wheel[exact_slot] = new_entries
+                            self._wheel_sequences[exact_slot] = new_sequences
+                        except BaseException:
+                            for _attempt in range(3):
+                                try:
+                                    self._wheel[exact_slot] = previous_entries
+                                    self._wheel_sequences[exact_slot] = (
+                                        previous_sequences
+                                    )
+                                    break
+                                except BaseException:
+                                    if _attempt == 2:
+                                        break
+                            raise
+                finally:
+                    for touched_slot in touched_slots:
+                        self._recompute_slot_min_deadline(touched_slot)
+            # Advance the wheel cursor only after every settled entry has been
+            # durably removed from the wheel containers. An interruption during
+            # the exact-slot publication leaves due entries in place and must
+            # keep this tick scannable on retry.
+            self._last_tick = now_tick
 
     # ------------------------------------------------------------------ len/clear
 
@@ -623,58 +782,48 @@ class TimeWheelQueueStrategy(QueueStrategy):
         """Live-queue length + held wheel items + held overflow items."""
         self.bind(queue_name)
         with self._state_lock:
-            live = self._connection_manager.get_queue_backend().queue_len(queue_name)
-            held_wheel = sum(len(slot) for slot in self._wheel)
-            return live + held_wheel + len(self._overflow)
+            held = sum(len(slot) for slot in self._wheel) + len(self._overflow)
+        live = self._connection_manager.get_queue_backend().queue_len(queue_name)
+        return live + held
+
+    def _capture_strategy_state(self) -> tuple[Any, ...]:
+        return (
+            self._wheel,
+            self._wheel_sequences,
+            self._slot_min_deadlines,
+            self._slot_release_heap,
+            self._overflow,
+            self._seq,
+            self._last_tick,
+        )
+
+    def _publish_empty_state(self) -> None:
+        previous_state = self._capture_strategy_state()
+        try:
+            new_wheel = [deque() for _ in range(self._wheel_size)]
+            new_sequences = [deque() for _ in range(self._wheel_size)]
+            new_minima: list[float | None] = [None] * self._wheel_size
+            self._wheel = new_wheel
+            self._wheel_sequences = new_sequences
+            self._slot_min_deadlines = new_minima
+            self._slot_release_heap = []
+            self._overflow = []
+        except BaseException:
+            self._restore_strategy_state(previous_state)
+            raise
 
     def clear(self, queue_name: str) -> None:
         """Clear live queue, all wheel slots, and the overflow heap."""
         self.bind(queue_name)
         with self._state_lock:
             self._connection_manager.get_queue_backend().clear_queue(queue_name)
-            previous_state = (
-                self._wheel,
-                self._wheel_sequences,
-                self._slot_min_deadlines,
-                self._overflow,
-            )
-            try:
-                self._wheel = [deque() for _ in range(self._wheel_size)]
-                self._wheel_sequences = [deque() for _ in range(self._wheel_size)]
-                self._slot_min_deadlines = [None] * self._wheel_size
-                self._overflow = []
-            except BaseException:
-                (
-                    self._wheel,
-                    self._wheel_sequences,
-                    self._slot_min_deadlines,
-                    self._overflow,
-                ) = previous_state
-                raise
+            self._publish_empty_state()
 
     def close(self) -> None:
         """Warn about any held items being discarded at shutdown."""
         with self._state_lock:
             held = sum(len(slot) for slot in self._wheel) + len(self._overflow)
-            previous_state = (
-                self._wheel,
-                self._wheel_sequences,
-                self._slot_min_deadlines,
-                self._overflow,
-            )
-            try:
-                self._wheel = [deque() for _ in range(self._wheel_size)]
-                self._wheel_sequences = [deque() for _ in range(self._wheel_size)]
-                self._slot_min_deadlines = [None] * self._wheel_size
-                self._overflow = []
-            except BaseException:
-                (
-                    self._wheel,
-                    self._wheel_sequences,
-                    self._slot_min_deadlines,
-                    self._overflow,
-                ) = previous_state
-                raise
+            self._publish_empty_state()
 
         if held > 0:
             try:
@@ -707,22 +856,9 @@ class TimeWheelQueueStrategy(QueueStrategy):
             if held_wheel == 0 and not self._overflow:
                 return None
             snapshot_now = self._clock_now()
-            snapshot_wall_time = self._wall_clock()
-            if not math.isfinite(snapshot_wall_time):
-                raise ValueError(
-                    f"wall_clock must return a finite value, got {snapshot_wall_time}"
-                )
-            slots_flat = [
-                {
-                    "remaining": max(0.0, ready_at - snapshot_now),
-                    "deadline": ready_at - snapshot_now,
-                    "item_b64": base64.b64encode(item).decode("ascii"),
-                    "priority": priority,
-                    # Keep the process-wide tie-breaker so a restart cannot
-                    # reorder equal-deadline entries that happened to occupy
-                    # different physical containers.
-                    "sequence": sequence,
-                }
+            snapshot_wall_time = _finite_number(self._wall_clock(), "wall_clock")
+            wheel_records = [
+                (ready_at, item, priority, sequence)
                 for slot, sequences in zip(
                     self._wheel, self._wheel_sequences, strict=True
                 )
@@ -730,26 +866,52 @@ class TimeWheelQueueStrategy(QueueStrategy):
                     slot, sequences, strict=True
                 )
             ]
-            overflow = [
+            overflow_records = list(self._overflow)
+        # Encode base64/JSON outside the state lock. The immutable records above
+        # are a coherent snapshot captured under the lock.
+        slots_flat: list[dict[str, Any]] = []
+        for ready_at, item, priority, sequence in wheel_records:
+            deadline = ready_at - snapshot_now
+            if not math.isfinite(deadline):
+                raise ValueError(f"deadline must be finite, got {deadline}")
+            slots_flat.append(
                 {
-                    "remaining": max(0.0, ready_at - snapshot_now),
-                    "deadline": ready_at - snapshot_now,
+                    "remaining": max(0.0, deadline),
+                    "deadline": deadline,
+                    "item_b64": base64.b64encode(item).decode("ascii"),
+                    "priority": priority,
+                    # Keep the process-wide tie-breaker so a restart cannot
+                    # reorder equal-deadline entries that happened to occupy
+                    # different physical containers.
+                    "sequence": sequence,
+                }
+            )
+        overflow: list[dict[str, Any]] = []
+        for ready_at, sequence, item, priority in sorted(
+            overflow_records, key=lambda entry: (entry[0], entry[1])
+        ):
+            deadline = ready_at - snapshot_now
+            if not math.isfinite(deadline):
+                raise ValueError(f"deadline must be finite, got {deadline}")
+            overflow.append(
+                {
+                    "remaining": max(0.0, deadline),
+                    "deadline": deadline,
                     "item_b64": base64.b64encode(item).decode("ascii"),
                     "priority": priority,
                     "sequence": sequence,
                 }
-                for ready_at, sequence, item, priority in sorted(self._overflow)
-            ]
-            return json.dumps(
-                {
-                    "version": 2,
-                    "strategy": "time_wheel",
-                    "snapshot_wall_time": snapshot_wall_time,
-                    "wheel_size": self._wheel_size,
-                    "slots_flat": slots_flat,
-                    "overflow": overflow,
-                }
-            ).encode("utf-8")
+            )
+        return json.dumps(
+            {
+                "version": 2,
+                "strategy": "time_wheel",
+                "snapshot_wall_time": snapshot_wall_time,
+                "wheel_size": self._wheel_size,
+                "slots_flat": slots_flat,
+                "overflow": overflow,
+            }
+        ).encode("utf-8")
 
     def restore(self, state: bytes | None) -> None:
         """Restore a complete, validated wheel snapshot atomically."""
@@ -768,6 +930,14 @@ class TimeWheelQueueStrategy(QueueStrategy):
             ):
                 raise ValueError("invalid time wheel snapshot")
             version = data["version"]
+            if "wheel_size" in data:
+                snapshot_wheel_size = data["wheel_size"]
+                if (
+                    type(snapshot_wheel_size) is not int
+                    or snapshot_wheel_size < 1
+                    or snapshot_wheel_size > MAX_WHEEL_SIZE
+                ):
+                    raise ValueError("invalid snapshot wheel size")
             with self._state_lock:
                 now = self._clock_now()
                 downtime = 0.0
@@ -780,20 +950,31 @@ class TimeWheelQueueStrategy(QueueStrategy):
                     )
                     downtime = max(0.0, current_wall_time - snapshot_wall_time)
 
-                def restored_timing(entry: dict[str, Any]) -> tuple[float, float]:
+                def restored_timing(
+                    entry: dict[str, Any], *, require_ready_at: bool
+                ) -> tuple[float, float]:
                     if not isinstance(entry, dict):
                         raise ValueError("invalid timing entry")
                     if version == 1:
-                        old_ready_at = _finite_number(
-                            entry.get("ready_at", now), "ready_at"
-                        )
+                        if "ready_at" in entry:
+                            old_ready_at = _finite_number(entry["ready_at"], "ready_at")
+                        elif require_ready_at:
+                            # Legacy v1 wheel slots omitted ready_at (restored
+                            # due immediately), but overflow entries always
+                            # carried their absolute deadline.
+                            raise ValueError("missing ready_at")
+                        else:
+                            old_ready_at = now
                         return now, old_ready_at
                     remaining = _finite_number(entry["remaining"], "remaining")
                     if remaining < 0:
                         raise ValueError("remaining delay must be >= 0")
-                    deadline = _finite_number(
-                        entry.get("deadline", remaining), "deadline"
-                    )
+                    if "deadline" in entry:
+                        deadline = _finite_number(entry["deadline"], "deadline")
+                        if remaining != max(0.0, deadline):
+                            raise ValueError("inconsistent delay deadline")
+                    else:
+                        deadline = remaining
                     ready_at = now + max(0.0, deadline - downtime)
                     if not math.isfinite(ready_at):
                         raise ValueError("restored ready time is not finite")
@@ -805,8 +986,11 @@ class TimeWheelQueueStrategy(QueueStrategy):
                     *data["slots_flat"],
                     *data["overflow"],
                 ]
+                slots_flat_count = len(data["slots_flat"])
                 for entry_order, entry in enumerate(all_entries):
-                    ready_at, original_deadline = restored_timing(entry)
+                    ready_at, original_deadline = restored_timing(
+                        entry, require_ready_at=entry_order >= slots_flat_count
+                    )
                     item = base64.b64decode(entry["item_b64"], validate=True)
                     priority = _finite_number(entry["priority"], "priority")
                     raw_sequence = entry.get("sequence")
@@ -816,6 +1000,7 @@ class TimeWheelQueueStrategy(QueueStrategy):
                             isinstance(raw_sequence, bool)
                             or not isinstance(raw_sequence, int)
                             or raw_sequence < 0
+                            or raw_sequence > sys.maxsize
                             or raw_sequence in serialized_sequences
                         ):
                             raise ValueError("sequence is invalid")
@@ -881,34 +1066,27 @@ class TimeWheelQueueStrategy(QueueStrategy):
                             recovered_overflow,
                             (ready_at, next(recovered_seq), item, priority),
                         )
+                recovered_slot_release_heap: list[tuple[float, int, float]] = [
+                    (self._wheel_release_at(minimum), slot, minimum)
+                    for slot, minimum in enumerate(recovered_slot_min_deadlines)
+                    if minimum is not None
+                ]
+                heapq.heapify(recovered_slot_release_heap)
                 # Publish every derived container as one state transition.  A
                 # control-flow interruption between assignments must restore the
                 # old wheel rather than exposing mismatched entry/sequence
                 # deques or a new wheel with an old tie-breaker counter.
-                previous_state = (
-                    self._wheel,
-                    self._wheel_sequences,
-                    self._slot_min_deadlines,
-                    self._overflow,
-                    self._seq,
-                    self._last_tick,
-                )
+                previous_state = self._capture_strategy_state()
                 try:
                     self._wheel = recovered_wheel
                     self._wheel_sequences = recovered_wheel_sequences
                     self._slot_min_deadlines = recovered_slot_min_deadlines
+                    self._slot_release_heap = recovered_slot_release_heap
                     self._overflow = recovered_overflow
                     self._seq = recovered_seq
                     self._last_tick = self._tick_at(now)
                 except BaseException:
-                    (
-                        self._wheel,
-                        self._wheel_sequences,
-                        self._slot_min_deadlines,
-                        self._overflow,
-                        self._seq,
-                        self._last_tick,
-                    ) = previous_state
+                    self._restore_strategy_state(previous_state)
                     raise
         except Exception:
             restore_failed = True

@@ -28,6 +28,7 @@ from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     _PreparedQueuePush,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -89,24 +90,30 @@ class ThrottleQueueStrategy(QueueStrategy):
         if not callable(clock):
             raise ValueError("clock must be callable")
         try:
-            valid_interval = type(min_interval) in (int, float)
+            interval_type = type(min_interval)
+            valid_interval = interval_type is int or interval_type is float
         except Exception:
             valid_interval = False
         if not valid_interval:
-            raise ValueError(
-                f"min_interval must be finite, got <{type(min_interval).__name__}>"
-            )
+            type_name = _safe_type_name(min_interval)
+            min_interval = 0.0
+            raise ValueError(f"min_interval must be finite, got <{type_name}>")
+        conversion_failed = False
         try:
             normalized_interval = float(min_interval)
         except Exception:
-            raise ValueError(
-                f"min_interval must be finite, got <{type(min_interval).__name__}>"
-            ) from None
+            conversion_failed = True
+            normalized_interval = 0.0
+        if conversion_failed:
+            type_name = _safe_type_name(min_interval)
+            min_interval = 0.0
+            raise ValueError(f"min_interval must be finite, got <{type_name}>")
         if not math.isfinite(normalized_interval):
-            raise ValueError(
-                f"min_interval must be finite, got <{type(min_interval).__name__}>"
-            )
+            type_name = _safe_type_name(min_interval)
+            min_interval = 0.0
+            raise ValueError(f"min_interval must be finite, got <{type_name}>")
         if normalized_interval < 0:
+            min_interval = 0.0
             raise ValueError(f"min_interval must be >= 0, got {normalized_interval}")
         # R14-F MED: bound min_interval — a value of e.g. 1e9 makes the queue
         # look permanently empty for the process lifetime (soft DoS via
@@ -129,23 +136,28 @@ class ThrottleQueueStrategy(QueueStrategy):
         """Return a validated finite monotonic timestamp."""
         value = self._clock()
         try:
-            valid = type(value) in (int, float)
+            value_type = type(value)
+            valid = value_type is int or value_type is float
         except Exception:
             valid = False
         if not valid:
-            raise ValueError(
-                f"clock must return a finite number, got <{type(value).__name__}>"
-            )
+            type_name = _safe_type_name(value)
+            value = None
+            raise ValueError(f"clock must return a finite number, got <{type_name}>")
+        conversion_failed = False
         try:
             normalized = float(value)
         except Exception:
-            raise ValueError(
-                f"clock must return a finite number, got <{type(value).__name__}>"
-            ) from None
+            conversion_failed = True
+            normalized = 0.0
+        if conversion_failed:
+            type_name = _safe_type_name(value)
+            value = None
+            raise ValueError(f"clock must return a finite number, got <{type_name}>")
         if not math.isfinite(normalized):
-            raise ValueError(
-                f"clock must return a finite number, got <{type(value).__name__}>"
-            )
+            type_name = _safe_type_name(value)
+            value = None
+            raise ValueError(f"clock must return a finite number, got <{type_name}>")
         return normalized
 
     def _acquire_gate(
@@ -161,6 +173,9 @@ class ThrottleQueueStrategy(QueueStrategy):
         backend; a contended timed pop receives only its remaining budget.
         """
         if self._gate_lock.acquire(blocking=False):
+            if deadline is not None and time.monotonic() >= deadline:
+                # Budget already elapsed; still perform one non-blocking probe.
+                return 0.0
             return timeout
         if deadline is None:
             self._gate_lock.acquire()
@@ -178,9 +193,6 @@ class ThrottleQueueStrategy(QueueStrategy):
         if not acquired:
             return None
         remaining = max(0.0, deadline - time.monotonic())
-        if remaining <= 0:
-            self._gate_lock.release()
-            return None
         return remaining
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:

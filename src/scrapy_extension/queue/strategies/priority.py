@@ -41,6 +41,7 @@ from scrapy_extension.queue.strategies._names import (
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     _PreparedQueuePush,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -86,14 +87,17 @@ class PriorityQueueStrategy(QueueStrategy):
         super().__init__(connection_manager)
         ensure_fanout_backend_supported(connection_manager, strategy="priority")
         if type(levels) is not int or not 1 <= levels <= MAX_PRIORITY_LEVELS:
+            type_name = _safe_type_name(levels)
+            levels = 0
             raise ValueError(
                 f"levels must be an integer in [1, {MAX_PRIORITY_LEVELS}], "
-                f"got <{type(levels).__name__}>"
+                f"got <{type_name}>"
             )
         if type(name_generation) is not str or name_generation not in {
             "v2",
             "legacy_v1",
         }:
+            name_generation = ""
             raise ValueError("name_generation must be 'v2' or 'legacy_v1'")
         self._levels = levels
         # Per-(queue, level) physical-name memo (P1-6/F6): the strategy is
@@ -105,9 +109,9 @@ class PriorityQueueStrategy(QueueStrategy):
     @staticmethod
     def _require_queue_name(queue_name: object) -> None:
         if type(queue_name) is not str:
-            raise ValueError(
-                f"queue_name must be a string, got <{type(queue_name).__name__}>"
-            )
+            type_name = _safe_type_name(queue_name)
+            queue_name = ""
+            raise ValueError(f"queue_name must be a string, got <{type_name}>")
 
     def _level_for(self, priority: float) -> int:
         """Map a caller priority to a level index in ``[0, levels-1]``.
@@ -126,26 +130,35 @@ class PriorityQueueStrategy(QueueStrategy):
         """
         center = self._levels // 2
         try:
-            valid_priority = type(priority) in (int, float) and math.isfinite(priority)
+            priority_type = type(priority)
+            valid_priority = (
+                priority_type is int or priority_type is float
+            ) and math.isfinite(priority)
         except Exception:
             valid_priority = False
         if not valid_priority:
+            type_name = _safe_type_name(priority)
+            priority = 0.0
             raise ValueError(
-                f"priority must be finite and non-boolean, got <{type(priority).__name__}>"
+                f"priority must be finite and non-boolean, got <{type_name}>"
             )
         if type(priority) is int:
             level = center - priority
         else:
+            conversion_failed = False
             try:
                 numeric = float(priority)
             except Exception:
-                raise ValueError(
-                    f"priority must be finite, got <{type(priority).__name__}>"
-                ) from None
+                conversion_failed = True
+                numeric = 0.0
+            if conversion_failed:
+                type_name = _safe_type_name(priority)
+                priority = 0.0
+                raise ValueError(f"priority must be finite, got <{type_name}>")
             if not math.isfinite(numeric):
-                raise ValueError(
-                    f"priority must be finite, got <{type(priority).__name__}>"
-                )
+                type_name = _safe_type_name(priority)
+                priority = 0.0
+                raise ValueError(f"priority must be finite, got <{type_name}>")
             level = math.floor(center - numeric + 0.5)
         return min(self._levels - 1, max(0, level))
 
@@ -195,6 +208,7 @@ class PriorityQueueStrategy(QueueStrategy):
     ) -> _PreparedQueuePush:
         """Freeze a backend route while retaining serializer-first validation."""
         del delay, source
+        self._require_queue_name(queue_name)
 
         def commit(item: bytes, require_durable: bool) -> bool:
             level = self._level_for(priority)

@@ -354,7 +354,7 @@ def test_ring_buffer_restore_decodes_over_capacity_snapshot_with_bounded_retenti
     )
     encoded = [base64.b64encode(f"{index}".encode()).decode() for index in range(1000)]
 
-    strategy.restore(_ring_state(encoded, capacity=capacity))
+    strategy.restore(_ring_state(encoded, capacity=len(encoded)))
 
     assert created
     assert created[0].peak <= capacity

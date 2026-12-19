@@ -48,6 +48,7 @@ from scrapy_extension.exceptions import QueueError
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     QueueStrategyRestoreError,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 from scrapy_extension.utils.reactor import current_thread_is_reactor_thread
@@ -112,23 +113,28 @@ class RingBufferQueueStrategy(QueueStrategy):
         except Exception:
             valid_capacity = False
         if not valid_capacity or capacity < 1:
+            type_name = _safe_type_name(capacity)
+            capacity = 0
             raise ValueError(
-                "capacity must be >= 1 (positive integer), "
-                f"got <{type(capacity).__name__}>"
+                f"capacity must be >= 1 (positive integer), got <{type_name}>"
             )
         if capacity > sys.maxsize:
+            type_name = _safe_type_name(capacity)
+            capacity = 0
             raise ValueError(
                 f"capacity must be <= {sys.maxsize} (positive integer), "
-                f"got <{type(capacity).__name__}>"
+                f"got <{type_name}>"
             )
         if type(full_policy) is not str or full_policy not in (
             "reject",
             "drop_oldest",
             "block",
         ):
+            type_name = _safe_type_name(full_policy)
+            full_policy = ""  # type: ignore[assignment]
             raise ValueError(
                 "full_policy must be one of 'reject', 'drop_oldest', 'block'; "
-                f"got <{type(full_policy).__name__}>"
+                f"got <{type_name}>"
             )
         self._capacity = capacity
         self._full_policy = full_policy
@@ -142,10 +148,14 @@ class RingBufferQueueStrategy(QueueStrategy):
     def bind(self, queue_name: str) -> None:
         """Bind this in-process buffer to one logical queue."""
         if type(queue_name) is not str:
-            raise ValueError(
-                f"queue_name must be a string, got <{type(queue_name).__name__}>"
-            )
-        self._bind_single_queue(queue_name)
+            type_name = _safe_type_name(queue_name)
+            queue_name = ""
+            raise ValueError(f"queue_name must be a string, got <{type_name}>")
+        try:
+            self._bind_single_queue(queue_name)
+        except BaseException:
+            queue_name = ""
+            raise
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Ring-buffer items exist only in this process until consumed."""
@@ -285,10 +295,23 @@ class RingBufferQueueStrategy(QueueStrategy):
         with self._not_full:
             if not self._buffer:
                 return None
-            item = self._buffer.popleft()
-            # Notify ONE blocked pusher (if any) that a slot freed.
-            self._not_full.notify()
-            return item
+            previous_size = len(self._buffer)
+            item = self._buffer[0]
+            try:
+                popped = self._buffer.popleft()
+                # Notify ONE blocked pusher (if any) that a slot freed.
+                self._not_full.notify()
+                return popped
+            except BaseException:
+                if len(self._buffer) < previous_size:
+                    for _attempt in range(3):
+                        try:
+                            self._buffer.appendleft(item)
+                            break
+                        except BaseException:
+                            if _attempt == 2:
+                                break
+                raise
 
     # ------------------------------------------------------------------ len/clear
 
@@ -334,16 +357,21 @@ class RingBufferQueueStrategy(QueueStrategy):
         with self._lock:
             if not self._buffer and self._dropped == 0:
                 return None
-            items = [base64.b64encode(item).decode("ascii") for item in self._buffer]
-            return json.dumps(
-                {
-                    "version": 1,
-                    "strategy": "ring_buffer",
-                    "capacity": self._capacity,
-                    "items": items,
-                    "dropped": self._dropped,
-                }
-            ).encode("utf-8")
+            buffered = list(self._buffer)
+            capacity = self._capacity
+            dropped = self._dropped
+        # Encode base64/JSON outside the lock. buffered/dropped are a coherent
+        # snapshot captured under the lock.
+        items = [base64.b64encode(item).decode("ascii") for item in buffered]
+        return json.dumps(
+            {
+                "version": 1,
+                "strategy": "ring_buffer",
+                "capacity": capacity,
+                "items": items,
+                "dropped": dropped,
+            }
+        ).encode("utf-8")
 
     def restore(self, state: bytes | None) -> None:
         """Restore a complete, validated buffer snapshot atomically."""
@@ -363,6 +391,7 @@ class RingBufferQueueStrategy(QueueStrategy):
                 or not isinstance(data.get("items"), list)
             ):
                 raise ValueError("invalid ring buffer snapshot")
+            snapshot_capacity: int | None = None
             if "capacity" in data:
                 raw_capacity = data["capacity"]
                 if (
@@ -371,10 +400,17 @@ class RingBufferQueueStrategy(QueueStrategy):
                     or raw_capacity > sys.maxsize
                 ):
                     raise ValueError("invalid capacity")
+                snapshot_capacity = raw_capacity
             snapshot_dropped = data.get("dropped", 0)
-            if type(snapshot_dropped) is not int or snapshot_dropped < 0:
+            if (
+                type(snapshot_dropped) is not int
+                or snapshot_dropped < 0
+                or snapshot_dropped > sys.maxsize
+            ):
                 raise ValueError("invalid dropped count")
             raw_items = data["items"]
+            if snapshot_capacity is not None and len(raw_items) > snapshot_capacity:
+                raise ValueError("snapshot holds more items than its capacity")
             # Validate every entry (including the oldest prefix that will be
             # truncated below) while retaining at most ``capacity`` decoded
             # items, so a large over-capacity snapshot cannot multiply memory.

@@ -19,6 +19,7 @@ from collections import OrderedDict, deque
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     QueueStrategyRestoreError,
+    _safe_type_name,
     normalize_queue_timeout,
 )
 
@@ -60,10 +61,14 @@ class RoundRobinQueueStrategy(QueueStrategy):
     def bind(self, queue_name: str) -> None:
         """Bind this in-process fairness state to one logical queue."""
         if type(queue_name) is not str:
-            raise ValueError(
-                f"queue_name must be a string, got <{type(queue_name).__name__}>"
-            )
-        self._bind_single_queue(queue_name)
+            type_name = _safe_type_name(queue_name)
+            queue_name = ""
+            raise ValueError(f"queue_name must be a string, got <{type_name}>")
+        try:
+            self._bind_single_queue(queue_name)
+        except BaseException:
+            queue_name = ""
+            raise
 
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Round-robin items remain volatile until this process consumes them."""
@@ -90,7 +95,9 @@ class RoundRobinQueueStrategy(QueueStrategy):
         """
         del priority, delay
         if type(source) is not str:
-            raise ValueError(f"source must be a string, got <{type(source).__name__}>")
+            type_name = _safe_type_name(source)
+            source = ""
+            raise ValueError(f"source must be a string, got <{type_name}>")
         self.bind(queue_name)
         with self._lock:
             dq = self._sources.get(source)
@@ -111,7 +118,16 @@ class RoundRobinQueueStrategy(QueueStrategy):
                         pass
                     raise
                 return
-            dq.append(item)
+            before_length = len(dq)
+            try:
+                dq.append(item)
+            except BaseException:
+                try:
+                    if len(dq) > before_length:
+                        dq.pop()
+                except BaseException:
+                    pass
+                raise
 
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
         """Pop the next item, cycling through non-empty sources.

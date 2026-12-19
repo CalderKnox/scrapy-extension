@@ -13,7 +13,11 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.exceptions import ConfigurationError
-from scrapy_extension.queue.strategies.base import QueueStrategy
+from scrapy_extension.queue.strategies.base import (
+    QueueStrategy,
+    _safe_class_name,
+    _safe_type_name,
+)
 from scrapy_extension.queue.strategies.delay import DelayQueueStrategy
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy
 from scrapy_extension.queue.strategies.priority import PriorityQueueStrategy
@@ -60,7 +64,10 @@ class QueueStrategyType(str, Enum):
     @classmethod
     def _missing_(cls, value: object) -> QueueStrategyType:
         valid = ", ".join(repr(m.value) for m in cls)
-        raise ValueError(f"value is not a valid {cls.__name__}. Valid: {valid}.")
+        del value
+        raise ValueError(
+            f"value is not a valid {_safe_class_name(cls)}. Valid: {valid}."
+        )
 
 
 def _safe_queue_strategy_type_new(cls: Any, value: object) -> QueueStrategyType:
@@ -77,7 +84,7 @@ def _safe_queue_strategy_type_new(cls: Any, value: object) -> QueueStrategyType:
 
 def _invalid_queue_strategy_message(cls: Any) -> str:
     valid = ", ".join(repr(m.value) for m in cls)
-    return f"value is not a valid {cls.__name__}. Valid: {valid}."
+    return f"value is not a valid {_safe_class_name(cls)}. Valid: {valid}."
 
 
 QueueStrategyType.__new__ = _safe_queue_strategy_type_new  # type: ignore[method-assign]
@@ -171,6 +178,8 @@ def build_queue_strategy(
             capacity=capacity,
             full_policy=full_policy,  # type: ignore[arg-type]
         )
+    strategy_type_name = _safe_type_name(strategy_type)
+    strategy_type = None  # type: ignore[assignment]
     raise ConfigurationError(
-        f"Unknown queue strategy: <{type(strategy_type).__name__}>"
+        f"Unknown queue strategy: <{strategy_type_name}>"
     )  # pragma: no cover
