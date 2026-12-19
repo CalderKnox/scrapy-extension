@@ -74,3 +74,47 @@ def test_tracked_markdown_relative_links_resolve() -> None:
                 missing.append(f"{document.relative_to(_ROOT)} -> {raw_target}")
 
     assert not missing, "unresolved tracked relative links:\n" + "\n".join(missing)
+
+
+def _metadata_fields(document: Path) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in document.read_text(encoding="utf-8").splitlines()[:15]:
+        match = re.fullmatch(r"- \*\*([^*]+):\*\* (.+)", line)
+        if match:
+            fields[match[1]] = match[2].strip()
+    return fields
+
+
+def test_active_docs_follow_their_section_metadata_contract() -> None:
+    documents = [
+        path
+        for path in sorted((_ROOT / "docs").rglob("*.md"))
+        if "08-archive" not in path.parts
+        and path.name not in {"README.md", "_template.md"}
+    ]
+    assert documents, "expected active documentation files"
+
+    problems: list[str] = []
+    for document in documents:
+        relative = document.relative_to(_ROOT)
+        fields = _metadata_fields(document)
+        if relative.parts[1] == "01-adrs":
+            required = {"Status", "Date", "Deciders"}
+            allowed_statuses = {"proposed", "accepted", "rejected"}
+        else:
+            required = {"Status", "Owner", "Last reviewed"}
+            if relative.parts[1] == "03-api":
+                required.add("Version")
+            allowed_statuses = {"active", "draft", "proposed", "accepted"}
+        missing = sorted(required - fields.keys())
+        if missing:
+            problems.append(f"{relative}: missing {', '.join(missing)}")
+        status = fields.get("Status", "").lower()
+        if status and status not in allowed_statuses:
+            problems.append(f"{relative}: status {status!r} not in {allowed_statuses}")
+        if "Last reviewed" in fields and not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}", fields["Last reviewed"]
+        ):
+            problems.append(f"{relative}: invalid Last reviewed date")
+
+    assert not problems, "documentation metadata violations:\n" + "\n".join(problems)

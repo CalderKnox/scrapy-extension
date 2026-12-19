@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-Round-9/14 hardening introduced config-time validators that **refuse to start**
+Configuration hardening introduced config-time validators that **refuse to start**
 crawlers carrying unsafe or incoherent config. Each item is security-motivated
 and was previously a silent footgun, but they ARE behavior breaks — read before
 upgrading.
@@ -51,12 +51,12 @@ upgrading.
   - **`SCRAPY_BACKEND_TYPE` validation now raises `ConfigurationError`, not
     pydantic `ValidationError`.** Unknown backend-type values (and 3rd-party
     strings not present in the registry) raise the project's `ConfigurationError`
-    with `setting_name='SCRAPY_BACKEND_TYPE'` (round-14 R14-B). Operators with
+    with `setting_name='SCRAPY_BACKEND_TYPE'`. Operators with
     `except ValidationError` handlers for bad backend types must switch to
     `except ConfigurationError` (or the broader `except BackendError`).
     **Additive:** registered 3rd-party backend strings (entry-point group
     `scrapy_extension.backends`) are now ACCEPTED at the Settings layer — they
-    were previously rejected as `ValidationError`, contradicting round-5 R5-1.
+    were previously rejected as `ValidationError`, contradicting the documented registry contract.
   - **RocketMQ backend rewritten against apache `rocketmq-python-client` 5.1.1 gRPC** (#15/#44).
     The prior backend's `connect()` imported fictional API paths
     (`rocketmq.consumer.SimpleConsumer`, `rocketmq.endpoint.Endpoint`, …) matching
@@ -166,7 +166,7 @@ upgrading.
     Anonymous standalone/cluster deployments retain the existing plaintext
     default.
   - **Redis `ssl_enabled=True` now requires `ssl_cafile`.** `RedisSettings(
-    ssl_enabled=True)` rejects a missing `ssl_cafile` (round-9c SV3-3). TLS
+    ssl_enabled=True)` rejects a missing `ssl_cafile`. TLS
     without a pinned CA is vulnerable to MITM; operators who previously relied
     on the system CA store must now pass an explicit `SCRAPY_REDIS_SSL_CAFILE`.
     Sentinel discovery now inherits the same TLS/CA/hostname/client-certificate
@@ -299,7 +299,7 @@ upgrading.
     returned `None` (memcached/dynamodb) — the item pipeline believed the item
     was stored (data-loss contract bug). Failed ops now raise
     `StorageError(BackendError)` so `except BackendError` catches them
-    uniformly (round-14 R14-A). Code that swallowed the sentinel must now
+    uniformly. Code that swallowed the sentinel must now
     handle the exception; the prior behavior was a silent data-loss bug.
 - **Queue, broker, delivery, and configuration semantics.**
   - **Cuckoo item-level deletion is now fail-safe unsupported.** Calling
@@ -456,7 +456,7 @@ upgrading.
     still pushes directly to the backend.
   - **`BackendQueue.push` pops `delay` / `source` from `request.meta`.** A delayed
     request that is re-pushed (e.g. by a retry) no longer re-applies the original
-    delay (round-14 R14-F). Code that re-reads `request.meta['delay']` /
+    delay. Code that re-reads `request.meta['delay']` /
     `request.meta['source']` downstream of a push will now see them absent;
     re-push semantics changed from "re-delay every time" to "delay once".
   - **Strategy snapshots support stable per-worker ownership.** Without an owner,
@@ -1049,23 +1049,23 @@ upgrading.
     (naming attempts, base delay, and budget). The default policy (3
     attempts, 1 s base — expected 3.5 s of the 5 s budget) stays quiet. The
     runbook documents the worst-case synchronous connect latency formula.
-  - **P0-4: Deferred backend-client close failures are no longer silent.**
+  - **Deferred backend-client close failures are no longer silent.**
     `GenerationRecord.finalization_errors` had no reader on any teardown path,
     so a deferred (reentrant-disconnect) client close that raised vanished with
     the record. The gate now emits one static ERROR diagnostic naming the
     generation; the error object stays off the log because driver close
     messages are not redaction-reviewed.
-  - **R22-B/R23-A: `BatchedStorageStrategy` no longer hangs `close_spider` on a
+  - **`BatchedStorageStrategy` no longer hangs `close_spider` on a
     wedged backend, and no longer abandons buffered items on a slow-but-healthy
     one.** The `_flush_lock` acquisition is bounded (`_FLUSH_LOCK_TIMEOUT_S`),
     and `close()` loops the age-flusher join to a hard `_CLOSE_DRAIN_DEADLINE_S`
     (30s) so a progressing flush completes and the final drain runs.
-  - **R17–R20, R23-G: all nine connect()-capable backends carry an
-    `except BaseException` cleanup arm** (Ctrl+C/SystemExit during connect no
+  - **All nine connect()-capable backends carry an `except BaseException`
+    cleanup arm** (Ctrl+C/SystemExit during connect no
     longer leaks half-constructed clients/producers/threads), ElasticSearch
     `pop()`/`is_connected()`/`ping()` catch the broad `(ApiError, TransportError)`
-    tuple, and R23-G extended the BaseException cleanup to the DynamoDB
-    candidate→publish window (mirror of rabbitmq/redis).
+    tuple, and the DynamoDB
+    candidate→publish window has the same cleanup as rabbitmq/redis.
   - Queue publication durability is now proved by the same operation that pushes
     through one exact backend/circuit-breaker generation. Strategy routes are
     frozen before serialization, so mutable delay defaults cannot flip a probed
@@ -1140,14 +1140,14 @@ upgrading.
     Percent-encoded whitespace such as `%20` or Unicode `%C2%A0` is rejected by
     the URI validator just like the dedicated `database` field, through one
     shared predicate.
-  - **P0-3: Connect-failure messages report attempts made, not the configured
+  - **Connect-failure messages report attempts made, not the configured
     maximum.** When the reactor IO deadline or a concurrent retirement truncated
     the retry loop, the error claimed all configured attempts ran while the
     `on_retry` monitor events said otherwise. The message now carries the true
     count and the exhaustion buffers an `on_error("connect", ...)` monitor event
     (surfacing as `errors/connect` in stats), dispatched after manager locks
     release.
-  - **P0-1: Key-name validation anchors at the string's absolute end.**
+  - **Key-name validation anchors at the string's absolute end.**
     `KEY_NAME_PATTERN` used `$`, which matches before one trailing newline in
     `re.match` mode, so `"queue\n"` passed validation and leaked a newline into
     every key-derived physical name (queues, storage keys, snapshots) across
@@ -1156,33 +1156,33 @@ upgrading.
     aligned on `\Z` as drift hardening (they consume via `fullmatch` and were
     never vulnerable), and direct Memcached storage keys carry the server-side
     250-byte ceiling before any write is lost to a driver rejection.
-  - **R22-C: RocketMQ `max_message_size` is now enforced at push time.** The
+  - **RocketMQ `max_message_size` is now enforced at push time.** The
     setting was previously declared but unconsumed (a dead config); oversized
     items now raise `QueueError(operation="push")` client-side instead of
     surfacing later as an opaque broker error.
-  - **R22-A: RocketMQ `send_timeout` is capped at 300,000 ms** (and the
+  - **RocketMQ `send_timeout` is capped at 300,000 ms** (and the
     per-request timeout at `_MAX_REQUEST_TIMEOUT_S=300` s) so a stray-zero typo
     cannot wedge the gRPC per-RPC deadline for hours.
-  - **R23-B/C: Redis socket timeouts and ElasticSearch `request_timeout` reject
+  - **Redis socket timeouts and ElasticSearch `request_timeout` reject
     non-finite values and are capped at 86,400 s.** Previously `Field(ge=0)`
     accepted `inf`, which made the underlying driver call `socket.settimeout(inf)`
     and raise an `OverflowError` (an `ArithmeticError`, not an `OSError`) that
     escaped the driver's `OSError` trap and wedged connect retries.
-  - **R23-D: RabbitMQ `heartbeat` is capped at 65,535** to match the AMQP
+  - **RabbitMQ `heartbeat` is capped at 65,535** to match the AMQP
     `Tune-Ok` unsigned-short bound (sibling to the existing `max_priority`
     `le=255`); larger values previously crashed connection negotiation with an
     opaque `struct.error`.
-  - **R23-E: `monitor_pop_rate_window_s` is capped at 86,400 s (24h).** An
+  - **`monitor_pop_rate_window_s` is capped at 86,400 s (24h).** An
     unbounded window previously let the pop-timestamp deque grow without
     eviction (soft-OOM by misconfiguration).
-  - **R21-C: full-jitter connection backoff is capped at `_MAX_BACKOFF_S=3600`**
+  - **Full-jitter connection backoff is capped at `_MAX_BACKOFF_S=3600`**
     so a huge `SCRAPY_RETRY_DELAY` cannot overflow `time.sleep` to `inf`.
-  - **R21-A: `SCRAPY_CIRCUIT_BREAKER_RESET_TIMEOUT` is bounded by
+  - **`SCRAPY_CIRCUIT_BREAKER_RESET_TIMEOUT` is bounded by
     `CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S=3600`** (and a boolean
     `failure_threshold` is rejected); previously `inf` wedged the breaker OPEN
     forever with no self-heal.
-  - **R21-D: `BatchedStorageStrategy` rejects NaN `threshold`/`max_buffer_age_s`.**
-  - **R21-B: `DelayQueueStrategy.set_monitor` is wired** so the
+  - **`BatchedStorageStrategy` rejects NaN `threshold`/`max_buffer_age_s`.**
+  - **`DelayQueueStrategy.set_monitor` is wired** so the
     `queue/delay_depth` operability gauge actually emits.
   - `cluster_max_redirects` now controls the instance-local redis-py protocol
     continuation budget (initial attempt plus the configured MOVED/ASK/TRYAGAIN

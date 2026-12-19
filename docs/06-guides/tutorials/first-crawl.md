@@ -1,5 +1,12 @@
 # First distributed crawl
 
+- **Status:** active
+- **Audience:** new users running a first Redis-backed project
+- **Owner:** scrapy-extension maintainers
+- **Last reviewed:** 2026-12-20
+- **Duration:** about 10 minutes
+- **Related:** [configuration reference](../../07-reference/configuration.md), [runbook](../../05-runbooks/runbook.md)
+
 This tutorial configures a new Scrapy project to use Redis for scheduling,
 duplicate filtering, and item storage. It assumes Python 3.11+, a Redis server
 on `localhost:6379`, and a project created with `scrapy startproject demo .`.

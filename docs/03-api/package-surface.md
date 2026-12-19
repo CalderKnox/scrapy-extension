@@ -1,12 +1,17 @@
 # Public Package Surface
 
+- **Status:** active
+- **Owner:** scrapy-extension maintainers
+- **Version:** unversioned
+- **Last reviewed:** 2026-12-20
+- **Related:** [stability tiers](../../.github/STABILITY.md), [backend interfaces](backend-interfaces.md)
+
 ## At a glance
 
 - **Guarantee:** `import scrapy_extension` requires **no** optional backend
-  dependency; eager names cover interfaces, components, connection management,
-  configuration, dedup filters and strategies, monitoring, and the exception
-  hierarchy. The ten backends load lazily and raise `ImportError` with the
-  `pip install scrapy-extension[<extra>]` hint when their extra is missing.
+  dependency; the ten backends load lazily and raise `ImportError` with the
+  `pip install scrapy-extension[<extra>]` hint when their extra is missing. The
+  full eager and lazy name tables are below.
 - **Registry limits:** descriptors store dotted class/settings paths as strings
   and importing the registry loads no backend module; entry-point names must
   match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations

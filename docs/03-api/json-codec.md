@@ -1,5 +1,11 @@
 # JSON Codec Wire Contract
 
+- **Status:** active
+- **Owner:** scrapy-extension maintainers
+- **Version:** unversioned
+- **Last reviewed:** 2026-12-20
+- **Related:** [package surface](package-surface.md), `scrapy_extension.backends._json_codec`
+
 ## At a glance
 
 - **Contract:** `serialize()` produces UTF-8 JSON bytes and `deserialize()`

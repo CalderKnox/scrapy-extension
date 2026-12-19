@@ -1,25 +1,21 @@
 # ADR-001: Multi-Backend Architecture for Scrapy Extension
 
+- **Status:** accepted
 - **Date:** 2026-05-01
-- **Status:** Accepted
+- **Deciders:** scrapy-extension maintainers
 - **Supersedes:** None
 
 ## At a glance
 
-- **Decision:** one unified backend contract — four abstract base classes
-  (`Backend`, `QueueBackend`, `SetBackend`, `StorageBackend`) — advertised
-  through lazy, dotted-path `BackendDescriptor` registry entries, with
-  `ConnectionManager` pooling connections per `backend_type:settings_digest`.
-- **Bundled coverage:** ten backends; Redis, MongoDB, and ElasticSearch
-  implement all three capability interfaces, five message queues implement
-  queue only, and Memcached and DynamoDB implement storage only.
-- **Limits:** missing capabilities are rejected during component setup at
-  config time (`ConfigurationError`), not at first operation; key/queue/topic
-  names are validated as whole strings anchored at the absolute end; queue
-  durability is only claimed when proven by an operation-bound receipt.
-- **Error family:** backend-path failures surface as typed `BackendError`
-  subclasses, while configuration and capability validation failures raise
-  `ConfigurationError`.
+- **Decision:** one unified backend contract — `Backend` plus the
+  `QueueBackend`, `SetBackend`, and `StorageBackend` capability interfaces —
+  advertised through lazy, dotted-path `BackendDescriptor` registry entries,
+  with `ConnectionManager` pooling connections per
+  `backend_type:settings_digest`.
+- **Canonical references:** bundled coverage and limits live in the
+  [backend matrix](../07-reference/backend-matrix.md) and the
+  [interface contracts](../03-api/backend-interfaces.md); this ADR records
+  the rationale and consequences of that contract.
 
 ## Context
 

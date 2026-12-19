@@ -44,10 +44,10 @@ comes from this document; being exported does not automatically make it Stable.
 
 | Surface | Tier | Notes |
 |---|---|---|
-| `BackendScheduler` (`schedule/scheduler.py`) | Stable | Provides `from_settings` and `from_crawler`; backpressure gates (round-4) are separately flagged Experimental below. Settlement observers retry a rejected provider Deferred attachment once and fail closed on a second rejection; tracked settled operations whose observer was rejected are reclaimed on the next track or close barrier, and close re-drains settlements accepted during an off-reactor queue close. |
+| `BackendScheduler` (`schedule/scheduler.py`) | Stable | Provides `from_settings` and `from_crawler`; backpressure gates are separately flagged Experimental below. Settlement observers retry a rejected provider Deferred attachment once and fail closed on a second rejection; tracked settled operations whose observer was rejected are reclaimed on the next track or close barrier, and close re-drains settlements accepted during an off-reactor queue close. |
 | `BackendDupeFilter` (`dupefilter/dupefilter.py`) | Stable | Provides `from_settings` and `from_crawler`. Strategy selection via `SCRAPY_DEDUP_STRATEGY` is Stable; per-strategy tiers in the next table. A `forget()` racing `clear()` waits for that boundary; failed clears retain the marker for the delayed forget, successful clears make old-generation forgets stale no-ops. |
 | `BackendPipeline` (`pipeline/pipeline.py`) | Stable | Provides `from_settings` and `from_crawler`. Duplicate `open_spider()` for the same spider is idempotent and a different spider is rejected; close waits for active stores and pending async admissions, and an unobservable close-wait fence fails for retry rather than releasing ownership. |
-| `BackendQueue` (`queue/queue.py`) | Stable | Direct construction only; `spider` is optional and keyword-only. `depth_sample_every` (round-9 U4) is Stable with a safe default. `push()` accepts the public `item=` keyword and rejects dunder callback/errback names before enqueue; wire `_backend_ack_token` metadata is stripped on pop and only the backend-issued token is installed. A retried close reclaims an interrupted owner and publishes the abandoned attempt's outcome to waiters; a reentrant close from inside strategy cleanup cannot downgrade the outer result. |
+| `BackendQueue` (`queue/queue.py`) | Stable | Direct construction only; `spider` is optional and keyword-only. `depth_sample_every` is Stable with a safe default. `push()` accepts the public `item=` keyword and rejects dunder callback/errback names before enqueue; wire `_backend_ack_token` metadata is stripped on pop and only the backend-issued token is installed. A retried close reclaims an interrupted owner and publishes the abandoned attempt's outcome to waiters; a reentrant close from inside strategy cleanup cannot downgrade the outer result. |
 | `BackendSpiderMixin` (`spider/spider_mixin.py`) | Stable | Provides `from_crawler`; direct construction requires explicit `setup_backend()` before backend access. `close_backend()` is idempotent and retryable: failed component/lease/manager cleanup is surfaced and ownership is retained; the mixin has no lossy abort. Partial signal-registration rollback retains its exact lease so retry reconnects only missing handlers; orphan cleanup proceeds to the manager when a lease observer cannot attach. Getters reuse standard component-factory settings. |
 | `Backend` / `QueueBackend` / `SetBackend` / `StorageBackend` ABCs | Stable | The abstract contract 3rd-party backends implement. `QueueBackend.push()` retains its stable signature/`None` return; the `_`-prefixed operation-bound durability receipt is Internal and existing plugins inherit a source-compatible volatile default. |
 | `ConnectionManager` (`backends/connectors/`) | Stable | Lazy shared registry keyed by `backend_type:settings_digest`. Each `get_manager()` acquisition requires exactly one `close()` release. |
@@ -61,14 +61,14 @@ comes from this document; being exported does not automatically make it Stable.
 | Root-exported membership filters, `DedupeStrategy`, and `build_membership_filter()` | Inherit strategy tier | See the strategy table below. |
 | Established component/backend selection settings | Stable | Includes `SCRAPY_BACKEND_TYPE`, per-component backend type/settings pairs, and dedup/queue/storage strategy selectors. Fresh settings and hooks are listed separately below. |
 | `ConfigurationError.setting_name` / `.setting_value` attributes | Stable | Operators use these for structured config diagnostics; a rename would break downstream log handlers. The sensitive-name redaction heuristic (password/secret/API-key/token/credential plus related access-key, pass/pwd, header/cookie, and URI/URL fragments → `***REDACTED***`) is part of the contract. All settings validation entry points (`model_validate`, `model_validate_json`, `model_validate_strings`) and `_secrets_dir` scalar sources share the redacted error boundary. |
-| `StorageError(BackendError)` exception | Stable | Round-14 R14-A. Storage ops raise this instead of returning a silent sentinel; `except BackendError` catches every storage-path failure uniformly. `operation` + `key` kwargs are part of the contract. |
+| `StorageError(BackendError)` exception | Stable | Storage ops raise this instead of returning a silent sentinel; `except BackendError` catches every storage-path failure uniformly. `operation` + `key` kwargs are part of the contract. |
 
 ### Strategy tiers
 
 | Strategy | Tier | Notes |
 |---|---|---|
 | Dedup `set` | Stable | Byte-identical to pre-strategy behavior; backed by `SetBackend`. |
-| Dedup `memory` | Stable | LRU eviction; `SCRAPY_DEDUP_MEMORY_MAXSIZE` default 1,000,000 (round-9 U5). |
+| Dedup `memory` | Stable | LRU eviction; `SCRAPY_DEDUP_MEMORY_MAXSIZE` default 1,000,000. |
 | Dedup `bloom` | Stable | Pure-stdlib; configurable FP rate; never false-negatives. |
 | Dedup `cuckoo` | Stable | Pure-stdlib; raises `FilterFull` at capacity → degrades to passthrough + warn-once. |
 | Queue `passthrough` | Stable | Default; delegates to `QueueBackend`. |
@@ -121,8 +121,8 @@ entries may still evolve in a minor bump with changelog notice, while
 
 | Surface | Tier | Why |
 |---|---|---|
-| `Monitor.on_filter_full()` + `FilterFull` exception path | Experimental | Round-7; want flexibility on the degrade contract. |
-| `backpressure_pause_at` / `backpressure_resume_at` | Experimental | Round-4; fresh hysteresis semantics. |
+| `Monitor.on_filter_full()` + `FilterFull` exception path | Experimental | Fresh degrade-contract surface; want flexibility. |
+| `backpressure_pause_at` / `backpressure_resume_at` | Experimental | Fresh hysteresis semantics. |
 | `SCRAPY_QUEUE_SNAPSHOT_OWNER` and snapshot-key v2 | Experimental | New worker-isolation and consumed-snapshot semantics; key format may evolve before 1.0. |
 | `SCRAPY_REDIS_NAMESPACE` physical-key layout | Stable | Persistent data boundary. Future changes require explicit migration guidance. |
 | `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL` | Stable | Destructive-operation safety gate; default remains false. |
@@ -169,14 +169,14 @@ ElasticSearch, Memcached, or DynamoDB) for dedup/storage.
 
 ### Configuration and performance hardening
 
-The round-9 arc tightened the contract in three places that operators should
-know about:
+The configuration-hardening arc tightened the contract in three places that
+operators should know about:
 
-- **SV1–SV5 — config-time validation.** ~32 settings footguns closed across
-  `settings/*.py`: mode enum types (SV1), mode-conditional
-  `model_validator`s (SV2), cross-field auth/transport coherence (SV3 —
-  security cluster, 3 high-severity credential bugs), URL/scheme format
-  guards (SV4), and empty-string + unbounded-int gaps (SV5). Project
+- **Config-time validation.** ~32 settings footguns closed across
+  `settings/*.py`: mode enum types, mode-conditional
+  `model_validator`s, cross-field auth/transport coherence (security-critical
+  credential fixes), URL/scheme format
+  guards, and empty-string + unbounded-int gaps. Project
   cross-field/capability/unknown-name checks, boolean/backend-integer
   bundled scalar-grammar errors, and malformed environment-sourced scalar text
   raise `ConfigurationError`; direct explicit-argument Pydantic field
@@ -185,7 +185,7 @@ know about:
   component/manager startup rebuilds both families as redacted
   `ConfigurationError`. See the
   [settings-validation spec](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/SPEC-round8-settings-validation.md).
-- **U4 — `queue_len` depth sampling.** `BackendQueue(depth_sample_every=100)`
+- **`queue_len` depth sampling.** `BackendQueue(depth_sample_every=100)`
   bounds real backend depth probes while a non-zero cached depth is in its
   sampling window, reclaiming pop-path RTT budget at default config
   (`queue/queue.py`). An unknown or zero cache is probed on every call so
@@ -197,30 +197,30 @@ know about:
   `queue/last_pop_epoch`; the rolling rate is event-sampled and may freeze after
   a stall. Pulsar and RocketMQ have no configured depth API, so their scheduler
   degrades conservatively to continued polling without depth-based backpressure.
-- **U5 — memory default cap.** `MemoryMembershipFilter(maxsize=1_000_000)`
+- **Memory default caps.** `MemoryMembershipFilter(maxsize=1_000_000)`
   default + `DelayQueueStrategy(max_held=100_000)` soft-cap warn-once
   prevent silent OOM on long high-cardinality crawls. Explicit
   `maxsize=None` / non-positive `max_held` remain as advanced opt-outs.
 
 ### Breaking hardening changes
 
-The round-9c SV3 security cluster + the round-14 R14-A/R14-B/R14-F units
+The security and correctness hardening units
 introduced **breaking** config-time validators. Each item is security- or
 correctness-motivated; none are revertible without re-opening the footgun.
 
-- **Pulsar `auth_token` requires `pulsar+ssl://`** (round-9c SV3-2). Token
+- **Pulsar `auth_token` requires `pulsar+ssl://`**. Token
   over plaintext leaks on the wire.
-- **Redis `ssl_enabled=True` requires `ssl_cafile`** (round-9c SV3-3). TLS
+- **Redis `ssl_enabled=True` requires `ssl_cafile`**. TLS
   without a pinned CA is MITM-vulnerable.
-- **`BackendQueue.push` pops `delay`/`source` from `request.meta`**
-  (round-14 R14-F). Re-pushes no longer re-delay / re-source.
+- **`BackendQueue.push` pops `delay`/`source` from `request.meta`**.
+  Re-pushes no longer re-delay / re-source.
 - **Memcached / DynamoDB / MongoDB storage ops RAISE `StorageError`**
-  instead of returning a silent sentinel (round-14 R14-A). Fixes a
+  instead of returning a silent sentinel. Fixes a
   data-loss contract bug — `store()` returning `None` was treated as success.
 - **`SCRAPY_BACKEND_TYPE` raises `ConfigurationError`** (not pydantic
-  `ValidationError`) for unknown values (round-14 R14-B). Additive:
+  `ValidationError`) for unknown values. Additive:
   registered 3rd-party backend strings are now ACCEPTED at the Settings
-  layer (restores round-5 R5-1).
+  layer (restoring the documented registry contract).
 - **Redis physical keys are namespaced and domain-separated.** Current code does
   not read legacy raw queue/set/storage keys. Persistent deployments must drain
   or explicitly migrate them before switching versions.

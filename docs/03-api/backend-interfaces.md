@@ -1,5 +1,11 @@
 # Backend Interface Contracts
 
+- **Status:** active
+- **Owner:** scrapy-extension maintainers
+- **Version:** unversioned
+- **Last reviewed:** 2026-12-20
+- **Related:** [backend matrix](../07-reference/backend-matrix.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), `scrapy_extension.backends.base`
+
 ## At a glance
 
 - **Contract:** four **Stable** abstract base classes in
@@ -12,11 +18,11 @@
   exact built-in strings within each backend's grammar, anchored at the
   absolute end of the string (a trailing newline is rejected). Elasticsearch
   caps logical names at 256 UTF-8 bytes; Memcached caps direct storage keys at
-  the server-side 250-byte ceiling before I/O.
-- **Acks:** atomic-pop backends (Redis, MongoDB, ElasticSearch) need no
-  acknowledgement token; deferred-ack backends (Kafka, RabbitMQ, RocketMQ,
-  Pulsar, SQS) return per-message tokens. The scheduler rejects an unsafe
-  `requires_ack`/`supports_concurrent_ack` combination under
+  the server-side 250-byte ceiling before I/O. The shared scalar grammar and
+  other limits live in the [configuration reference](../07-reference/configuration.md#at-a-glance).
+- **Acks:** the [backend matrix](../07-reference/backend-matrix.md) maps
+  atomic-pop versus deferred-ack backends and their tokens. The scheduler
+  rejects an unsafe `requires_ack`/`supports_concurrent_ack` combination under
   `CONCURRENT_REQUESTS > 1` unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` opts
   out.
 - **Error family:** lifecycle and transport failures raise
@@ -27,9 +33,10 @@
   whose default raises `NotImplementedError`; only a third-party storage
   backend with bounded listing can support snapshot GC.
 
-The four abstract base classes that every backend — bundled or third-party —
-implements. They live in `scrapy_extension.backends.base` and are re-exported
-from the package root. All four are **Stable** (tiering in
+Every backend — bundled or third-party — implements `Backend` plus whichever
+capability interfaces it supports. The interfaces live in
+`scrapy_extension.backends.base` and are re-exported from the package root.
+All four are **Stable** (tiering in
 [STABILITY.md](../../.github/STABILITY.md)); the `_`-prefixed durability
 receipt helpers are Internal.
 

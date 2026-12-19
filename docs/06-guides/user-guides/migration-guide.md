@@ -1,5 +1,11 @@
 # Migration Guide
 
+- **Status:** active
+- **Audience:** operators upgrading an existing deployment
+- **Owner:** scrapy-extension maintainers
+- **Last reviewed:** 2026-12-20
+- **Related:** [CHANGELOG](../../../.github/CHANGELOG.md), [runbook](../../05-runbooks/runbook.md), [configuration reference](../../07-reference/configuration.md)
+
 This guide covers the persisted-state and configuration changes in the current
 unreleased line. Treat a backend migration as a maintenance event: stop all old
 and new workers before moving state. Mixed writers can make rollback ambiguous
@@ -955,7 +961,7 @@ Environment-scalar failures name the model field in
 startup rebuilds both families as `ConfigurationError` with redacted diagnostics.
 
 Removed RabbitMQ/MongoDB settings such as `cluster_node_type` and
-`atlas_cluster_name` (R141-F16 dead-config cleanup) are rejected on the
+`atlas_cluster_name` (dead-config cleanup) are rejected on the
 component/connection-manager path: unknown nested entries and unknown prefixed
 environment variables such as `SCRAPY_RABBITMQ_CLUSTER_NODE_TYPE` or
 `SCRAPY_MONGO_ATLAS_CLUSTER_NAME` raise `ConfigurationError`. A bare direct

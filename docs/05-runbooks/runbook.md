@@ -1,5 +1,11 @@
 # Operations Runbook
 
+- **Status:** active
+- **Owner:** scrapy-extension maintainers
+- **Last reviewed:** 2026-12-20
+- **Severity or scope:** production deployments of any bundled backend
+- **Related:** [playbook](../04-playbooks/playbook.md), [migration guide](../06-guides/user-guides/migration-guide.md), [configuration reference](../07-reference/configuration.md)
+
 Common operational tasks for `scrapy-extension` deployments. Each recipe
 assumes the Scrapy settings wiring is already in place (see
 [`README.md`](../../README.md) → *Quick Start*).
@@ -834,7 +840,7 @@ fast with `ConfigurationError`; a nearest-name suggestion is included only when
 the candidate is on the safe allowlist (for example `database` or
 `SCRAPY_MONGO_DATABASE`).
 
-Common causes (round-9 SV1–SV5 close all of these):
+Common causes (configuration validators close all of these):
 
 | Symptom | Likely cause | Where to look |
 |---|---|---|
@@ -1095,10 +1101,8 @@ detection stays fresh; the active non-zero path reclaims pop-path RTT budget.
   Lower for faster backpressure response (more depth RPCs); raise for lower
   pop-path overhead and a staler non-zero sample.
   `SCRAPY_QUEUE_DEPTH_SAMPLE_EVERY=1` restores per-call probing even for
-  non-zero depth.
-  (Round-14 R14-C: this setting was deferred in round-9 — the constructor
-  default was the only path; the setting now exists and is threaded by
-  `BackendScheduler.from_settings` → `BackendQueue(depth_sample_every=…)`.)
+  non-zero depth. The setting is threaded by
+  `BackendScheduler.from_settings` → `BackendQueue(depth_sample_every=…)`.
 - **Inspect:** the probe counter and cached depth are private (`_depth_probe_counter`,
   `_cached_depth`); the externally visible signal is `monitor.on_queue_depth`
   emitting from the cached sample.
@@ -1125,9 +1129,8 @@ broker-native tooling rather than `queue/depth`.
 `SCRAPY_QUEUE_MAX_ITEM_BYTES=<bytes>` (default `1048576` — 1 MiB, matches
 the Memcached 1 MB ceiling). Requests exceeding this are rejected with
 `SerializationError` at push time, preventing silent drops by capped storage
-backends. (Round-14 R14-C: this setting was deferred in round-9 — the
-constructor default was the only path; the setting now exists and is
-threaded by `BackendScheduler.from_settings` → `BackendQueue(max_item_bytes=…)`.)
+backends. The setting is threaded by `BackendScheduler.from_settings` →
+`BackendQueue(max_item_bytes=…)`.
 
 ## RocketMQ push-time caps
 
@@ -1136,10 +1139,10 @@ dropping silently:
 
 - `SCRAPY_ROCKETMQ_SEND_TIMEOUT` (default 3000 ms) is capped at 300000 ms
   (5 min) — a stray-zero typo (e.g. `36000000`) can no longer wedge the gRPC
-  per-RPC deadline for hours (R22-A).
+  per-RPC deadline for hours.
 - `SCRAPY_ROCKETMQ_MAX_MESSAGE_SIZE` (default 1 MiB) is enforced at push time:
   items exceeding it raise `QueueError(operation="push")` client-side rather
-  than surfacing as an opaque broker error (R22-C). It was previously a
+  than surfacing as an opaque broker error. It was previously a
   declared-but-unconsumed dead config. The field requires an integer greater
   than zero (`gt=0`), so `0` is rejected during settings validation; a positive
   value smaller than a payload rejects that push client-side.
@@ -1151,25 +1154,23 @@ Two unbounded-growth paths are now capped by default:
 | Surface | Default cap | Setting | Behavior on overflow |
 |---|---|---|---|
 | `MemoryMembershipFilter` | 1,000,000 entries | `SCRAPY_DEDUP_MEMORY_MAXSIZE` | LRU eviction (oldest entry dropped); warn-once at threshold |
-| `DelayQueueStrategy` holding heap | 100,000 items | `SCRAPY_QUEUE_DELAY_MAX_HELD` (soft cap; round-14 R14-C) | Warn-once; non-positive disables. Alert on the live `queue/delay_depth` gauge (R21-B) to catch heap growth *before* the cap fires |
+| `DelayQueueStrategy` holding heap | 100,000 items | `SCRAPY_QUEUE_DELAY_MAX_HELD` (soft cap) | Warn-once; non-positive disables. Alert on the live `queue/delay_depth` gauge to catch heap growth *before* the cap fires |
 
 **Advanced opt-out:** pass `maxsize=None` to `MemoryMembershipFilter` (or set
 `SCRAPY_DEDUP_MEMORY_MAXSIZE=None`) for unbounded growth — only do this if
-you have an external memory budget; the unbounded default was the round-9
-finding (~366 MB @ 1M entries, ~3.58 GB @ 10M).
+you have an external memory budget; the unbounded default is a memory
+foot-gun (~366 MB @ 1M entries, ~3.58 GB @ 10M).
 
 ## The operability-monitor knobs
 
 `ScrapyStatsMonitor` surfaces three operability gauges; the two depth/rate ones
-are operator-tunable (round-14 R14-C — round-12 shipped the gauges with
-constructor defaults only; the settings now exist), and `queue/delay_depth` is a
-read-only depth gauge (R21-B made it live):
+are operator-tunable, and `queue/delay_depth` is a read-only depth gauge:
 
 | Setting | Default | Surface |
 |---|---|---|
 | `SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD` | `1000` | Depth above which `queue/backpressure` flips on |
-| `SCRAPY_MONITOR_POP_RATE_WINDOW_S` | `60.0` | Trailing window (seconds) for the pop-rate gauge: `queue/pop_rate_1m` at the default 60s, `queue/pop_rate_{N}s` when overridden; capped at 86400 s (24 h) — R23-E: an unbounded window was a soft-OOM foot-gun (the pop-timestamp deque grows without eviction) |
-| `queue/delay_depth` (read-only gauge) | — | Live depth of the in-process `DelayQueueStrategy` holding heap (R21-B; emits via `ScrapyStatsMonitor.on_delay_depth`); refreshed on push, drain, and restore, and cleared when clear/close discards held items. A failing monitor hook is isolated from queue state. Alert here to catch delay-heap growth before `SCRAPY_QUEUE_DELAY_MAX_HELD` fires |
+| `SCRAPY_MONITOR_POP_RATE_WINDOW_S` | `60.0` | Trailing window (seconds) for the pop-rate gauge: `queue/pop_rate_1m` at the default 60s, `queue/pop_rate_{N}s` when overridden; capped at 86400 s (24 h) — an unbounded window was a soft-OOM foot-gun (the pop-timestamp deque grows without eviction) |
+| `queue/delay_depth` (read-only gauge) | — | Live depth of the in-process `DelayQueueStrategy` holding heap (emits via `ScrapyStatsMonitor.on_delay_depth`); refreshed on push, drain, and restore, and cleared when clear/close discards held items. A failing monitor hook is isolated from queue state. Alert here to catch delay-heap growth before `SCRAPY_QUEUE_DELAY_MAX_HELD` fires |
 
 Both are threaded by `BackendScheduler.from_settings` → the resolved
 `ScrapyStatsMonitor` (and `pop_rate_window_s` is also forwarded to

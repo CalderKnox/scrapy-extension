@@ -1,7 +1,9 @@
 # Decision 0002: fail-closed lifecycle boundaries
 
-- **Status:** Accepted
-- **Date:** 2026-12-19
+- **Status:** accepted
+- **Owner:** scrapy-extension maintainers
+- **Last reviewed:** 2026-12-20
+- **Related:** [Decision 0001](0001-generation-fenced-delivery.md), [architecture checks](../00-architecture/current-architecture.md)
 - **Scope:** lifecycle ownership, settlement, validation, redaction, and snapshots
 
 Every cross-component boundary must fail closed and make ownership explicit:

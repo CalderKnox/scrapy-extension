@@ -1,5 +1,10 @@
 # Playbook
 
+- **Status:** active
+- **Owner:** scrapy-extension maintainers
+- **Last reviewed:** 2026-12-20
+- **Related:** [runbook](../05-runbooks/runbook.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), [migration guide](../06-guides/user-guides/migration-guide.md)
+
 Operational handbook for engineers working on `scrapy-extension`. This is the
 "how we work here" companion to the user-facing references: behavior contracts
 live in [`README.md`](../../README.md) and [`runbook.md`](../05-runbooks/runbook.md), the plugin
@@ -311,7 +316,7 @@ Break any of these and the suite (rightly) falls over:
    isinstance; `BaseException` control flow is never converted;
    `ConfigurationError` redacts secret-named settings at construction.
    Messages meant to survive must be **static literals** in `safe_messages` —
-   never interpolated strings (the R74 lesson). Only exact built-in
+   never interpolated strings. Only exact built-in
    strings/bytes/numbers and exact secret wrappers are inspected; sensitive
    bytes mapping keys are recognized, hostile subclasses/metadata probes fail
    closed, and library-owned frames release argument references on propagation
@@ -509,7 +514,7 @@ order — cross-test state leaks surface as order-dependent failures.
 - Warn-once latches are per-process — reset them for test isolation.
 
 **Honesty rules**: a real-broker round-trip is the only proof mocks can't
-fake (the R7 lesson); RocketMQ integration asserts ≥1 delivery + body
+fake; RocketMQ integration asserts ≥1 delivery + body
 fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
 
 ## Troubleshooting and traps
