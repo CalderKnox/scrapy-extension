@@ -57,24 +57,118 @@ _BUFFER_OVERSIZED = "oversized"
 # schema text as a manifest.
 _CURRENT_MANIFEST_SCHEMA = _MANIFEST_SCHEMA.encode("ascii")
 _SCHEMA_KEY_TOKEN = b"schema"
+_CHUNK_BYTES_KEY_TOKEN = b"chunk_bytes"
+_CHUNK_BYTES_KEY_QUOTED = b'"chunk_bytes"'
+_GENERATION_HEX_LENGTH = 32
+_MIN_CURRENT_CHUNK_SUFFIX_LENGTH = _GENERATION_HEX_LENGTH + 2
+_MAX_CURRENT_CHUNK_SUFFIX_LENGTH = (
+    _GENERATION_HEX_LENGTH + 1 + len(str(MAX_SNAPSHOT_CHUNKS - 1))
+)
+_BUILTIN_MEMORYVIEW = memoryview
 # C-level jumps let the marker scanner skip large raw payload strings and
 # whitespace without a bytewise Python loop.
-_JSON_STRUCTURAL_BYTES = re.compile(rb'[{}"]')
+_JSON_WHITESPACE = re.compile(rb"[ \t\r\n\v\f]*")
+_JSON_STRUCTURAL_BYTES = re.compile(rb'[{}\[\]"]')
 _JSON_STRING_SPECIAL = re.compile(rb'[\\"]')
+_JSON_VALUE_DELIMITER = re.compile(rb"[,}\]\s]")
+
+
+def _skip_json_whitespace(value: bytes, index: int) -> int:
+    """Return the first non-whitespace byte offset at or after ``index``."""
+    try:
+        match = _JSON_WHITESPACE.match(value, index)
+        return match.end() if match is not None else len(value)
+    finally:
+        value = b""
 
 
 def _json_string_end(value: bytes, index: int) -> int:
     """Return the unescaped closing quote index, or ``len(value)`` if cut off."""
-    length = len(value)
-    while index < length:
-        match = _JSON_STRING_SPECIAL.search(value, index)
-        if match is None:
-            return length
-        if value[match.start()] == ord("\\"):
-            index = match.end() + 1
-            continue
-        return match.start()
-    return length
+    match: Any = None
+    try:
+        length = len(value)
+        while index < length:
+            match = _JSON_STRING_SPECIAL.search(value, index)
+            if match is None:
+                return length
+            if value[match.start()] == ord("\\"):
+                index = match.end() + 1
+                continue
+            return match.start()
+        return length
+    finally:
+        value = b""
+        match = None
+
+
+def _marker_key_prefix(value: bytes, start: int, end: int, *, first_key: bool) -> bool:
+    """Classify a top-level key that was cut off before its closing quote."""
+    try:
+        length = end - start
+        if first_key and length <= len(_CHUNK_BYTES_KEY_TOKEN):
+            if _CHUNK_BYTES_KEY_TOKEN.startswith(value[start:end]):
+                return True
+        if length == 0:
+            return False
+        return length <= len(_SCHEMA_KEY_TOKEN) and _SCHEMA_KEY_TOKEN.startswith(
+            value[start:end]
+        )
+    finally:
+        value = b""
+
+
+def _schema_value_prefix(value: bytes, start: int, end: int) -> bool:
+    """Return whether a schema value slice is a prefix of the current schema."""
+    try:
+        length = end - start
+        if length > len(_CURRENT_MANIFEST_SCHEMA):
+            return False
+        return _CURRENT_MANIFEST_SCHEMA.startswith(value[start:end])
+    finally:
+        value = b""
+
+
+def _skip_json_container(value: bytes, index: int) -> int:
+    """Skip a nested JSON object or array without copying or recursing."""
+    match: Any = None
+    depth = 1
+    try:
+        length = len(value)
+        cursor = index + 1
+        while cursor < length:
+            match = _JSON_STRUCTURAL_BYTES.search(value, cursor)
+            if match is None:
+                return length
+            cursor = match.start()
+            byte = value[cursor]
+            if byte == ord('"'):
+                closing = _json_string_end(value, cursor + 1)
+                if closing >= length:
+                    return length
+                cursor = closing + 1
+                continue
+            if byte == ord("{") or byte == ord("["):
+                depth += 1
+            elif byte == ord("}") or byte == ord("]"):
+                depth -= 1
+                if depth == 0:
+                    return cursor + 1
+            cursor += 1
+        return length
+    finally:
+        value = b""
+        match = None
+        depth = 0
+
+
+def _skip_json_primitive(value: bytes, index: int) -> int:
+    """Skip an unquoted primitive up to the next structural delimiter."""
+    try:
+        match = _JSON_VALUE_DELIMITER.search(value, index)
+        return len(value) if match is None else match.start()
+    finally:
+        value = b""
+        match = None
 
 
 class SnapshotRepositoryError(Exception):
@@ -174,13 +268,20 @@ class SnapshotRepository:
                     # surface as a static repository failure, not a raw error.
                     backend_type_failed = True
                 if not backend_type_failed:
-                    if isinstance(raw_backend_type, BackendType):
-                        backend_type = raw_backend_type
-                    elif isinstance(raw_backend_type, str):
+                    raw_type = type(raw_backend_type)
+                    if raw_type is BackendType:
+                        backend_type = cast(BackendType, raw_backend_type)
+                    elif issubclass(raw_type, str):
                         try:
-                            backend_type = BackendType(raw_backend_type)
+                            # Reading the base string value avoids dispatching a
+                            # hostile subclass's hash/equality/repr hooks.
+                            backend_value = str.__str__(cast(str, raw_backend_type))
+                            backend_type = BackendType(backend_value)
                         except ValueError:
-                            pass
+                            backend_type = None
+                        except Exception:
+                            backend_type_failed = True
+                if not backend_type_failed:
                     limit = (
                         None
                         if backend_type is None
@@ -293,12 +394,18 @@ class SnapshotRepository:
 
     @staticmethod
     def _copy_buffer(value: object, maximum: int) -> tuple[bytes | None, str | None]:
-        """Copy one immutable contiguous byte buffer without calling its hooks."""
+        """Validate one immutable contiguous byte buffer without calling hooks.
+
+        Exact builtin ``bytes`` are immutable and hook-free, so a validated
+        builtin view can reuse them without allocating a copy. Every other
+        accepted buffer is materialized into exact ``bytes`` after validation.
+        """
         view: memoryview | None = None
         copied: bytes | None = None
+        exact_bytes: bytes | None = None
         exporter: object = None
         try:
-            if not isinstance(value, _BUFFER_TYPES):
+            if not issubclass(type(value), _BUFFER_TYPES):
                 return None, _BUFFER_INVALID
 
             view_failed = False
@@ -306,27 +413,57 @@ class SnapshotRepository:
                 # Constructing the builtin view uses the buffer protocol directly. In
                 # particular, bytes/bytearray subclass ``__len__`` and ``__bytes__``
                 # overrides cannot influence either the bound or the copy below.
-                view = memoryview(value)
+                view = memoryview(cast(Any, value))
             except Exception:
                 view_failed = True
+            if (
+                not view_failed
+                and view is not None
+                and type(view) is _BUILTIN_MEMORYVIEW
+                and type(value) is bytes
+            ):
+                exact_bytes = cast(bytes, value)
             value = None
             if view_failed or view is None:
                 return None, _BUFFER_CONVERSION_FAILED
 
-            size = view.nbytes
+            try:
+                size = view.nbytes
+            except Exception:
+                return None, _BUFFER_CONVERSION_FAILED
+            if type(size) is not int or size < 0:
+                return None, _BUFFER_CONVERSION_FAILED
             if size > maximum:
                 return None, _BUFFER_OVERSIZED
-            if not view.c_contiguous:
+            try:
+                contiguous = view.c_contiguous
+            except Exception:
+                return None, _BUFFER_CONVERSION_FAILED
+            if type(contiguous) is not bool:
+                return None, _BUFFER_CONVERSION_FAILED
+            if not contiguous:
                 return None, _BUFFER_NONCONTIGUOUS
+            try:
+                readonly = view.readonly
+            except Exception:
+                return None, _BUFFER_CONVERSION_FAILED
+            if type(readonly) is not bool:
+                return None, _BUFFER_CONVERSION_FAILED
             # Read-only views can still alias mutable exporters (for example,
             # ``memoryview(bytearray(...)).toreadonly()``). Accept only buffers
-            # whose root exporter is provably immutable bytes.
-            exporter = view.obj
-            while isinstance(exporter, memoryview):
-                exporter = exporter.obj
-            if not view.readonly or not isinstance(exporter, bytes):
+            # whose root exporter is provably immutable bytes; checking the real
+            # type also rejects objects that only spoof ``__class__``.
+            try:
+                exporter = view.obj
+                while isinstance(exporter, memoryview):
+                    exporter = exporter.obj
+            except Exception:
+                return None, _BUFFER_CONVERSION_FAILED
+            if not readonly or not issubclass(type(exporter), bytes):
                 return None, _BUFFER_MUTABLE
             exporter = None
+            if exact_bytes is not None:
+                return exact_bytes, None
 
             copy_failed = False
             try:
@@ -335,107 +472,148 @@ class SnapshotRepository:
                 copy_failed = True
             if copy_failed or copied is None:
                 return None, _BUFFER_CONVERSION_FAILED
-            # Revalidate the builtin result before any parser, hash, or backend
-            # sees it. This also keeps an unexpected exporter conversion bounded.
-            if len(copied) != size:
+            # Revalidate the untrusted result before any parser, hash, or backend
+            # sees it. Bytes subclasses are length-checked first so a mid-call
+            # growth remains observable as oversized, then rejected so a lying
+            # subclass can never escape the repository boundary.
+            if not issubclass(type(copied), bytes):
                 return None, _BUFFER_CONVERSION_FAILED
-            if len(copied) > maximum:
+            try:
+                first_length = len(copied)
+                if first_length != size:
+                    return None, _BUFFER_CONVERSION_FAILED
+                post_length = len(copied)
+            except Exception:
+                return None, _BUFFER_CONVERSION_FAILED
+            if post_length > maximum:
                 return None, _BUFFER_OVERSIZED
+            if type(copied) is not bytes:
+                return None, _BUFFER_CONVERSION_FAILED
             return copied, None
         finally:
             value = None
             exporter = None
             copied = None
+            exact_bytes = None
             if view is not None:
-                view.release()
-            view = None
+                try:
+                    view.release()
+                except Exception:
+                    # ``release`` on a builtin view cannot fail; untrusted view
+                    # hooks must not mask validation results or leak locals.
+                    view = None
+                finally:
+                    view = None
 
     @staticmethod
     def _has_current_manifest_marker(value: bytes) -> bool:
-        """Detect a current manifest marker without treating payload text as one.
+        """Detect a manifest marker without treating payload text as one.
 
         Current manifests are JSON objects, and the schema key may not be the
         first key in older v7 encodings.  A raw strategy payload can contain the
         schema text, so only a top-level ``schema`` key with the exact current
-        schema value is considered a truncated-manifest marker.  The scan is
-        deliberately byte-only and tolerates an unfinished final JSON string.
+        schema value is considered a truncated-manifest marker. Top-level keys
+        cut off mid-name are classified fail-closed for both the sorted legacy
+        ``chunk_bytes`` key and the current ``schema`` key. The scan is
+        deliberately byte-only, bounded, and tolerates an unfinished final key
+        or string without slicing the remaining payload.
         """
-        stripped = b""
-        candidate = b""
+        current_is_schema = False
+        first_key = True
+        index = 0
         try:
-            stripped = value.lstrip()
-            if not stripped.startswith(b"{"):
+            length = len(value)
+            index = _skip_json_whitespace(value, 0)
+            if index >= length or value[index] != ord("{"):
                 return False
-
-            index = 1
-            depth = 1
-            length = len(stripped)
-            # v4-v6 and the first v7 writer used ``sort_keys=True``; their
-            # manifests begin with ``chunk_bytes`` rather than ``schema``.  Preserve
-            # the same fail-closed treatment for those already-persisted values,
-            # including a truncation in the middle of that first key.
-            probe = index
-            while probe < length and stripped[probe] in b" \t\r\n\v\f":
-                probe += 1
-            first_key = stripped[probe : probe + len(b'"chunk_bytes"')]
-            if b'"chunk_bytes"'.startswith(first_key) or first_key.startswith(
-                b'"chunk_bytes"'
-            ):
+            index = _skip_json_whitespace(value, index + 1)
+            if index >= length:
+                # A value cut off right after its opening object brace is
+                # manifest-shaped and must fail closed.
                 return True
-            while index < length and depth:
-                match = _JSON_STRUCTURAL_BYTES.search(stripped, index)
-                if match is None:
-                    break
-                index = match.start()
-                byte = stripped[index]
-                if byte == ord('"') and depth == 1:
+            state = 0  # 0=key, 1=colon, 2=value, 3=after-value
+            while index < length:
+                if state == 0:
+                    index = _skip_json_whitespace(value, index)
+                    if index >= length:
+                        return False
+                    byte = value[index]
+                    if byte != ord('"'):
+                        return False
                     start = index + 1
-                    closing = _json_string_end(stripped, start)
-                    is_schema_token = (
-                        closing - start == len(_SCHEMA_KEY_TOKEN)
-                        and stripped[start:closing] == _SCHEMA_KEY_TOKEN
+                    closing = _json_string_end(value, start)
+                    if closing >= length:
+                        return _marker_key_prefix(
+                            value, start, length, first_key=first_key
+                        )
+                    key_length = closing - start
+                    key_is_schema = (
+                        key_length == len(_SCHEMA_KEY_TOKEN)
+                        and value[start:closing] == _SCHEMA_KEY_TOKEN
                     )
+                    if (
+                        first_key
+                        and key_length == len(_CHUNK_BYTES_KEY_TOKEN)
+                        and value[start:closing] == _CHUNK_BYTES_KEY_TOKEN
+                    ):
+                        return True
+                    first_key = False
+                    current_is_schema = key_is_schema
                     index = closing + 1
-                    if is_schema_token:
-                        while index < length and stripped[index] in b" \t\r\n":
-                            index += 1
-                        if index >= length:
-                            # A manifest cut off right after its schema key can
-                            # no longer provide a value, but it must still fail
-                            # closed instead of falling through as raw state.
+                    state = 1
+                    continue
+                if state == 1:
+                    index = _skip_json_whitespace(value, index)
+                    if index >= length:
+                        return current_is_schema
+                    if value[index] != ord(":"):
+                        return False
+                    index = _skip_json_whitespace(value, index + 1)
+                    if index >= length:
+                        return current_is_schema
+                    state = 2
+                    continue
+                if state == 2:
+                    byte = value[index]
+                    if byte == ord('"'):
+                        start = index + 1
+                        closing = _json_string_end(value, start)
+                        if closing >= length:
+                            return (
+                                _schema_value_prefix(value, start, length)
+                                if current_is_schema
+                                else False
+                            )
+                        if current_is_schema and _schema_value_prefix(
+                            value, start, closing
+                        ):
                             return True
-                        if stripped[index] == ord(":"):
-                            index += 1
-                            while index < length and stripped[index] in b" \t\r\n":
-                                index += 1
-                            if index >= length:
-                                # A current manifest truncated immediately after
-                                # the schema key cannot provide its value, but it
-                                # must not be treated as a recoverable raw payload.
-                                return True
-                            if stripped[index] == ord('"'):
-                                candidate = stripped[index + 1 :]
-                                candidate = candidate.split(b'"', 1)[0]
-                                if _CURRENT_MANIFEST_SCHEMA.startswith(candidate):
-                                    return True
-                            elif stripped[index:].startswith(_CURRENT_MANIFEST_SCHEMA):
-                                return True
+                        index = closing + 1
+                    elif current_is_schema and value.startswith(
+                        _CURRENT_MANIFEST_SCHEMA, index
+                    ):
+                        return True
+                    elif byte == ord("{") or byte == ord("["):
+                        index = _skip_json_container(value, index)
+                        if index >= length:
+                            return False
+                    else:
+                        index = _skip_json_primitive(value, index)
+                        if index >= length:
+                            return False
+                    state = 3
                     continue
-                if byte == ord('"'):
-                    index = _json_string_end(stripped, index + 1)
-                    if index < length:
-                        index += 1
-                    continue
-                if byte == ord("{"):
-                    depth += 1
-                elif byte == ord("}"):
-                    depth -= 1
+                index = _skip_json_whitespace(value, index)
+                if index >= length:
+                    return False
+                if value[index] != ord(","):
+                    return False
                 index += 1
-            return False
+                current_is_schema = False
+                state = 0
+            return state == 1 and current_is_schema
         finally:
             value = b""
-            stripped = b""
-            candidate = b""
 
     @staticmethod
     def _decode_manifest(
@@ -443,29 +621,29 @@ class SnapshotRepository:
     ) -> tuple[_Manifest | None, str | None]:
         """Parse a manifest without exporting parser objects into an error graph."""
         if len(value) > _MAX_MANIFEST_BYTES:
-            stripped = b""
+            offset = 0
             first_key = b""
             try:
-                stripped = value.lstrip()
-                if stripped.startswith(b"{"):
-                    probe = 1
-                    while probe < len(stripped) and stripped[probe] in b" \t\r\n\v\f":
-                        probe += 1
-                    if probe >= len(stripped):
-                        return None, "Snapshot manifest schema is invalid."
-                    first_key = stripped[probe : probe + len(b'"chunk_bytes"')]
-                    if (
-                        len(stripped) <= _MANIFEST_MARKER_SCAN_LIMIT
-                        or b'"schema' in stripped
-                        or b'"chunk_bytes"' in stripped
-                        or b'"chunk_bytes"'.startswith(first_key)
-                        or first_key.startswith(b'"chunk_bytes"')
-                    ) and SnapshotRepository._has_current_manifest_marker(stripped):
-                        return None, "Snapshot manifest schema is invalid."
+                length = len(value)
+                offset = _skip_json_whitespace(value, 0)
+                if offset >= length or value[offset] != ord("{"):
+                    return None, None
+                probe = _skip_json_whitespace(value, offset + 1)
+                if probe >= length:
+                    return None, "Snapshot manifest schema is invalid."
+                first_key = value[probe : probe + len(_CHUNK_BYTES_KEY_QUOTED)]
+                if (
+                    length - offset <= _MANIFEST_MARKER_SCAN_LIMIT
+                    or b'"schema' in value
+                    or _CHUNK_BYTES_KEY_QUOTED in value
+                    or _CHUNK_BYTES_KEY_QUOTED.startswith(first_key)
+                    or first_key.startswith(_CHUNK_BYTES_KEY_QUOTED)
+                ) and SnapshotRepository._has_current_manifest_marker(value):
+                    return None, "Snapshot manifest schema is invalid."
                 return None, None
             finally:
                 value = b""
-                stripped = b""
+                offset = 0
                 first_key = b""
         decoded: Any = None
         try:
@@ -584,6 +762,7 @@ class SnapshotRepository:
         raw: bytes | None = None
         manifest: _Manifest | None = None
         assembled: bytearray | None = None
+        copied_chunks: list[bytes] = []
         chunk: object = None
         copied_chunk: bytes | None = None
         state: bytes | None = None
@@ -630,7 +809,8 @@ class SnapshotRepository:
                     return None, "Snapshot checksum validation failed."
                 empty_state = b"" if manifest.state_present else None
                 return SnapshotRead(True, empty_state, True, manifest.generation), None
-            assembled = bytearray()
+            if manifest.chunks == 1:
+                assembled = bytearray()
             if manifest.version in {5, 6}:
                 # Cache the JSON-encoded [key, generation] prefix across chunks;
                 # only the integer index varies between legacy chunk identities.
@@ -681,10 +861,25 @@ class SnapshotRepository:
                     return None, "Snapshot chunk conversion failed."
                 if len(copied_chunk) != expected:
                     return None, "Snapshot chunk length validation failed."
-                assembled.extend(copied_chunk)
+                if assembled is not None:
+                    # Keep the bounded bytearray assembly failure boundary, but
+                    # the validated immutable chunk already is the final state;
+                    # avoid a second full-size bytes conversion.
+                    assembled.extend(copied_chunk)
+                    state = copied_chunk
+                else:
+                    copied_chunks.append(copied_chunk)
                 copied_chunk = None
-            state = bytes(assembled)
-            assembled.clear()
+            if assembled is not None:
+                assembled.clear()
+            else:
+                # One exact-sized join per multi-chunk snapshot avoids copying
+                # every validated chunk into a growing bytearray and then
+                # converting the complete bytearray into bytes.
+                state = b"".join(copied_chunks)
+                copied_chunks.clear()
+            if state is None:
+                return None, "Snapshot assembly failed."
             if len(state) != manifest.length:
                 return None, "Snapshot length validation failed."
             if hashlib.sha256(state).hexdigest() != manifest.checksum:
@@ -707,6 +902,7 @@ class SnapshotRepository:
             if assembled is not None:
                 assembled.clear()
             assembled = None
+            copied_chunks.clear()
 
     def _release_counted_lease(
         self,
@@ -801,6 +997,7 @@ class SnapshotRepository:
                 with self._lease_condition:
                     self._maintenance_active = False
                     self._maintenance_owner = None
+                    self._lease_condition.notify_all()
             except BaseException as exc:
                 if failure is None:
                     failure = exc
@@ -968,6 +1165,12 @@ class SnapshotRepository:
         try:
             if not key.startswith(prefix):
                 return None
+            suffix_length = len(key) - len(prefix)
+            if (
+                suffix_length < _MIN_CURRENT_CHUNK_SUFFIX_LENGTH
+                or suffix_length > _MAX_CURRENT_CHUNK_SUFFIX_LENGTH
+            ):
+                return None
             suffix = key[len(prefix) :]
             parts = suffix.split(":")
             if len(parts) != 2:
@@ -1023,8 +1226,8 @@ class SnapshotRepository:
                 raise SnapshotRepositoryError(
                     "Snapshot maintenance key listing failed."
                 ) from None
-            if observed is None or isinstance(
-                observed, (str, bytes, bytearray, memoryview)
+            if observed is None or issubclass(
+                type(observed), (str, bytes, bytearray, memoryview)
             ):
                 raise SnapshotRepositoryError(
                     "Snapshot maintenance returned an invalid key listing."
@@ -1156,8 +1359,8 @@ class SnapshotRepository:
         prefix = ""
         observed: list[object] = []
         candidate: object = None
-        parsed: dict[str, tuple[str, int]] = {}
-        generations: list[str] = []
+        chunk_groups: dict[str, dict[str, None]] = {}
+        generation = ""
         logical_digest = ""
         current: SnapshotRead | None = None
         current_generation = ""
@@ -1190,21 +1393,24 @@ class SnapshotRepository:
                     parsed_chunk = self._parse_current_chunk_key(candidate, prefix)
                     if parsed_chunk is None:
                         continue
-                    generation, index = parsed_chunk
+                    candidate_generation, index = parsed_chunk
                     canonical = (
                         f"{_CURRENT_CHUNK_KEY_PREFIX}{logical_digest}:"
-                        f"{generation}:{index}"
+                        f"{candidate_generation}:{index}"
                     )
-                    if candidate != canonical or generation == current_generation:
+                    if (
+                        candidate != canonical
+                        or candidate_generation == current_generation
+                    ):
                         continue
-                    # A backend listing may repeat a key.  Count and delete each
-                    # canonical physical key at most once.
-                    parsed.setdefault(candidate, (generation, index))
-                generations = sorted({generation for generation, _ in parsed.values()})
-                for generation in generations[:max_generations]:
-                    for candidate, (candidate_generation, _index) in parsed.items():
-                        if candidate_generation != generation:
-                            continue
+                    # A backend listing may repeat a key. Grouping in an
+                    # insertion-ordered mapping deduplicates each canonical
+                    # physical key while keeping first-seen deletion order per
+                    # generation in one linear candidate pass.
+                    chunk_groups.setdefault(candidate_generation, {})[candidate] = None
+                observed.clear()
+                for generation in sorted(chunk_groups)[:max_generations]:
+                    for candidate in chunk_groups[generation]:
                         if deleted >= max_deletions:
                             return deleted
                         try:
@@ -1231,8 +1437,8 @@ class SnapshotRepository:
             current_generation = ""
             observed.clear()
             candidate = None
-            parsed.clear()
-            generations.clear()
+            chunk_groups.clear()
+            generation = ""
 
     def maintenance(
         self,
@@ -1264,7 +1470,7 @@ class SnapshotRepository:
         try:
             buffer_error: str | None = None
             if state is not None:
-                if not isinstance(state, bytes):
+                if not issubclass(type(state), bytes):
                     return "Strategy snapshot has an invalid type."
                 copied_payload, buffer_error = self._copy_buffer(state, self._max_bytes)
                 state = None
