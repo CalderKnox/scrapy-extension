@@ -1,7 +1,8 @@
 # RFCs (Requests for Comments)
 
 Proposals for significant changes, circulated for discussion before any code
-is written.
+is written. Choose this directory when you want to propose a change before
+building it; the table below is the shortest path to open proposals.
 
 ## Contents
 

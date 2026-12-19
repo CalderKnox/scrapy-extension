@@ -4,6 +4,22 @@
 - **Date:** 2026-12-19
 - **Scope:** lifecycle ownership, settlement, validation, redaction, and snapshots
 
+Every cross-component boundary must fail closed and make ownership explicit:
+retry observer attachment once, gate multi-step publication, track ownership
+by exact identity tokens, validate exact scalar types, and commit snapshots
+manifest-last. Use the summary table as the shortest path; the sections below
+hold the full record.
+
+## Start here
+
+| Boundary | Rule | Detail |
+| --- | --- | --- |
+| Observer attachment | Retry once, then settle or release conservatively | Decision item 1 |
+| Publication and leases | Record multi-step work in one gate with bounded repair | Decision item 2 |
+| Ownership identity | Track allowances, reservations, handoffs, and settlements by exact identity tokens | Decision item 3 |
+| Validation and redaction | Inspect only exact safe scalar types; emit static diagnostics | Decision item 4 |
+| Snapshots | Commit manifest-last, validate chunks and digest, confirm deletion by absent read-back | Decision item 5 |
+
 ## Context
 
 Provider callbacks, caller-controlled wrappers, and interrupted control flow cross

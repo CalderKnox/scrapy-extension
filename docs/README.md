@@ -1,9 +1,10 @@
 # Documentation
 
-Start here. This directory holds everything beyond the [project README](../README.md):
-proposals, decisions, design, reference, and operational material. Use the
-shortest path below for the job at hand; each section README then links to the
-documents in that section.
+Start here. This directory holds everything beyond the [project README](../README.md)
+— proposals, decisions, design, API contracts, reference, and operational material
+— organized in lifecycle order. Pick the row that matches your job in the
+shortest-path table below; each section README then links to the documents in
+that section.
 
 ## Common paths
 

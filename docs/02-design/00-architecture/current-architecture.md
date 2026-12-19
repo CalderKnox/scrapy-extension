@@ -1,7 +1,10 @@
 # Architecture checks
 
-This page is the map of executable architecture contracts. The detailed rationale
-for the cross-cutting lifecycle rules lives in [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md).
+This page is the map of executable architecture contracts. Start with the
+architecture summary table to find the boundary, invariant, and evidence
+tests, then read the cross-cutting rules that apply across components; the
+detailed rationale for the cross-cutting lifecycle rules lives in
+[Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md).
 
 ## Architecture summary
 

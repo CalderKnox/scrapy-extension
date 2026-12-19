@@ -16,8 +16,17 @@ keep state in one worker only.
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/azwpayne/scrapy-extension/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://github.com/azwpayne/scrapy-extension/releases)
 
+## Contract at a glance
+
+The default configuration — `passthrough` queue strategy, `set` deduplication, and `passthrough` storage — gives multi-worker crawls crash-safe, at-least-once scheduler admission: the bundled scheduler publishes a persistent seen marker only after the queue accepts the request durably. It does not promise a cross-worker single winner for a brand-new fingerprint, item-pipeline at-least-once delivery, or cross-worker state for opt-in per-process strategies.
+
+- **Default guarantees:** queue-before-marker publication with exact stored membership for `set`; per-message ack tokens under `CONCURRENT_REQUESTS > 1` for deferred-ack backends; JSON-only serialization with no code execution; whole-string name validation; lazy optional backend dependencies via PEP 562; and a shipped `py.typed` marker.
+- **Key limits:** `delay`, `throttle`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom`, and `cuckoo` keep state per process; concurrent workers may both enqueue the same new request; ACK is tied to downloader response delivery, not callback or pipeline completion; `batched` storage and stateful snapshots can lose buffered or held work on a hard crash; Bloom filter allocations are capped at 128 MiB per instance; Memcached keys are capped at 250 bytes and Elasticsearch names at 256 UTF-8 bytes.
+- **Where the exact rules live:** [Guarantees](#guarantees) for per-feature cross-worker behavior, the [ack and durability matrix](#ack-and-durability-matrix), and non-promises; [Backend Capabilities](#backend-capabilities) for the capability contract; [Backend Configuration](#backend-configuration) for settings precedence and topology constraints; and the authoritative policies in [STABILITY.md](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) and [SECURITY.md](https://github.com/azwpayne/scrapy-extension/blob/main/.github/SECURITY.md).
+
 ## Contents
 
+- **Start with the contract.** [Contract at a glance](#contract-at-a-glance) summarizes the default guarantees, key limits, and policy sources.
 - **Try it locally.** [Install from source](#installation), then follow the [Redis quick start](#quick-start). Redis supports all three roles.
 - **Choose a backend.** Start with the canonical [backend capability matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md), then use [multi-backend coexistence](#multi-backend-coexistence) when roles need different services.
 - **Run multiple workers.** Check [which strategies share state](#guarantees) and [when requests are acknowledged](#ack-and-durability-matrix) before changing the defaults.
@@ -140,6 +149,8 @@ for that separate pattern.
 
 ## Backend Capabilities
 
+Ten bundled backends cover different subsets of the three roles. Redis, MongoDB, and ElasticSearch support queue, set, and storage; Kafka, RabbitMQ, Pulsar, SQS, and RocketMQ are queue-only (RocketMQ guards set/storage at config time); Memcached and DynamoDB are storage-only. The table below is the capability contract, and per-operation limitations follow it.
+
 | Backend       | Queue | Set | Storage | Modes                                        |
 |---------------|-------|-----|---------|----------------------------------------------|
 | Redis         | Yes   | Yes | Yes     | standalone, sentinel, cluster; deprecated primary-only `master_slave` alias |
@@ -215,6 +226,8 @@ Operational limits within otherwise supported interfaces:
 
 ## Guarantees
 
+Defaults are safe for multi-worker crawls through crash-safe, at-least-once scheduler admission; opt-in stateful strategies are per-process, and item-pipeline durability is a separate contract. The tables and rules below are the source of truth for what is and is not promised.
+
 What the library contractually promises — and just as importantly, what it does **not**. Read this before relying on any feature in production. The stable source of truth is the named symbol in `src/scrapy_extension/`; numeric source line references are intentionally avoided because they drift as the implementation evolves.
 
 ### Per-feature cross-worker behavior
@@ -255,7 +268,8 @@ drain/idle detection stays fresh. A confirmed pop decrements a cached non-zero
 depth immediately. A failed pop never decrements local depth, although a
 scheduled depth sample on that attempt may refresh the cache from the backend.
 Every pop attempt, including empty polls and backend failures, updates
-`queue/last_pop_epoch` and increments `queue/pop_attempt_count`.
+`queue/last_pop_epoch` and increments `queue/pop_attempt_count` (the legacy
+`queue/pop_count` alias is also incremented for existing dashboards).
 `ScrapyStatsMonitor` emits the event-sampled rate at
 `queue/pop_rate_1m` for the default 60-second window and at
 `queue/pop_rate_{N}s` for an overridden window. The rate gauge may freeze when
@@ -271,7 +285,7 @@ stats.
 | **Fail-fast configuration.** Unknown nested fields and typoed flat `SCRAPY_<BACKEND>_*` names raise `ConfigurationError` (a safe nearest-name suggestion is included only for allowlisted non-sensitive names such as `database`/`SCRAPY_MONGO_DATABASE`). Project cross-field/capability checks also raise `ConfigurationError`; malformed bundled environment scalar text raises `ConfigurationError` attributed to the model field, while direct explicit-argument model construction keeps Pydantic `ValidationError` for field bounds/enums and scalar-grammar failures on float fields (other than Memcached timeouts) and base `Settings` integer fields; boolean/backend-integer scalar-grammar and policy validators raise `ConfigurationError`. Programmatic values that overflow float conversion fail closed as the field's typed redacted error without echoing the integer. Component/manager startup rebuilds configuration failures as `ConfigurationError` with redacted diagnostics. The same redaction and canonical scalar rules apply to `model_validate_json()`, `model_validate_strings()`, and `_secrets_dir` secret-file scalar sources. `ConfigurationError.setting_name` / `.setting_value` are Stable attributes, and sensitive setting names are redacted. | `backends.connectors.resolve_backend_config`, backend settings models; see [STABILITY.md](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) |
 | **Structured credential redaction.** Password/token/API-key fields use `SecretStr`; selected SDK-bound values are additionally wrapped in a repr-redacting `str` subclass. `JSONSerializer` rejects `SecretStr` and `SecretBytes` so they cannot silently become queue/storage payloads. Persistence is possible only after the caller explicitly unwraps to an ordinary string or bytes value (or encrypts to another serializable value); that resulting data is caller-owned. Exception-boundary redaction recognizes sensitive mapping keys supplied as exact `bytes`, inspects only exact built-in strings/bytes/numbers and exact secret wrappers, and releases library-owned wrapper arguments on propagation and control-flow exceptions; hostile subclasses and metadata probes fail closed to static redacted diagnostics. | backend settings models, `backends._redaction`, `backends.base.JSONSerializer`, `exceptions._redaction` |
 | **No code execution on the data path.** Serialization is JSON only — never `pickle`, never `eval`. Unknown types raise `TypeError` instead of being silently `str()`-ed. | `backends.base.JSONSerializer` |
-| **Input names are validated.** Queue / set / index / topic names match the documented safe subsets; injection-shaped inputs are rejected before use. Names must be exact built-in `str` values (string subclasses are rejected without invoking protocol methods), and `max_length` uses the real string length. | `scrapy_extension.core.types.validate_key_name` and backend topic validators |
+| **Input names are validated.** Queue / set / index / topic names match the documented safe subsets; injection-shaped inputs are rejected before use. Names must be exact built-in `str` values (string subclasses are rejected without invoking protocol methods), match the whole string (a trailing newline is rejected), and `max_length` uses the real string length; Memcached and Elasticsearch enforce their 250-byte and 256-byte ceilings before I/O. | `scrapy_extension.core.types.validate_key_name` and backend topic validators |
 | **Ack correctness under `CONCURRENT_REQUESTS > 1`.** Deferred-ack backends (Kafka, RabbitMQ, RocketMQ, Pulsar, SQS) carry a per-message ack token so the *specific* popped message is acked. Kafka additionally fences tokens by consumer generation, assignment epoch, and unique delivery attempt, preventing a late completion from committing a same-offset redelivery after nack/rebalance. Retry/redirect replacements transfer the token through their queue commit; user errbacks returning one or many requests use child tokens and settle the source only after every replacement is accepted. Queue deserialization strips any serialized `_backend_ack_token` metadata and installs only the backend-issued token. Settlement observers retry one rejected provider Deferred attachment; a second rejection fails closed or conservatively releases the source for redelivery without a second broker transition. A public timeout, timer failure, cancellation, or other public-view failure (including a backend error) never erases a confirmed authoritative settlement. The close barrier harvests workers that settle while it waits and re-drains any authoritative settlement accepted during an off-reactor queue close before releasing the dupefilter or managers. The scheduler's `from_settings` gate refuses a backend/plugin that declares single-slot ack unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` is set. | `backends/base.py` (`QueueBackend` ack contract), `backends/kafka.py`, `schedule/scheduler.py` |
 | **Queue-before-marker publication.** On the bundled atomic scheduler/dupefilter path, a persistent dedup marker is published only after a crash-durable queue push. Failed pushes discard local intent without deleting a competing worker's marker. Volatile queue strategies use a bounded lifecycle-local shadow; broker-token replacements are rejected before volatile acceptance. | `schedule/scheduler.py`, `dupefilter/dupefilter.py`, `queue/queue.py` |
 | **DupeFilter lifecycle admission.** `BackendDupeFilter` transitions `NEW → OPENING → OPEN ⇄ CLEARING → CLOSING → CLOSED`; only `NEW`/`OPEN` admit requests. Clear and close stop admission before waiting for admitted filter calls, and old-epoch commit/forget receipts cannot mutate a replacement generation. A `forget()` racing an in-progress clear waits for that boundary; a failed clear retains the marker for the delayed forget, while a successful clear makes an old-generation forget a stale no-op. Filter and monitor callbacks run outside the lifecycle lock. A temporary lifecycle-unavailable decision is a `QueueError`/`RuntimeError` and the scheduler preserves the request through its enqueue fallback. | `dupefilter/dupefilter.py`, `schedule/scheduler.py` |
@@ -340,6 +354,8 @@ SCRAPY_STORAGE_BACKEND_SETTINGS = {"uri": "mongodb://mongo:27017", "database": "
 
 ## Pluggable Strategy Layers
 
+Defaults preserve prior behavior exactly: `passthrough` queue, `set` dedup, and `passthrough` storage keep the distributed behavior, while opt-in stateful strategies trade cross-worker safety for local scheduling. Each layer is selected by one Scrapy setting with no code changes.
+
 Three strategy layers sit above the backend interfaces, selected via Scrapy settings — no code change required. Defaults preserve prior behavior exactly.
 
 ### Dedup strategy — `SCRAPY_DEDUP_STRATEGY`
@@ -384,7 +400,19 @@ deduplicate across workers. For distributed exact dedup, bind
 
 `delay`, `round_robin`, `throttle`, `time_wheel`, `work_stealing`, and `ring_buffer` keep some state in-process. `passthrough` is the distributed-exact default. See [Ack and durability matrix](#ack-and-durability-matrix) before using a stateful strategy in production.
 
-`BackendQueue.push()` rejects request callbacks and errbacks whose names begin with `__` during serialization, before any queue mutation, and numeric-subclass conversion failures are classified as invalid delay/priority rather than escaping as untyped errors. A popped wire envelope cannot smuggle the internal ack-token key: deserialization removes any serialized copy and installs only the token returned by the backend pop. The Redis, MongoDB, and ElasticSearch `push()` methods validate `priority` as a finite non-boolean number before I/O (`ValueError`) and accept the public `item=` keyword.
+`BackendQueue.push()` validates the serialized request fields against the same
+wire contract used on pop before any queue mutation: boolean or out-of-range
+priorities, non-boolean `dont_filter`, non-string flags, malformed cookies,
+empty or dunder callbacks/errbacks, and other wire-invalid fields fail without
+enqueueing. Numeric-subclass conversion failures are classified as invalid
+delay/priority rather than escaping as untyped errors. Push also consumes
+`request.meta["delay"]` and `request.meta["source"]` from the live request and
+does not serialize them, so a re-pushed request is delayed and routed only
+once. A popped wire envelope cannot smuggle the internal ack-token key:
+deserialization removes any serialized copy and installs only the token
+returned by the backend pop. The Redis, MongoDB, and ElasticSearch `push()`
+methods validate `priority` as a finite non-boolean number before I/O
+(`ValueError`) and accept the public `item=` keyword.
 
 `work_stealing` scans peer queues from its round-robin cursor and advances that cursor on every successful steal, including the non-blocking rescan after a blocking wait; a peer that appears during the wait does not permanently preempt the rotation. Even with no configured peers, a blocking pop returns to its own queue after the wait. `time_wheel` scans slots linearly and recomputes each touched slot's minimum deadline once per drain batch, including failure paths, but retains the same per-entry transfer semantics described below. The `queue/delay_depth` gauge is refreshed on push, drain, and restore, cleared when clear/close discards held items, and isolated from queue state if the monitor hook fails.
 
@@ -422,7 +450,9 @@ strategies (`passthrough`, `delay`, `throttle`, `priority`, `time_wheel`, and
 With `ring_buffer`'s explicitly lossy `drop_oldest` policy, an overwritten
 request remains in the lifecycle-local dedup shadow until that bounded shadow
 evicts it or the queue lifecycle ends; the drop is therefore terminal for that
-worker lifecycle rather than an automatic retry signal.
+worker lifecycle rather than an automatic retry signal. The built-in deque
+`drop_oldest` path evicts in O(1) and restores the buffer if insertion fails;
+custom deque subclasses use the staged-copy path.
 
 `delay`, `round_robin`, `time_wheel`, and `ring_buffer` implement clean-close
 snapshots. Redis, MongoDB, and Elasticsearch queues use their own storage
@@ -453,7 +483,9 @@ explicit lossy abort) before teardown. v7 orphan chunks are never reclaimed
 automatically: use the explicit, quiescent `SnapshotRepository.gc()` operation
 only with a backend that advertises bounded key listing; unsupported storage
 surfaces a maintenance-unavailable error, and GC counts only deletion outcomes
-confirmed by read-back. A retried `BackendQueue.close()` reclaims an
+confirmed by read-back. No bundled backend currently implements the optional
+`list_storage_keys()` maintenance capability, so this path requires a
+third-party storage backend or plugin that provides it. A retried `BackendQueue.close()` reclaims an
 interrupted attempt and publishes that abandoned attempt's outcome to waiting
 closers (success if strategy cleanup already completed, otherwise a retryable
 failure); a same-thread reentrant close from inside a strategy cleanup hook is
@@ -565,6 +597,8 @@ depth is unavailable) and continues polling, but depth-driven backpressure and
 `queue/depth` monitoring cannot operate.
 
 ## Backend Configuration
+
+Precedence runs explicit nested component/global dictionary, then flat Scrapy setting, then environment variable, then model default; unknown or malformed values fail fast rather than falling back to a default. Backend sections below list the exact settings, endpoints, and topology constraints.
 
 Each backend's documented `SCRAPY_...` names work as flat Scrapy settings and as OS environment variables; explicit `*_BACKEND_SETTINGS` dictionaries override flat Scrapy values.
 
@@ -784,7 +818,7 @@ Kafka authentication is mechanism-aware and fails before client I/O when it is
 incomplete. `PLAIN` and `SCRAM-SHA-*` require a non-empty username/password
 pair; `GSSAPI` uses the ambient Kerberos context and must not carry the ignored
 PLAIN pair. `OAUTHBEARER` is rejected because this backend does not expose the
-token-provider object required by kafka-python. Confluent mode requires a
+token-provider object required by kafka-python-ng. Confluent mode requires a
 non-empty API key and secret and always builds a `SASL_SSL` client; when
 `confluent_bootstrap_servers` is unset, an empty, whitespace-only, or
 case-insensitive `localhost:9092` `bootstrap_servers` value is rejected.
@@ -811,7 +845,8 @@ in-flight admin call.
 identity; Kafka receives a resolved physical topic. `SCRAPY_KAFKA_TOPIC_NAME_GENERATION`
 defaults to `auto`: safe historical names continue to use
 `scrapy-<queue>`, while names containing `:`, non-ASCII or lone-surrogate text,
-or exceeding Kafka's limit use one deterministic `scrapyext-v2-<digest>` topic.
+`.`/`..`, or exceeding Kafka's limit use one deterministic
+`scrapyext-v2-<digest>` topic.
 Physical-name digests encode identities with UTF-8 `surrogatepass`, so Python
 strings containing lone surrogates hash deterministically instead of raising;
 the legacy direct mapping rejects identities it cannot represent. `v2` selects
@@ -921,6 +956,8 @@ or off. Once either credential is configured, both must be non-empty and TLS is
 mandatory. Cloud mode always requires the complete credential pair and TLS.
 This policy protects both the gRPC message body and the SDK's authentication
 metadata; use anonymous plaintext only for an explicitly trusted local broker.
+Non-loopback anonymous plaintext requires
+`SCRAPY_ROCKETMQ_ALLOW_REMOTE_PLAINTEXT=True`.
 
 <details><summary><b>Topic creation — required setup</b> (the first push otherwise fails)</summary>
 
@@ -1114,7 +1151,8 @@ and a value beyond Memcached's unsigned 32-bit `exptime` ceiling
 `StorageError(operation="store")`.
 Memcached cannot enumerate or prefix-delete application keys. Consequently,
 `clear_storage(prefix=...)` is unsupported and `clear_storage(None)` raises by
-default. Enabling `ALLOW_FLUSH_ALL` permits a server-wide destructive flush and
+default. Direct storage keys longer than Memcached's 250-byte server ceiling
+are rejected before I/O. Enabling `ALLOW_FLUSH_ALL` permits a server-wide destructive flush and
 is appropriate only for a dedicated Memcached instance. That permission is
 captured by the connected client generation; later settings mutation cannot
 enable a flush, and the server must return an explicit successful reply. The
@@ -1140,11 +1178,13 @@ that DynamoDB is available in every structurally valid region.
 DynamoDB gives every connection candidate a private boto3 Session and publishes
 the prepared Session/Resource/Table set as one generation. A live `connect()`
 is idempotent; apply endpoint, region, table, or credential-setting changes with
-an explicit `disconnect()` / `connect()`. Because the boto3 Resource API is not
-thread-safe, storage calls and health probes are serialized for each backend
-instance. Disconnect drains an admitted operation, then closes that
-generation's botocore client. Paginated clears and lazy TTL cleanup remain on
-their issuing table generation.
+an explicit `disconnect()` / `connect()`. Data-plane operations (`put_item`,
+`get_item`, `delete_item`, `scan`, clear-fence deletes, and the `DescribeTable`
+health check) run on the generation's thread-safe low-level client; table
+lifecycle stays on the Resource under the connect lock, and the per-instance
+operation lock is retained so calls remain serialized. Disconnect drains an
+admitted operation, then closes that generation's botocore client. Paginated
+clears and lazy TTL cleanup remain on their issuing generation.
 
 The item schema is a string partition key `pk`, binary `value`, optional numeric
 `expire_at`, and package-reserved string `_scrapy_revision`. Every `store()`
@@ -1183,6 +1223,8 @@ raise typed `StorageError` rather than being mistaken for deletion success.
 See the [examples directory](https://github.com/azwpayne/scrapy-extension/tree/main/examples) for representative spiders and deployment-mode recipes (Sentinel, Cluster, Atlas, Confluent, etc).
 
 ## Architecture
+
+The design rests on four capability ABCs — `Backend`, `QueueBackend`, `SetBackend`, and `StorageBackend` — with connection management, per-spider setup, and Scrapy components layered on top. Backends implement only the capabilities they can honor; unsupported operations fail explicitly.
 
 ### Interface Hierarchy
 
@@ -1433,8 +1475,12 @@ See the [examples guide](https://github.com/azwpayne/scrapy-extension/blob/main/
 
 ## Security
 
-- **Key name validation**: validated against `^[a-zA-Z0-9._:-]+$`
-- **Topic name validation**: Kafka topics validated against `^[a-zA-Z0-9._-]+$`
+The security model is to validate names before I/O, keep credentials in dedicated secret fields, serialize only JSON, and redact sensitive diagnostics. These controls do not make caller-owned payloads confidential: use TLS, least-privilege ACLs, and encryption at rest for secrets.
+
+- **Key name validation**: validated whole-string against
+  `^[a-zA-Z0-9._:-]+\Z` (a trailing newline is rejected)
+- **Topic name validation**: Kafka topics validated whole-string against
+  `^[a-zA-Z0-9._-]+\Z`
 - **Input sanitization**: all user-provided queue/set names validated before use
 - **Redis endpoint isolation**: credentials belong in dedicated fields; node
   addresses reject URI/userinfo and normalize bracketed IPv6 before SDK use
@@ -1457,8 +1503,10 @@ serializable value. Request metadata, request bodies, and scraped items may
 still contain caller-owned secret-bearing strings or bytes. Use TLS for every
 backend connection, least-privilege broker and database ACLs, and encryption at
 rest. Do not place secrets in queued or stored payloads unless the application
-encrypts them before handing them to the extension. Credentials embedded in
-plain DSN/URI strings are caller-owned and must not be logged.
+encrypts them before handing them to the extension. Raw DSN/URI values are
+caller-owned strings even though the bundled validators reject userinfo and
+credential-bearing query options; never log raw DSNs or rejected values, and
+keep credentials in dedicated secret fields.
 
 See the complete [security policy](https://github.com/azwpayne/scrapy-extension/blob/main/.github/SECURITY.md).
 
