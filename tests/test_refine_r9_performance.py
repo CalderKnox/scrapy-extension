@@ -307,6 +307,7 @@ def test_snapshot_gc_bucketing_visits_candidates_linearly(
             hits += 1
         return tracer
 
+    previous_trace = sys.gettrace()
     sys.settrace(tracer)
     try:
         deleted = repository.gc(
@@ -316,7 +317,7 @@ def test_snapshot_gc_bucketing_visits_candidates_linearly(
             max_deletions=1000,
         )
     finally:
-        sys.settrace(None)
+        sys.settrace(previous_trace)
 
     listed = 1 + generations * chunks_per_generation  # current + stale chunks
     stale = generations * chunks_per_generation
@@ -1601,11 +1602,12 @@ def test_endpoint_validation_work_is_bounded_for_long_inputs() -> None:
                 hits += 1
             return tracer
 
+        previous_trace = sys.gettrace()
         sys.settrace(tracer)
         try:
             assert parse_endpoint_host(host) == host
         finally:
-            sys.settrace(None)
+            sys.settrace(previous_trace)
         events_by_labels[labels] = hits
 
     assert events_by_labels[32] <= 4 * events_by_labels[8] + 32
