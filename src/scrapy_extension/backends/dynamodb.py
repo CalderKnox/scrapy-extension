@@ -307,6 +307,28 @@ def _validate_item_size(key: str, data: bytes, expire_at: int | None) -> None:
         )
 
 
+def _client_error_code(exc: BaseException) -> str | None:
+    """Return one DynamoDB ``ClientError`` code without trusting the exception.
+
+    A driver/fake exception may expose a hostile ``response`` property or a
+    mapping subclass whose lookup raises. Error classification is fail-closed:
+    only exact built-in containers carrying an exact string code count.
+    """
+    try:
+        response = getattr(exc, "response", None)
+        if type(response) is not dict:
+            return None
+        error = response.get("Error")
+        if type(error) is not dict:
+            return None
+        code = error.get("Code")
+        if type(code) is not str:
+            return None
+        return code
+    except BaseException:
+        return None
+
+
 def _is_resource_not_found(exc: BaseException) -> bool:
     """Return True if ``exc`` is a DynamoDB ClientError for a missing resource.
 
@@ -314,24 +336,12 @@ def _is_resource_not_found(exc: BaseException) -> bool:
     plain ``Exception`` carrying a ``response`` dict (the ``boto3`` module is
     mocked in tests, so importing ``botocore.exceptions`` is not reliable).
     """
-    response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
-        return False
-    err = response.get("Error")
-    if not isinstance(err, dict):
-        return False
-    return err.get("Code") in _DDB_NOT_FOUND_CODES
+    return _client_error_code(exc) in _DDB_NOT_FOUND_CODES
 
 
 def _is_conditional_check_failed(exc: BaseException) -> bool:
     """Return True for DynamoDB's non-destructive condition-loss result."""
-    response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
-        return False
-    err = response.get("Error")
-    if not isinstance(err, dict):
-        return False
-    return err.get("Code") in _DDB_CONDITION_FAILED_CODES
+    return _client_error_code(exc) in _DDB_CONDITION_FAILED_CODES
 
 
 def _is_resource_in_use(exc: BaseException) -> bool:
@@ -342,13 +352,7 @@ def _is_resource_in_use(exc: BaseException) -> bool:
     :func:`_is_resource_not_found` so the same test-suite ClientError stand-in
     works against the mocked ``boto3``.
     """
-    response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
-        return False
-    err = response.get("Error")
-    if not isinstance(err, dict):
-        return False
-    return err.get("Code") in _DDB_INUSE_CODES
+    return _client_error_code(exc) in _DDB_INUSE_CODES
 
 
 class DynamoDBBackend(Backend, StorageBackend):
@@ -993,6 +997,10 @@ class DynamoDBBackend(Backend, StorageBackend):
         if not isinstance(item, dict):
             msg = "DynamoDB returned a malformed Item mapping"
             raise StorageError(msg, operation=operation, key=key)
+        returned_key = item.get("pk", _MISSING)
+        if type(returned_key) is not str or returned_key != key:
+            msg = "DynamoDB returned a malformed Item mapping"
+            raise StorageError(msg, operation=operation, key=key)
         return item
 
     @staticmethod
@@ -1026,8 +1034,11 @@ class DynamoDBBackend(Backend, StorageBackend):
         expire_at = item.get("expire_at")
         if expire_at is None:
             return None
-        if isinstance(expire_at, bool) or not isinstance(
-            expire_at, (int, float, Decimal)
+        expire_type = type(expire_at)
+        if (
+            expire_type is not int
+            and expire_type is not float
+            and expire_type is not Decimal
         ):
             msg = "DynamoDB item has a non-numeric expire_at attribute"
             raise StorageError(msg, operation=operation, key=key)
@@ -1046,6 +1057,7 @@ class DynamoDBBackend(Backend, StorageBackend):
         generation: _DynamoDBGeneration,
         expiry: tuple[Any, float] | None,
         key: str,
+        revision: object = _MISSING,
     ) -> bool:
         """Lazy-reap an expired item; return True if expired (caller treats as absent).
 
@@ -1053,21 +1065,33 @@ class DynamoDBBackend(Backend, StorageBackend):
         ``ttl``: if the item's ``expire_at`` is in the past, delete it best-effort
         so the table does not accumulate dead rows, and return True.
 
-        R-dyncas: the delete is a CAS on ``expire_at`` rather than unconditional.
-        A concurrent ``store()`` after the strongly consistent read therefore makes
-        the condition fail instead of letting lazy cleanup clobber the fresh value.
+        R-dyncas: the delete is a CAS on the observed expiry and, whenever the
+        row carries one, its opaque revision. A concurrent ``store()`` after the
+        strongly consistent read therefore makes the condition fail instead of
+        letting lazy cleanup clobber the fresh value even when the replacement
+        happens to share the same integer expiry second. Legacy rows without a
+        revision keep the expiry-only condition.
         """
         if expiry is None or expiry[1] > time.time():
             return False
         raw_expiry, _ = expiry
+        delete_kwargs: dict[str, Any] = {
+            "TableName": generation.snapshot.table_name,
+            "Key": {"pk": key},
+            "ConditionExpression": "expire_at = :exp",
+            "ExpressionAttributeValues": {":exp": raw_expiry},
+        }
+        if revision is not _MISSING:
+            delete_kwargs["ConditionExpression"] = (
+                "expire_at = :exp AND #revision = :revision"
+            )
+            delete_kwargs["ExpressionAttributeNames"] = {
+                "#revision": _DDB_REVISION_ATTRIBUTE
+            }
+            delete_kwargs["ExpressionAttributeValues"][":revision"] = revision
         cleanup = _swallow()
         with cleanup:
-            generation.client.delete_item(
-                TableName=generation.snapshot.table_name,
-                Key={"pk": key},
-                ConditionExpression="expire_at = :exp",
-                ExpressionAttributeValues={":exp": raw_expiry},
-            )
+            generation.client.delete_item(**delete_kwargs)
         if cleanup.did_suppress:
             # The context manager has completed its suppression before this
             # diagnostic runs, so a logging extension cannot observe the raw delete
@@ -1103,6 +1127,13 @@ class DynamoDBBackend(Backend, StorageBackend):
         """
         _validate_partition_key(key)
         _validate_ttl(ttl)
+        # Normalize byte-like payloads (e.g. memoryview) before they reach the
+        # SDK serializer, which only accepts bytes/bytearray for binary values.
+        data_type = type(data)
+        if data_type is not bytes and issubclass(
+            data_type, (bytes, bytearray, memoryview)
+        ):
+            data = bytes(data)
         item: dict[str, Any] = {
             "pk": key,
             "value": data,
@@ -1171,7 +1202,12 @@ class DynamoDBBackend(Backend, StorageBackend):
             if item is None:
                 return None
             expiry = self._validated_expiry(item, "retrieve", key)
-            if self._lazy_reap_if_expired(generation, expiry, key):
+            if self._lazy_reap_if_expired(
+                generation,
+                expiry,
+                key,
+                item.get(_DDB_REVISION_ATTRIBUTE, _MISSING),
+            ):
                 return None
             value = item.get("value", _MISSING)
             if isinstance(value, (bytes, bytearray)):
@@ -1263,7 +1299,12 @@ class DynamoDBBackend(Backend, StorageBackend):
             if item is None:
                 return False
             expiry = self._validated_expiry(item, "exists", key)
-            return not self._lazy_reap_if_expired(generation, expiry, key)
+            return not self._lazy_reap_if_expired(
+                generation,
+                expiry,
+                key,
+                item.get(_DDB_REVISION_ATTRIBUTE, _MISSING),
+            )
 
     @storage_operation_error_boundary(
         "ttl",
@@ -1311,7 +1352,12 @@ class DynamoDBBackend(Backend, StorageBackend):
             # returned 0 for an expired key without reaping, conflating "about to
             # expire" with "expired long ago" and leaving the dead row to linger until
             # a retrieve/exists/clear_storage touched it.
-            if self._lazy_reap_if_expired(generation, expiry, key):
+            if self._lazy_reap_if_expired(
+                generation,
+                expiry,
+                key,
+                item.get(_DDB_REVISION_ATTRIBUTE, _MISSING),
+            ):
                 return None
             return max(0, int(expiry[1] - time.time()))
 

@@ -677,6 +677,15 @@ class MemcachedBackend(Backend, StorageBackend):
         """
         _validate_memcached_key(key, "key")
         _validate_ttl(ttl)
+        # pymemcache's raw client stringifies any value that is not an exact
+        # ``bytes`` instance (``str(bytearray(...))`` / ``<memory at ...>``),
+        # silently corrupting binary payloads. Normalize byte-like values to
+        # immutable ``bytes`` before they reach the driver.
+        data_type = type(data)
+        if data_type is not bytes and issubclass(
+            data_type, (bytes, bytearray, memoryview)
+        ):
+            data = bytes(data)
         expire = 0
         if ttl is not None:
             if ttl > _MEMCACHED_MAX_RELATIVE_TTL_SECONDS:
@@ -696,11 +705,14 @@ class MemcachedBackend(Backend, StorageBackend):
             try:
                 stored = client.set(key, data, expire=expire)
             except Exception as e:
-                msg = f"Failed to store key {key!r} in Memcached: {e}"
-                raise StorageError(msg, operation="store", key=key) from e
+                raise StorageError(
+                    _MEMCACHED_STORAGE_STORE_ERROR,
+                    operation="store",
+                    key=key,
+                ) from e
         if stored is not True:
             raise StorageError(
-                f"Memcached rejected the write for key {key!r}",
+                _MEMCACHED_STORAGE_STORE_ERROR,
                 operation="store",
                 key=key,
             )
@@ -730,8 +742,11 @@ class MemcachedBackend(Backend, StorageBackend):
             try:
                 return _validate_get_response(client.get(key))
             except Exception as e:
-                msg = f"Failed to retrieve key {key!r} from Memcached: {e}"
-                raise StorageError(msg, operation="retrieve", key=key) from e
+                raise StorageError(
+                    _MEMCACHED_STORAGE_RETRIEVE_ERROR,
+                    operation="retrieve",
+                    key=key,
+                ) from e
 
     @storage_operation_error_boundary(
         "delete",
@@ -758,8 +773,11 @@ class MemcachedBackend(Backend, StorageBackend):
             try:
                 return _validate_delete_response(client.delete(key))
             except Exception as e:
-                msg = f"Failed to delete key {key!r} in Memcached: {e}"
-                raise StorageError(msg, operation="delete", key=key) from e
+                raise StorageError(
+                    _MEMCACHED_STORAGE_DELETE_ERROR,
+                    operation="delete",
+                    key=key,
+                ) from e
 
     @storage_operation_error_boundary(
         "exists",
@@ -786,8 +804,11 @@ class MemcachedBackend(Backend, StorageBackend):
             try:
                 return _validate_get_response(client.get(key)) is not None
             except Exception as e:
-                msg = f"Failed to check existence of key {key!r} in Memcached: {e}"
-                raise StorageError(msg, operation="exists", key=key) from e
+                raise StorageError(
+                    _MEMCACHED_STORAGE_EXISTS_ERROR,
+                    operation="exists",
+                    key=key,
+                ) from e
 
     def ttl(self, key: str) -> int | None:
         """Return None — Memcached does not expose remaining TTL.
@@ -848,11 +869,14 @@ class MemcachedBackend(Backend, StorageBackend):
             try:
                 flushed = client.flush_all()
             except Exception as e:
-                msg = f"Failed to flush Memcached: {e}"
-                raise StorageError(msg, operation="clear_storage", key=None) from e
+                raise StorageError(
+                    _MEMCACHED_STORAGE_CLEAR_ERROR,
+                    operation="clear_storage",
+                    key=None,
+                ) from e
             if flushed is not True:
                 raise StorageError(
-                    "Memcached rejected the server-wide flush.",
+                    _MEMCACHED_STORAGE_CLEAR_ERROR,
                     operation="clear_storage",
                     key=None,
                 )

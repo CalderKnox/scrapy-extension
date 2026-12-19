@@ -10,9 +10,10 @@ from examples.items import QuoteItem
 from scrapy_extension import BackendType, ConnectionManager
 
 _KEY_SAFE_AUTHOR = re.compile(r"[^A-Za-z0-9._:-]+")
-# ElasticSearch rejects logical queue/set/storage names longer than 256 UTF-8
-# bytes (and uses storage keys as document IDs), so bound the example key.
-_MAX_KEY_BYTES = 256
+# The tightest bundled key ceilings are Memcached's 250-byte storage-key limit
+# and Elasticsearch's 256-byte logical-name limit (and it also uses storage
+# keys as document IDs), so bound the example key to satisfy every backend.
+_MAX_KEY_BYTES = 250
 
 
 def _quote_key(item: QuoteItem) -> str:
