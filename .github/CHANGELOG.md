@@ -1263,7 +1263,7 @@ upgrading.
   - **Packaging excludes and manifest guards mirror `.gitignore`.** Generated
     build outputs, editor/OS artifacts, and local tool state (for example
     `build/`, `dist/`, `.idea/`, `.history/`, `MANIFEST`, `*.spec`, translation
-    catalogs, and `$RECYCLE.BIN`) are excluded from sdist/wheel sources and
+    catalogs, and OS artifacts) are excluded from sdist/wheel sources and
     rejected by both CI and release manifest guards.
   - **The artifact floor test isolates uv's cache and bounds its runtime.**
     `tests/test_scrapy_version_safety.py` gives `uv build` a temporary

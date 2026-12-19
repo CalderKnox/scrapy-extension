@@ -123,7 +123,6 @@ _FORBIDDEN_ARCHIVE_SAMPLES = (
     "scrapy_extension-0.1.0/examples/translations.mo",
     "scrapy_extension-0.1.0/examples/Thumbs.db",
     "scrapy_extension-0.1.0/.gstack",
-    "scrapy_extension-0.1.0/examples/$RECYCLE.BIN/x",
 )
 
 

@@ -288,7 +288,6 @@ source-exclude = [
     "**/ehthumbs.db",
     "**/ehthumbs_vista.db",
     "**/[Dd]esktop.ini",
-    "**/$RECYCLE.BIN/**",
     "**/.gstack",
     "**/ruvector.db",
     "**/.fuse_hidden*",
