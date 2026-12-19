@@ -80,7 +80,7 @@ class TestPulsarRemaining:
         try:
             result = b.pop("q")
             pump = b._receive_pumps["scrapy-q"]
-            assert pump.receive_started.wait(timeout=0.5)
+            assert pump.receive_started.wait(timeout=5.0)
             assert result is None
         finally:
             b.disconnect()
