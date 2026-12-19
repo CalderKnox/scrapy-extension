@@ -136,7 +136,7 @@ Audit `%s`, f-string, formatting, structured-logging, and JSON paths that can
 receive SDK-bound credentials. Treat a redacted repr as a convenience, not as
 an access-control mechanism.
 
-### TLS / scheme guards (round-6 SEC-1..7 + round-9 SV3/SV4)
+### TLS / scheme guards
 
 Settings-layer validation guards reject insecure transport configurations at
 startup, before any network call, raising `ConfigurationError` with
@@ -158,7 +158,7 @@ path before client construction.
 | Endpoint grammar | `settings/{_endpoint_validation,_broker_endpoints,redis,mongodb,memcached,rabbitmq,pulsar,sqs,dynamodb}.py` | legacy numeric IPv4 lookalikes including `127.1`, `0177.0.0.1`, `2130706433`, `0x7f.0.0.1`, and bare `0x` labels such as `0x.1`; MongoDB replica/mongos seeds and URI authorities use the same strict seed grammar; rejected addresses are not echoed |
 | trusted network | `settings/memcached.py` | non-loopback unauthenticated plaintext without explicit `allow_remote_plaintext=True` acknowledgement |
 | SEC-7 | `backends/{sqs,dynamodb}.py` connect path | connect-time AWS credential XOR — half-configured `aws_access_key_id` / `aws_secret_access_key` caught by `validate_aws_credentials` with `ConfigurationError` before client construction |
-| round-9 | `settings/_aws.py` `validate_aws_credentials` (called by `settings/{sqs,dynamodb}.py` `_validate_aws_credentials_both_or_neither`) | both-or-neither AWS credential enforcement at config time (config-path sibling of SEC-7's connect-path check) |
+| AWS config-time | `settings/_aws.py` `validate_aws_credentials` (called by `settings/{sqs,dynamodb}.py` `_validate_aws_credentials_both_or_neither`) | both-or-neither AWS credential enforcement at config time (config-path sibling of SEC-7's connect-path check) |
 
 ### Input validation
 
@@ -295,11 +295,13 @@ The temporary waiver is declared in [`audit-waivers.toml`](audit-waivers.toml):
 - expiry: **2026-12-31** (CI fails on and after this date).
 
 Before applying the advisory ID, CI runs `tools/check_audit_waiver.py`. The
-checker rejects missing metadata, a lock version inside the affected range or
-outside the narrow waived range, multiple locked versions of the waived package,
-malformed waiver or fixture field types, evidence fixtures outside
-`.github/audit-fixtures/`, fixture drift, and expiry. Unit tests inject
-the evaluation date rather than depending on the wall clock. `uv audit` then
+checker rejects missing metadata, malformed advisory-ID or `@owner` grammar,
+non-substantive rationale, anything other than exactly one waiver, a lock
+version inside the affected range or outside the narrow waived range, multiple
+locked versions of the waived package, malformed waiver or fixture field types,
+evidence fixtures outside `.github/audit-fixtures/`, fixture drift, and
+expiry. Unit tests inject the evaluation date rather than depending on the wall
+clock. `uv audit` then
 ignores only the ID emitted by the successful checker, so all other findings
 remain fatal.
 

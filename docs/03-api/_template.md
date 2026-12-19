@@ -3,7 +3,7 @@
 - **Status:** draft
 - **Owner:** {name or team}
 - **Version:** {version or unversioned}
-- **Last updated:** YYYY-MM-DD
+- **Last reviewed:** YYYY-MM-DD
 - **Related:** {design, ADR, or implementation links}
 
 ## Purpose

@@ -167,7 +167,7 @@ ElasticSearch, Memcached, or DynamoDB) for dedup/storage.
 
 ## Hardening changes
 
-### Round-9 hardening (this release)
+### Configuration and performance hardening
 
 The round-9 arc tightened the contract in three places that operators should
 know about:
@@ -202,7 +202,7 @@ know about:
   prevent silent OOM on long high-cardinality crawls. Explicit
   `maxsize=None` / non-positive `max_held` remain as advanced opt-outs.
 
-### Round-9/14 hardening (breaking)
+### Breaking hardening changes
 
 The round-9c SV3 security cluster + the round-14 R14-A/R14-B/R14-F units
 introduced **breaking** config-time validators. Each item is security- or

@@ -32,7 +32,7 @@ operating the built system:
 | [05-runbooks/](05-runbooks/)   | Operational procedures: deploy, monitor, respond   |
 | [06-guides/](06-guides/)       | Developer, user, and tutorial guides               |
 | [07-reference/](07-reference/) | Reference material: glossary, configuration        |
-| [08-archive/](08-archive/)     | Superseded and historical documents                |
+| [08-archive/ (GitHub archive)](https://github.com/azwpayne/scrapy-extension/tree/main/docs/08-archive/) | Superseded and historical documents |
 
 Each visible documentation directory has a `README.md` describing what
 belongs there and a local `_template.md` scaffold to copy when creating a
@@ -46,18 +46,20 @@ the section README. Keep links relative so the docs remain usable in a source
 checkout and on GitHub. Run the documentation checks locally before opening a
 pull request (the same checks run first in `.github/workflows/ci.yml`).
 
-The September 2026 risk review is archived as
-[insight-2026-09-24](08-archive/insight/insight-2026-09-24.md). Maintainer
-execution history — round-based SPEC/PLAN/TASK records and the insight ledger —
-lives in [08-archive/insight/](08-archive/insight/).
+The September 2026 risk review is archived in the
+[GitHub-only archive](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/insight-2026-09-24.md).
+Maintainer execution history — round-based SPEC/PLAN/TASK records and the
+insight ledger — lives in the
+[archive directory on GitHub](https://github.com/azwpayne/scrapy-extension/tree/main/docs/08-archive/insight/);
+archived files are excluded from the release sdist.
 
 ## Conventions
 
 - One topic per file, named in `kebab-case.md`; RFCs and ADRs use
   `NNNN-<slug>.md` numbering.
-- Keep the metadata block immediately below the title. Use ISO dates
-  (`YYYY-MM-DD`), lowercase lifecycle statuses, and links rather than copied
-  text.
+- Follow the document's section template metadata block directly below the
+  title (`Status`, `Owner`, `Last reviewed`/`Last updated`, `Related`). Use ISO
+  dates (`YYYY-MM-DD`) and links rather than copied text.
 - Every directory is indexed by its `README.md`, which GitHub renders
   automatically when browsing; `_template.md` files are scaffolds, not
   documents.

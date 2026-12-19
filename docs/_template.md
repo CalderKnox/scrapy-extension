@@ -2,7 +2,7 @@
 
 - **Status:** draft
 - **Owner:** {name or team}
-- **Last updated:** YYYY-MM-DD
+- **Last reviewed:** YYYY-MM-DD
 - **Related:** {links, or None}
 
 <!-- Replace every placeholder. Keep metadata directly below the title. -->

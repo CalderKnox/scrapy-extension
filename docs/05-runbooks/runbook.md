@@ -20,7 +20,7 @@ reconcile ambiguous broker outcomes before retrying mutations.
 | New deployment, backend change, or rolling upgrade | [Deployment and maintenance preflight](#deployment-and-maintenance-preflight) | [Timeout ownership](#timeout-ownership), [migration guide](../06-guides/user-guides/migration-guide.md) |
 | Choosing dedup, queue, or storage behavior | [Switch dedup strategy](#switch-dedup-strategy) | [Switch queue semantics](#switch-queue-semantics), [Switch storage strategy](#switch-storage-strategy), [Multi-backend coexistence](#multi-backend-coexistence) |
 | Clearing data or rolling out names | [Safe clearing](#safe-clearing) | [Queue and dupefilter identity rollout](#queue-and-dupefilter-identity-rollout), [Redis namespace rollout](#redis-namespace-rollout), [Ack and durability matrix](#ack-and-durability-matrix) |
-| Diagnosing queue depth, latency, or capacity | [Diagnose a stuck crawl (page on last-pop age)](#diagnose-a-stuck-crawl-page-on-last-pop-age) | [The depth-sampling knob (round-9 U4)](#the-depth-sampling-knob-round-9-u4), [The memory-cap knobs (round-9 U5)](#the-memory-cap-knobs-round-9-u5), [The operability-monitor knobs (round-12 U2)](#the-operability-monitor-knobs-round-12-u2) |
+| Diagnosing queue depth, latency, or capacity | [Diagnose a stuck crawl (page on last-pop age)](#diagnose-a-stuck-crawl-page-on-last-pop-age) | [The depth-sampling knob](#the-depth-sampling-knob), [The memory-cap knobs](#the-memory-cap-knobs), [The operability-monitor knobs](#the-operability-monitor-knobs) |
 | Handling malformed or secret-bearing payloads | [Poison payload handling](#poison-payload-handling) | [Secret-bearing payloads](#secret-bearing-payloads) |
 | Cutting or verifying a release | [Cutting a release](#cutting-a-release) | [Verify an artifact's provenance](#verify-an-artifacts-provenance) |
 
@@ -1084,7 +1084,7 @@ with exactly one `close()`. The registry is reference-counted; releasing the
 same acquisition twice can prematurely retire a manager still expected by a
 different holder.
 
-## The depth-sampling knob (round-9 U4)
+## The depth-sampling knob
 
 By default, `BackendQueue` samples real backend queue depth at most once per
 `depth_sample_every=100` calls while a non-zero cached depth is in its sampling
@@ -1120,7 +1120,7 @@ then skips depth-based backpressure for that poll, assumes pending work for idle
 detection, and continues popping. Monitor those backends through pop rate and
 broker-native tooling rather than `queue/depth`.
 
-## The per-item byte cap (round-9 D2)
+## The per-item byte cap
 
 `SCRAPY_QUEUE_MAX_ITEM_BYTES=<bytes>` (default `1048576` — 1 MiB, matches
 the Memcached 1 MB ceiling). Requests exceeding this are rejected with
@@ -1129,7 +1129,7 @@ backends. (Round-14 R14-C: this setting was deferred in round-9 — the
 constructor default was the only path; the setting now exists and is
 threaded by `BackendScheduler.from_settings` → `BackendQueue(max_item_bytes=…)`.)
 
-## RocketMQ push-time caps (round-22)
+## RocketMQ push-time caps
 
 RocketMQ has two backend-specific caps that fail fast rather than wedging or
 dropping silently:
@@ -1144,7 +1144,7 @@ dropping silently:
   than zero (`gt=0`), so `0` is rejected during settings validation; a positive
   value smaller than a payload rejects that push client-side.
 
-## The memory-cap knobs (round-9 U5)
+## The memory-cap knobs
 
 Two unbounded-growth paths are now capped by default:
 
@@ -1158,7 +1158,7 @@ Two unbounded-growth paths are now capped by default:
 you have an external memory budget; the unbounded default was the round-9
 finding (~366 MB @ 1M entries, ~3.58 GB @ 10M).
 
-## The operability-monitor knobs (round-12 U2)
+## The operability-monitor knobs
 
 `ScrapyStatsMonitor` surfaces three operability gauges; the two depth/rate ones
 are operator-tunable (round-14 R14-C — round-12 shipped the gauges with

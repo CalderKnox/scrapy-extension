@@ -314,11 +314,12 @@ platform wait primitive.
 
 Unauthenticated connections to a non-loopback endpoint now fail at settings
 validation unless an operator explicitly accepts the trusted-network risk.
-Direct standalone loopback defaults (`localhost` and literal loopback IP
-addresses, including the deprecated primary-only `master_slave` alias) remain
-unchanged; Redis Sentinel/Cluster discovery modes require the plaintext opt-in
-even when their configured seeds are loopback. Set the matching environment
-variable to exact boolean `true` only when the network boundary is
+Anonymous direct standalone loopback defaults (`localhost` and literal loopback
+IP addresses, including the deprecated primary-only `master_slave` alias)
+remain unchanged; Redis Sentinel/Cluster discovery modes require the plaintext
+opt-in even when their configured seeds are loopback. Authenticated
+`master_slave` loopback connections still require verified TLS. Set the matching
+environment variable to exact boolean `true` only when the network boundary is
 intentionally private and controlled:
 
 | Backend | Explicit acknowledgement setting | Plaintext condition |
@@ -528,7 +529,7 @@ deprecated `master_slave` compatibility alias:
 
 | Previous configuration | Current contract | Migration action |
 |------------------------|------------------|------------------|
-| `mode="master_slave"` with no effective replica routing | primary-only deprecated alias | Change to `standalone` for the same runtime behavior. |
+| `mode="master_slave"` with no effective replica routing | primary-only deprecated alias | Change to `standalone` for the same primary-only behavior; authenticated `master_slave` loopback connections still require verified TLS. |
 | non-empty `replicas` or `read_from_replicas=True` | rejected unsupported intent | Remove both fields. Use Sentinel for primary discovery/failover; true eventual-consistency replica reads require a custom backend/policy. |
 | Cluster `db > 0` | rejected; Redis Cluster supports DB0 only | Set `db=0` and isolate with `namespace` or a separate Cluster. The old backend already discarded the configured DB and used DB0, so do not assume data exists in DB N. |
 | URI/userinfo node such as `redis://user:pass@host:6379` | rejected without echoing the value | Put the bare host/port and `username`/`password` in separate fields. Use `[IPv6]:port` in endpoint lists. |

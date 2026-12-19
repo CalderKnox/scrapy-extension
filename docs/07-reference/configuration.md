@@ -96,7 +96,7 @@ These keys are read by the component factories and strategy builders rather than
 
 ### Security rules
 
-Remote plaintext or HTTP endpoints are denied by default. Adapters that allow a trusted-network exception expose an explicit opt-in (`...ALLOW_REMOTE_PLAINTEXT` or `...ALLOW_REMOTE_HTTP`); RabbitMQ rejects remote plaintext outright. Use TLS/authentication in production. Structured secret fields (`password`, keys, tokens) use `SecretStr` and sensitive `ConfigurationError.setting_value` values are redacted. Bundled URI/DSN validators reject userinfo and credential-bearing query options, but caller-owned raw strings can still contain secrets before validation, so never log complete settings, DSNs, or rejected values (see [SECURITY.md](../../.github/SECURITY.md)).
+Remote plaintext or HTTP endpoints are denied by default. Adapters that allow a trusted-network exception expose an explicit opt-in (`...ALLOW_REMOTE_PLAINTEXT` or `...ALLOW_REMOTE_HTTP`); RabbitMQ rejects remote plaintext outright. Redis Sentinel/Cluster seed lists do not prove locality: anonymous plaintext requires `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` even for loopback seeds, while direct standalone and the deprecated primary-only `master_slave` alias keep the anonymous loopback exception (authenticated `master_slave` still requires verified TLS). Use TLS/authentication in production. Structured secret fields (`password`, keys, tokens) use `SecretStr` and sensitive `ConfigurationError.setting_value` values are redacted. Bundled URI/DSN validators reject userinfo and credential-bearing query options, but caller-owned raw strings can still contain secrets before validation, so never log complete settings, DSNs, or rejected values (see [SECURITY.md](../../.github/SECURITY.md)).
 
 Endpoint authorities reject legacy numeric IPv4 lookalikes before DNS or socket interpretation. This includes shortened forms such as `127.1`, octal `0177.0.0.1`, decimal `2130706433`, hex `0x7f.0.0.1`, and bare `0x` labels such as `0x.1`; use a canonical dotted quad, DNS name, or bracketed IPv6 address. The same endpoint grammar applies to Redis hosts and seeds, Kafka/RocketMQ broker lists, RabbitMQ nodes, Memcached hosts, Pulsar service URLs, and SQS/DynamoDB endpoints. MongoDB `replica_set_members`, `mongos_routers`, and URI authorities share the strict MongoDB seed grammar and reject those numeric lookalikes too.
 
@@ -128,7 +128,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_REDIS_NAMESPACE` | `scrapy-extension` | Prefix for every physical queue/set/storage key (1–128 characters matching `[a-zA-Z0-9._-]+`). |
 | `SCRAPY_REDIS_PASSWORD` | unset | Data-plane ACL password (`SecretStr`; blank rejected). |
 | `SCRAPY_REDIS_USERNAME` | unset | Data-plane ACL username (blank rejected). |
-| `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT` | `false` | Trusted-network opt-in for remote anonymous plaintext. |
+| `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT` | `false` | Trusted-network opt-in for remote anonymous plaintext; required for Sentinel/Cluster even with loopback seeds. |
 | `SCRAPY_REDIS_SOCKET_TIMEOUT` | `30.0` | Socket operation timeout seconds (`>= 0`, finite, capped at 86400). |
 | `SCRAPY_REDIS_SOCKET_CONNECT_TIMEOUT` | `5.0` | Socket connect timeout seconds (`>= 0`, finite, capped at 86400). |
 | `SCRAPY_REDIS_RETRY_ON_TIMEOUT` | `true` | Deprecated compatibility input; does not enable data-plane replay. |

@@ -73,21 +73,14 @@ environment variable does not override a value already present in
 
 ### Backend Capabilities
 
-| Backend | Queue | Set | Storage | Modes |
-|---|---:|---:|---:|---|
-| Redis | yes | yes | yes | standalone, sentinel, cluster; deprecated primary-only `master_slave` alias |
-| MongoDB | yes | yes | yes | standalone, replica_set, sharded_cluster, atlas |
-| Kafka | yes | no | no | standalone, cluster, confluent |
-| RabbitMQ | yes | no | no | standalone, cluster, mirrored_queues |
-| ElasticSearch | yes | yes | yes | standalone, cloud |
-| RocketMQ | yes | no | no | standalone, cluster, cloud |
-| Pulsar | yes | no | no | standalone, cluster |
-| SQS | yes | no | no | standalone (LocalStack), cloud (AWS) |
-| Memcached | no | no | yes | standalone |
-| DynamoDB | no | no | yes | standalone (LocalStack), cloud (AWS) |
+The canonical [backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
+lists queue, set, and storage support, deployment modes, and delivery semantics
+for every backend. In short: Redis, MongoDB, and ElasticSearch support all three
+roles; Kafka, RabbitMQ, RocketMQ, Pulsar, and SQS are queue-only (RocketMQ
+guards set/storage at config time); Memcached and DynamoDB are storage-only.
 
 Selecting a backend for an unsupported component raises `ConfigurationError`
-at startup. The table describes interface support, not every optional
+at startup. The matrix describes interface support, not every optional
 operation: Pulsar and RocketMQ cannot report queue depth, SQS depth is
 approximate, and Memcached cannot prefix-clear keys. A server-wide Memcached
 clear is disabled unless `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
@@ -188,7 +181,12 @@ requires `SSL_ENABLED=True`. Remote authenticated connections require verified
 TLS; unauthenticated connections to non-loopback addresses are rejected unless
 `SCRAPY_REDIS_SSL_ENABLED=True` with a CA file or
 `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` on a trusted private network.
-Sentinel control credentials are independent from the discovered Redis master's
+Sentinel and Cluster discovery can return non-loopback masters/shards, so
+loopback seed lists do not prove locality: `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True`
+is required for anonymous plaintext even with loopback seeds. Direct standalone
+(and its deprecated primary-only `master_slave` alias) keeps the anonymous
+loopback exception; authenticated `master_slave` loopback connections still
+require verified TLS. Sentinel control credentials are independent from the discovered Redis master's
 credentials, so configure both when necessary.
 
 The mixin spider needs only the backend declaration:

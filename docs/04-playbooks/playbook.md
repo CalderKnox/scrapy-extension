@@ -569,7 +569,7 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
 | [`backend-plugins.md`](../06-guides/developer-guides/backend-plugins.md) | 3rd-party backend author contract (Experimental) |
 | [`migration-guide.md`](../06-guides/user-guides/migration-guide.md) | persisted-state migrations: physical keys, snapshot v2/v3, wire codec, TTL contract, rollback |
 | `.github/CONTRIBUTING.md` / `STABILITY.md` / `CHANGELOG.md` | dev setup, semver policy, changelog |
-| [`../08-archive/insight/LEDGER.md`](../08-archive/insight/LEDGER.md) | dedup ledger of every scan finding, keyed `(file:line, root-class)` |
+| [insight ledger (GitHub archive)](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/LEDGER.md) | dedup ledger of every scan finding, keyed `(file:line, root-class)` |
 
 `docs/08-archive/insight/` (~400 files) is **maintainer planning history, not public
 truth** — behavior questions go to README/runbook/migration-guide. Most
