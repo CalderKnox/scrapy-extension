@@ -23,6 +23,7 @@ from __future__ import annotations
 
 __all__ = ["_MAX_BACKOFF_S", "compute_full_jitter_backoff"]
 
+import math
 import random
 
 # R21-C: upper bound on a single backoff sleep. Without it, a huge-but-finite
@@ -58,7 +59,25 @@ def compute_full_jitter_backoff(attempt: int, base_delay: float) -> float:
         Seconds to sleep — ``uniform(0, min(base_delay * 2**attempt, _MAX_BACKOFF_S))``.
         Always non-negative and finite; 0 on the first attempt when ``base_delay`` is 0.
     """
-    delay = min(base_delay * (2**attempt), _MAX_BACKOFF_S)
+    try:
+        if base_delay != base_delay or base_delay <= 0.0:
+            return 0.0
+    except (TypeError, OverflowError):
+        # Extremely large integers can exceed float conversion for arithmetic
+        # comparisons; they are positive finite delays and fall through to
+        # ``ldexp`` (which raises OverflowError and is capped below).
+        if base_delay < 0:
+            return 0.0
+    # ``2**attempt`` (and multiplying it as a float) raises OverflowError once
+    # the exponent exceeds the float range; ``ldexp`` scales directly and lets
+    # us cap the overflow case at ``_MAX_BACKOFF_S`` without building a giant
+    # intermediate int.
+    try:
+        delay = math.ldexp(base_delay, attempt)
+    except (OverflowError, ValueError):
+        delay = _MAX_BACKOFF_S
+    if not math.isfinite(delay) or delay > _MAX_BACKOFF_S:
+        delay = _MAX_BACKOFF_S
     # random.uniform is intentional full-jitter backoff, not a
     # cryptographic primitive. Switching to secrets would remove the bounded-
     # range API we rely on without improving security.

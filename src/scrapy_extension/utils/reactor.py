@@ -14,15 +14,190 @@ retry sleeps are bounded separately.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from types import (
+    BuiltinFunctionType,
+    ClassMethodDescriptorType,
+    GetSetDescriptorType,
+    MemberDescriptorType,
+    MethodDescriptorType,
+    WrapperDescriptorType,
+)
 from typing import Any, TypeVar, cast
 
 from twisted.internet.defer import Deferred
 from twisted.internet.threads import deferToThread
+from twisted.python.failure import Failure
 
 from scrapy_extension.exceptions import BackendOperationTimeout
 
 _T = TypeVar("_T")
+
+_SAFE_EXCEPTION_NEW_TYPES = (
+    BuiltinFunctionType,
+    ClassMethodDescriptorType,
+    MethodDescriptorType,
+    WrapperDescriptorType,
+)
+_EXCEPTION_DESCRIPTOR_TYPES = (MemberDescriptorType, GetSetDescriptorType)
+_BASE_EXCEPTION_INTERNAL_ATTRS = frozenset(
+    {
+        "args",
+        "__traceback__",
+        "__cause__",
+        "__context__",
+        "__suppress_context__",
+        "__notes__",
+        "__dict__",
+        "__weakref__",
+    }
+)
+_SCRUB_EXCEPTION_FIELDS = (
+    ("__traceback__", None),
+    ("__cause__", None),
+    ("__context__", None),
+    ("__suppress_context__", True),
+)
+_BASE_EXCEPTION_ARGS: Any = BaseException.__dict__["args"]
+_UNSET = object()
+
+
+def _has_custom_exception_new(error_type: type[BaseException]) -> bool:
+    """Return whether an exception class defines a non-builtin ``__new__``.
+
+    Only C-level builtin/slot-descriptor ``__new__`` implementations are
+    trusted to run without side effects. Python functions, callable objects,
+    and unknown descriptors all count as custom.
+    """
+    for base in cast("Any", type.__getattribute__(error_type, "__mro__")):
+        if base is BaseException:
+            break
+        candidate = cast("Any", type.__getattribute__(base, "__dict__")).get("__new__")
+        if candidate is None:
+            continue
+        if type(candidate) in (staticmethod, classmethod):
+            target = candidate.__func__
+        else:
+            target = candidate
+        if type(target) not in _SAFE_EXCEPTION_NEW_TYPES:
+            return True
+    return False
+
+
+def _exception_attribute_descriptors(
+    error_type: type[BaseException],
+) -> Iterator[Any]:
+    """Yield C-level data descriptors that carry builtin/slot exception state."""
+    for base in cast("Any", type.__getattribute__(error_type, "__mro__")):
+        if base is BaseException:
+            break
+        namespace = cast("Any", type.__getattribute__(base, "__dict__"))
+        for name, descriptor in namespace.items():
+            if name in _BASE_EXCEPTION_INTERNAL_ATTRS:
+                continue
+            if type(descriptor) in _EXCEPTION_DESCRIPTOR_TYPES:
+                yield descriptor
+
+
+def _clone_exception(error: BaseException) -> BaseException | None:
+    """Return a detached copy of a provider exception for one Deferred view.
+
+    Provider exceptions are untrusted objects.  Preserve the public type,
+    arguments, notes, C-level exception attributes (for example
+    ``OSError.filename``, ``UnicodeDecodeError.object``, parser positions),
+    Python ``__slots__`` state, and simple instance metadata without invoking
+    a custom Python ``__new__`` or ``__init__`` and without sharing the
+    original traceback graph.
+    """
+    try:
+        error_type = type(error)
+        if _has_custom_exception_new(error_type):
+            return None
+        args = _BASE_EXCEPTION_ARGS.__get__(error, error_type)
+        if type(args) is not tuple:
+            return None
+        new = cast("Any", type.__getattribute__(error_type, "__new__"))
+        copied = new(error_type, *args)
+        if type(copied) is not error_type:
+            return None
+        BaseException.__init__(copied, *args)
+        state = object.__getattribute__(error, "__dict__")
+        if type(state) is dict:
+            copied_state = object.__getattribute__(copied, "__dict__")
+            if type(copied_state) is dict:
+                for key, value in state.items():
+                    if type(key) is str and key != "__notes__":
+                        copied_state[key] = value
+                notes = state.get("__notes__")
+                if type(notes) is list:
+                    copied_state["__notes__"] = [
+                        note for note in notes if type(note) is str
+                    ]
+        for descriptor in _exception_attribute_descriptors(error_type):
+            try:
+                value = descriptor.__get__(error, error_type)
+            except BaseException:
+                readable = False
+                value = None
+            else:
+                readable = True
+            if not readable:
+                continue
+            try:
+                current = descriptor.__get__(copied, error_type)
+            except BaseException:
+                current = _UNSET
+            if current is value:
+                # In particular ``OSError.filename2 is None`` is not
+                # equivalent to assigning ``None`` to the slot: the latter
+                # turns on the multi-file "a -> None" rendering.
+                continue
+            try:
+                descriptor.__set__(copied, value)
+            except BaseException:
+                pass
+        return copied
+    except BaseException:
+        return None
+
+
+def _scrub_exception(error: BaseException) -> None:
+    """Drop the provider traceback graph when an independent copy is impossible."""
+    namespace = BaseException.__dict__
+    for name, value in _SCRUB_EXCEPTION_FIELDS:
+        try:
+            cast("Any", namespace[name]).__set__(error, value)
+        except BaseException:
+            pass
+
+
+def _independent_exception_pair(
+    error: BaseException,
+) -> tuple[BaseException, BaseException]:
+    """Return two isolated exception objects for the ordered and public views."""
+    first = _clone_exception(error)
+    second = _clone_exception(error)
+    _scrub_exception(error)
+    return (
+        first if first is not None else error,
+        second if second is not None else error,
+    )
+
+
+def _isolated_failure(failure: Any) -> Any:
+    """Return a distinct Twisted ``Failure`` with an independent exception copy."""
+    try:
+        if not isinstance(failure, Failure):
+            return failure
+        value = failure.value
+        copied = _clone_exception(value) if isinstance(value, BaseException) else None
+        return Failure(
+            copied if copied is not None else value,
+            failure.type,
+            failure.tb,
+        )
+    except BaseException:
+        return failure
 
 
 def _safe_errback(deferred: Deferred[Any], error: Any) -> None:
@@ -44,6 +219,30 @@ def _safe_callback(deferred: Deferred[Any], value: Any) -> None:
         return
     try:
         deferred.callback(value)
+    except BaseException:
+        pass
+
+
+def _mark_deferred(deferred: Any, name: str, value: Any) -> None:
+    """Attach an internal diagnostic marker without letting provider state fail."""
+    try:
+        setattr(deferred, name, value)
+    except BaseException:
+        pass
+
+
+def _cancel_timer(timeout_call: Any | None) -> None:
+    """Best-effort cancellation for an adapter-owned reactor timer."""
+    if timeout_call is None:
+        return
+    try:
+        if not timeout_call.active():
+            return
+    except BaseException:
+        # A hostile timer handle cannot prove it is inactive; attempt cancel.
+        pass
+    try:
+        timeout_call.cancel()
     except BaseException:
         pass
 
@@ -83,7 +282,7 @@ def current_thread_is_reactor_thread() -> bool:
 
     # Twisted ships ``threadable`` without inline types; the shim keeps the
     # strict no-untyped-call boundary inside this one expression.
-    return bool(cast("Callable[[], bool]", isInIOThread)())
+    return cast("Callable[[], bool]", isInIOThread)()
 
 
 def defer_to_thread_ordered(
@@ -123,19 +322,17 @@ def defer_to_thread_ordered(
         nonlocal settled
         settled = True
         if not timed_out and not bounded.called:
-            _safe_errback(bounded, failure)
+            _safe_errback(bounded, _isolated_failure(failure))
         # Keep the operation's original failure available to an ordering chain.
         return failure
 
     try:
         submitted = deferToThread(function, *args, **kwargs)
     except BaseException as exc:
-        operation_deferred._reactor_submission_failure = "thread"  # type: ignore[attr-defined]
-        _safe_errback(operation_deferred, exc)
-        # Use the exception independently for the public branch. Deferred
-        # callbacks are allowed to mutate/consume a Failure and the two
-        # ownership views must remain independently settled.
-        _safe_errback(bounded, exc)
+        operation_error, bounded_error = _independent_exception_pair(exc)
+        _mark_deferred(operation_deferred, "_reactor_submission_failure", "thread")
+        _safe_errback(operation_deferred, operation_error)
+        _safe_errback(bounded, bounded_error)
         return operation_deferred, bounded
 
     # The real worker Deferred is authoritative.  It is deliberately not
@@ -149,7 +346,7 @@ def defer_to_thread_ordered(
         # mirror callbacks. Fail the caller-facing view now, but return the
         # worker Deferred unchanged so lifecycle owners can still fence its real
         # completion and never release its manager early.
-        operation_deferred._reactor_callback_failure = True  # type: ignore[attr-defined]
+        _mark_deferred(operation_deferred, "_reactor_callback_failure", True)
         timed_out = True
         _safe_errback(bounded, exc)
         return operation_deferred, bounded
@@ -167,7 +364,7 @@ def defer_to_thread_ordered(
         call_later: Any = _reactor().callLater
         timeout_call = call_later(timeout, expire)
     except BaseException as exc:
-        operation_deferred._reactor_submission_failure = "timer"  # type: ignore[attr-defined]
+        _mark_deferred(operation_deferred, "_reactor_submission_failure", "timer")
         # The worker was accepted, so do not pretend it stopped: its Deferred
         # remains authoritative and all lifecycle owners continue to wait for it.
         # Only the caller-visible adapter setup failed synchronously.
@@ -176,22 +373,17 @@ def defer_to_thread_ordered(
         return operation_deferred, bounded
 
     def cancel_timeout(result: Any) -> Any:
-        if timeout_call is not None:
-            try:
-                if timeout_call.active():
-                    timeout_call.cancel()
-            except BaseException:
-                # Timer cleanup is advisory after the lifecycle result settled.
-                pass
+        _cancel_timer(timeout_call)
         return result
 
     try:
         bounded.addBoth(cancel_timeout)
     except BaseException as exc:
         # Callback installation is another provider boundary. The timer and
-        # worker remain authoritative; settle the public view instead of
-        # returning a Deferred that can wait forever.
+        # worker remain authoritative; cancel the orphaned timer and settle the
+        # public view instead of returning a Deferred that can wait forever.
         timed_out = True
+        _cancel_timer(timeout_call)
         _safe_errback(bounded, exc)
     return operation_deferred, bounded
 
@@ -218,7 +410,7 @@ def bounded_deferred(
         nonlocal settled
         settled = True
         if not timed_out and not bounded.called:
-            _safe_errback(bounded, failure_value)
+            _safe_errback(bounded, _isolated_failure(failure_value))
         return failure_value
 
     try:
@@ -252,18 +444,14 @@ def bounded_deferred(
         return bounded
 
     def cancel_timeout(result: Any) -> Any:
-        if timeout_call is not None:
-            try:
-                if timeout_call.active():
-                    timeout_call.cancel()
-            except BaseException:
-                pass
+        _cancel_timer(timeout_call)
         return result
 
     try:
         bounded.addBoth(cancel_timeout)
     except BaseException as exc:
         timed_out = True
+        _cancel_timer(timeout_call)
         _safe_errback(bounded, exc)
     return bounded
 

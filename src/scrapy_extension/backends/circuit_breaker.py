@@ -286,12 +286,19 @@ class CircuitBreaker:
         self.failure_exceptions = failure_exceptions
         self._time_fn: Callable[[], float] = time_fn or time.monotonic
         # Optional transition observer (breaker name, new state value). Emitted
-        # strictly OUTSIDE ``_lock`` (see _notify_pending) so a slow or hostile
-        # observer cannot stall the hot path, and must not call back into this
-        # breaker. Emissions are best-effort diagnostics: an observer failure
-        # is swallowed and never perturbs breaker bookkeeping.
+        # strictly OUTSIDE ``_lock`` (see _notify_pending) and serialized by a
+        # separate emission lock in state-machine order, so a slow or hostile
+        # observer cannot stall the ordinary call path or reorder concurrent
+        # transitions. Emissions are best-effort diagnostics: an observer
+        # failure is swallowed and never perturbs breaker bookkeeping.
         self._on_state_change = on_state_change
         self._lock = threading.Lock()
+        # ``RLock`` tolerates an observer that re-enters reset/call on the same
+        # thread while still ordering emissions from distinct threads. A nested
+        # drain defers to the outer one (see ``_notify_drain_thread``) so the
+        # shared pending queue is still emitted in state-machine order.
+        self._notify_lock = threading.RLock()
+        self._notify_drain_thread: int | None = None
         self._state = BreakerState.CLOSED
         self._failure_count = 0
         self._last_failure_time: float | None = None
@@ -377,21 +384,47 @@ class CircuitBreaker:
 
         Each transition is appended exactly once under ``_lock``; this drain
         swaps the list under the lock and invokes the observer without it held.
+        Emissions are serialized by ``_notify_lock`` so two threads cannot
+        reorder transitions relative to the state machine. A reentrant observer
+        that produces another transition only queues it; the outer drain emits
+        the current batch first and then drains the queued transition in order.
+        The common case (nothing pending) returns after the same single
+        ``_lock`` acquisition as before, so a slow observer cannot stall an
+        ordinary call path.
         An observer exception (including a hostile ``BaseException``) is
         swallowed — diagnostics must never perturb the hot path — and the
         remaining transitions of the drain still fire.
         """
-        with self._lock:
-            pending = self._pending_state_changes
-            self._pending_state_changes = []
         callback = self._on_state_change
         if callback is None:
+            with self._lock:
+                self._pending_state_changes.clear()
             return
-        for state in pending:
+        with self._lock:
+            if not self._pending_state_changes:
+                return
+        with self._notify_lock:
+            thread_id = threading.get_ident()
+            if self._notify_drain_thread == thread_id:
+                # A reentrant observer queued another transition. Leave it in
+                # the shared pending list: the outer drain emits the current
+                # batch first and then drains the nested transition in order.
+                return
+            self._notify_drain_thread = thread_id
             try:
-                callback(self.name, state.value)
-            except BaseException:
-                pass
+                while True:
+                    with self._lock:
+                        pending = self._pending_state_changes
+                        self._pending_state_changes = []
+                    if not pending:
+                        return
+                    for state in pending:
+                        try:
+                            callback(self.name, state.value)
+                        except BaseException:
+                            pass
+            finally:
+                self._notify_drain_thread = None
 
     def _now(self) -> float:
         """Read the current monotonic time via the injected clock."""

@@ -2692,7 +2692,7 @@ def test_cluster_ping_failure_wrapped_as_connection_error(mocker):
 
 
 class TestKeyNameAbsoluteEndAnchoring:
-    """P0-1 regression: ``$`` accepted one trailing newline in ``.match`` mode.
+    r"""P0-1 regression: ``$`` accepted one trailing newline in ``.match`` mode.
 
     ``KEY_NAME_PATTERN`` is consumed via ``re.match``, so the previous ``$``
     anchor let ``"queue\n"`` pass validation and leak a newline into every

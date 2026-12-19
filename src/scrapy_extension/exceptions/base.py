@@ -6,12 +6,13 @@ This module defines the exception hierarchy used throughout the package.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import cast
 from urllib.parse import urlsplit
 
 _REDACTED = "***REDACTED***"
 _SAFE_SETTING_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\Z")
-_URI_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URI_PREFIX = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://")
 _SENSITIVE_HEADER = re.compile(
     r"^[ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|"
     r"x-api-key|x-auth-token)[ \t]*:",
@@ -27,22 +28,36 @@ _AUTH_SCHEME = re.compile(r"^(?:bearer|basic)\s+", re.IGNORECASE)
 # Message-level sibling of ``_AUTH_SCHEME`` (X5-2): a bare credential token
 # (``basic dXNlcjpwYXNz``, ``Bearer eyJhbGc...``) interpolates into exception
 # text with no ``scheme://``, userinfo, or header-line wrapper, so none of the
-# structural fallbacks below can see it.  The form mirrors ``_AUTH_SCHEME``'s
-# scheme set, case-insensitive matching, and start anchor (``re.MULTILINE``
-# extends that anchor to every line of a multi-line message, like the header
-# patterns).  The token must additionally be credential-shaped — mixed-case
-# or containing a digit/symbol — so ordinary prose keeps a line-initial
-# ``basic authentication ...`` static message (settings safe-list) and
-# ``Basic HTTP``-style all-caps abbreviations intact.
+# structural fallbacks below can see it.  The scheme may appear anywhere in
+# the message (for example after an inline ``Authorization:`` label), so the
+# start anchor is replaced by a word boundary rather than line-only matching.
+# The token must additionally be credential-shaped — mixed-case or containing
+# a digit/symbol — so ordinary prose such as ``basic stuff`` / ``bearer of``
+# and the settings safe-listed static messages stay intact.  The shape test
+# uses two independent linear lookaheads (non-letter/uppercase and
+# non-letter/lowercase) instead of nested unbounded quantifiers, which would
+# backtrack quadratically on long all-letter tokens.
 _AUTH_SCHEME_CREDENTIAL = re.compile(
-    r"^(?i:basic|bearer)[ \t]+(?=\S*(?:[^A-Za-z\s]|[A-Z]\S*[a-z]|[a-z]\S*[A-Z]))\S+",
-    re.MULTILINE,
+    r"(?<![A-Za-z0-9_-])(?i:basic|bearer)[ \t]+"
+    r"(?=\S*(?:[^A-Za-z\s]|[A-Z]))"
+    r"(?=\S*(?:[^A-Za-z\s]|[a-z]))\S+"
+)
+# Bare cloud/identity credential shapes that appear without any key=value,
+# URL, or auth-scheme wrapper.  Keep the probes anchored to the documented
+# structural grammars so ordinary prose and identifiers stay diagnosable.
+_AWS_ACCESS_KEY_ID = re.compile(
+    r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"
+)
+_JWT_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"(?![A-Za-z0-9_.-])"
 )
 # ``urlsplit`` cannot recover userinfo without a ``scheme://`` prefix (the
 # authority parses as a path and ``username``/``password`` stay ``None``), so
 # any ``x:y@`` — or ``:y@``, since an empty username still carries a password —
-# prefix before the first "/" is checked structurally.
-_SCHEMELESS_USERINFO = re.compile(r"^[^/\s:@]*:[^/\s@]*@")
+# before a path delimiter is checked structurally, including when embedded in
+# surrounding diagnostic prose.
+_SCHEMELESS_USERINFO = re.compile(r"(?<![\w/@.])[^/\s:@]*:[^/\s@]*@")
 # Canonical registry of every sensitive name fragment this package redacts,
 # in both the underscore and hyphen spelling where both exist. The three
 # redaction contexts PROJECT this registry (canonical minus explicit
@@ -94,6 +109,26 @@ TRANSPORT_DIAGNOSTIC_FRAGMENTS: frozenset[str] = SENSITIVE_NAME_FRAGMENTS - froz
     {"header", "cookie", "uri", "url", "privatekey"}
 )
 
+# Precomputed underscore-normalized spellings of the exception-name registry
+# so every sensitive-name probe avoids rebuilding fragment strings per call.
+_EXCEPTION_NAME_FRAGMENTS_NORMALIZED: tuple[str, ...] = tuple(
+    sorted({fragment.replace("-", "_") for fragment in EXCEPTION_NAME_FRAGMENTS})
+)
+# Transport header names checked by ``_SENSITIVE_HEADER`` after dropping the
+# redundant prefixed spellings (``proxy-authorization`` and ``set-cookie``
+# both contain their base token).  ``_AUTH_SCHEME_SENSITIVE_TOKEN`` shares
+# the same fragment registry as the assignment patterns.
+_PREFILTER_HEADER_TOKENS: tuple[str, ...] = (
+    "authorization",
+    "cookie",
+    "x-api-key",
+    "x-auth-token",
+)
+_URI_IN_MESSAGE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s'\"),]+")
+_SCHEMELESS_USERINFO_IN_MESSAGE = re.compile(
+    r"(?<![\w/@.])[^/\s:@]*:[^/\s@]*@[^\s'\"),]*"
+)
+
 # Settings-validation value matching: the narrowest context by design —
 # validation echo values are configuration scalars, not transport material,
 # so only the classic credential fragments and the header/URI name shapes
@@ -114,21 +149,107 @@ VALIDATION_VALUE_FRAGMENTS: frozenset[str] = SENSITIVE_NAME_FRAGMENTS - frozense
     }
 )
 
+# Assignment redaction projects the same canonical registry used by
+# ``_is_sensitive_name`` so the free-text ``key=value``/``'key': 'value'``
+# shapes cannot drift from the field-name policy again.  The optional tail
+# absorbs embedded aliases (``aws_secret_access_key``, ``sasl_plain_password``)
+# and the optional closing quote covers ``repr(config)``-shaped diagnostics.
+# Quoted values are consumed through their matching closing quote so embedded
+# whitespace/commas cannot leak the remainder of a secret; container openers
+# are skipped so a sensitive wrapper key such as ``headers={...}`` does not
+# swallow the inner key's own redaction.  A scheme token that carries a known
+# credential fragment is also masked without requiring mixed-case/digits.
+_ASSIGNMENT_KEY_ALTERNATION = "|".join(
+    re.escape(fragment)
+    for fragment in sorted(
+        EXCEPTION_NAME_FRAGMENTS, key=lambda item: (-len(item), item)
+    )
+)
+_AUTH_SCHEME_SENSITIVE_TOKEN = re.compile(
+    rf"(?i)(?<![a-z0-9_-])(?:basic|bearer)[ \t]+"
+    rf"\S*(?:{_ASSIGNMENT_KEY_ALTERNATION})\S*"
+)
+_SENSITIVE_ASSIGNMENT = re.compile(
+    r"(?i)(?P<label>(?:"
+    + _ASSIGNMENT_KEY_ALTERNATION
+    + r""")[a-z0-9_-]*["']?\s*)[=:]\s*(?!none\b)(?![\[\(]|\{[ \t]*["'])"""
+    + r"""(?:(?:[bBrRuUfF]{1,2})?"(?:\\.|[^"\\])*"|(?:[bBrRuUfF]{1,2})?'(?:\\.|[^'\\])*'|[^\s,;}\]\)]+)"""
+)
+# Container-valued assignments (``password=[...]``, ``token=(...)``) need a
+# balanced scan rather than a fixed regex: quoted values may contain closing
+# delimiters and substituted values may nest.  ``headers={'X-Api-Key': ...}``
+# stays exempt so the inner-key assignment pass can preserve non-sensitive
+# sibling entries; a quoted mapping wrapper without an inner sensitive
+# assignment is masked as a whole instead of leaking its values.
+_SENSITIVE_ASSIGNMENT_PREFIX = re.compile(
+    r"(?i)(?P<label>(?:"
+    + _ASSIGNMENT_KEY_ALTERNATION
+    + r""")[a-z0-9_-]*["']?\s*)[=:]\s*"""
+)
+_NONE_ASSIGNMENT_VALUE = re.compile(r"none\b", re.IGNORECASE)
+_QUOTED_MAPPING_WRAPPER = re.compile(r"\{[ \t]*[\"']")
+_CONTAINER_CLOSERS = {"[": "]", "(": ")", "{": "}"}
+_CONTAINER_OPENERS = frozenset(_CONTAINER_CLOSERS)
+_CONTAINER_CLOSERS_SET = frozenset(_CONTAINER_CLOSERS.values())
+_QUOTE_CHARS = frozenset("\"'")
+
+# Package-authored static diagnostics registered at import time.  The settings
+# boundary's exact allowlist is the authority for these texts; without this
+# registry the exception constructor's URL heuristic would rewrite fixed
+# documentation URLs (for example ``https://.``) before that allowlist can see
+# them.  Only exact built-in strings may be registered.
+_TRUSTED_STATIC_MESSAGES: set[str] = set()
+
+
+def _register_trusted_static_messages(messages: Iterable[str]) -> None:
+    """Register fixed package diagnostics that may cross redaction intact."""
+    for message in messages:
+        if type(message) is str:
+            _TRUSTED_STATIC_MESSAGES.add(message)
+
 
 def _contains_sensitive_fragment(value: str) -> bool:
     """Match secret aliases across the common underscore/hyphen spellings."""
     normalized = value.lower().replace("-", "_")
     return any(
-        fragment.replace("-", "_") in normalized
-        for fragment in EXCEPTION_NAME_FRAGMENTS
+        fragment in normalized for fragment in _EXCEPTION_NAME_FRAGMENTS_NORMALIZED
+    )
+
+
+def _fold_prefilter_text(value: str) -> str:
+    """Case-fold text so ASCII regex literals match as a strict superset.
+
+    ``re.IGNORECASE`` matches a few non-ASCII characters against ASCII letters:
+    long s, Kelvin sign, dotted I, and dotless I.  ``str.casefold`` covers the
+    first three (after stripping the combining dot from dotted I); dotless I is
+    normalized to ASCII ``i``.  Superset matches only cost extra work — a
+    missed match would weaken redaction — so the prefilter never gates on the
+    unnormalized text.
+    """
+    folded = value.casefold()
+    if "\u0131" in folded:
+        folded = folded.replace("\u0131", "i")
+    if "\u0307" in folded:
+        folded = folded.replace("\u0307", "")
+    return folded
+
+
+def _has_sensitive_fragment_hint(folded: str) -> bool:
+    """Cheap necessary-condition check for any sensitive name fragment."""
+    normalized = folded.replace("-", "_") if "-" in folded else folded
+    return any(
+        fragment in normalized for fragment in _EXCEPTION_NAME_FRAGMENTS_NORMALIZED
     )
 
 
 def _is_sensitive_name(name: object) -> bool:
     """Heuristic: does this setting name suggest the value is secret?"""
     # Do not call methods on a caller-defined ``str`` subclass while deciding
-    # whether a field is sensitive.  Exact built-in strings are the only safe
-    # diagnostic labels.
+    # whether a field is sensitive.  Exact built-in strings (and exact bytes,
+    # decoded without invoking subclass hooks) are the only safe diagnostic
+    # labels.
+    if type(name) is bytes:
+        return _contains_sensitive_fragment(bytes.decode(name, "latin-1"))
     if type(name) is not str:
         return False
     return _contains_sensitive_fragment(name)
@@ -136,24 +257,63 @@ def _is_sensitive_name(name: object) -> bool:
 
 def _is_secret_value(value: object) -> bool:
     """Detect SecretStr / SecretBytes from pydantic without importing pydantic."""
-    return type(value).__name__ in {"SecretStr", "SecretBytes"}
+    try:
+        type_name = type(value).__name__
+    except BaseException:
+        # Untrusted metadata access must fail closed rather than escape the
+        # redaction boundary.
+        return True
+    if type(type_name) is not str:
+        # A hostile metaclass may return arbitrary metadata from ``__name__``.
+        # Do not compare it (which could dispatch hostile equality/hash hooks).
+        return True
+    return type_name == "SecretStr" or type_name == "SecretBytes"
+
+
+_PYDANTIC_SECRET_TYPES: tuple[type[object], ...] | None = None
+
+
+def _pydantic_secret_types() -> tuple[type[object], ...]:
+    """Resolve the exact pydantic wrapper classes lazily and fail closed."""
+    global _PYDANTIC_SECRET_TYPES
+    cached = _PYDANTIC_SECRET_TYPES
+    if cached is not None:
+        return cached
+    try:
+        from pydantic import SecretBytes, SecretStr
+    except Exception:
+        resolved: tuple[type[object], ...] = ()
+    else:
+        resolved = (SecretStr, SecretBytes)
+    _PYDANTIC_SECRET_TYPES = resolved
+    return resolved
 
 
 def _secret_text(value: object) -> str | bytes | None:
     """Read a pydantic secret only when its wrapper type is exact."""
     if not _is_secret_value(value):
         return None
-    getter = getattr(value, "get_secret_value", None)
-    if not callable(getter):
+    value_type = type(value)
+    if not any(value_type is secret_type for secret_type in _pydantic_secret_types()):
+        # A type-name lookalike can supply any ``get_secret_value`` result it
+        # likes.  Only the real wrapper classes are authoritative; impostors
+        # must fall through to container inspection or fail closed.
         return None
     try:
+        getter = getattr(value, "get_secret_value", None)
+        if not callable(getter):
+            return None
         raw = getter()
     except BaseException:
         # Secret wrappers are caller-controlled protocol objects. If their
-        # accessor is hostile (including a custom BaseException), fail closed
-        # and let the caller retain only the wrapper's redacted placeholder.
+        # attribute lookup or accessor is hostile (including a custom
+        # BaseException), fail closed and let the caller retain only the
+        # wrapper's redacted placeholder.
         return None
-    return raw if type(raw) in {str, bytes} else None
+    raw_type = type(raw)
+    if raw_type is str or raw_type is bytes:
+        return cast(str | bytes, raw)
+    return None
 
 
 def _secret_as_text(value: str | bytes) -> str:
@@ -167,19 +327,112 @@ def _looks_sensitive_text(value: object) -> bool:
     """Recognize transport/credential text without invoking custom repr code."""
     if type(value) is not str:
         return False
-    if _contains_sensitive_fragment(value):
-        return True
-    if _SENSITIVE_HEADER.match(value) or _AUTH_SCHEME.match(value):
-        return True
-    if _URI_PREFIX.match(value):
-        return True
-    if _SCHEMELESS_USERINFO.match(value.split("/", 1)[0]):
-        return True
+    folded = _fold_prefilter_text(value)
+    if (
+        _has_sensitive_fragment_hint(folded)
+        or "AKIA" in value
+        or "ASIA" in value
+        or "eyJ" in value
+        or "basic" in folded
+        or "bearer" in folded
+        or any(token in folded for token in _PREFILTER_HEADER_TOKENS)
+        or "://" in value
+        or (":" in value and "@" in value)
+    ):
+        if (
+            _contains_sensitive_fragment(value)
+            or _AWS_ACCESS_KEY_ID.search(value) is not None
+            or _JWT_TOKEN.search(value) is not None
+        ):
+            return True
+        if (
+            _SENSITIVE_HEADER.search(value)
+            or _AUTH_SCHEME.match(value)
+            or _AUTH_SCHEME_CREDENTIAL.search(value)
+        ):
+            return True
+        if _URI_PREFIX.search(value):
+            return True
+        if _SCHEMELESS_USERINFO.search(value):
+            return True
     try:
         parsed = urlsplit(value)
         return parsed.username is not None or parsed.password is not None
     except ValueError:
         return True
+
+
+def _quoted_end(text: str, start: int) -> int:
+    """Return the index after a quoted span, or the text end if unclosed."""
+    quote = text[start]
+    index = start + 1
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character == "\\":
+            index += 2
+            continue
+        if character == quote:
+            return index + 1
+        index += 1
+    return length
+
+
+def _container_end(text: str, start: int) -> int:
+    """Return the index after a balanced container, or the text end if unclosed."""
+    stack = [_CONTAINER_CLOSERS[text[start]]]
+    index = start + 1
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character in _QUOTE_CHARS:
+            index = _quoted_end(text, index)
+            continue
+        if character == "\\":
+            index += 2
+            continue
+        if character in _CONTAINER_OPENERS:
+            stack.append(_CONTAINER_CLOSERS[character])
+            index += 1
+            continue
+        if character in _CONTAINER_CLOSERS_SET and character == stack[-1]:
+            stack.pop()
+            if not stack:
+                return index + 1
+        index += 1
+    return length
+
+
+def _redact_container_assignments(text: str) -> str:
+    """Mask balanced container values assigned to sensitive field names."""
+    pieces: list[str] = []
+    copied_until = 0
+    for match in _SENSITIVE_ASSIGNMENT_PREFIX.finditer(text):
+        if match.start() < copied_until:
+            continue
+        value_start = match.end()
+        if (
+            value_start >= len(text)
+            or text[value_start] not in _CONTAINER_OPENERS
+            or _NONE_ASSIGNMENT_VALUE.match(text, value_start) is not None
+        ):
+            continue
+        end = _container_end(text, value_start)
+        if (
+            text[value_start] == "{"
+            and _QUOTED_MAPPING_WRAPPER.match(text, value_start) is not None
+            and _SENSITIVE_ASSIGNMENT.search(text, value_start + 1, end) is not None
+        ):
+            # Preserve the historical inner-key redaction shape for wrapper
+            # mappings; the fixed regex pass below masks their sensitive keys.
+            continue
+        pieces.append(text[copied_until : match.start()])
+        pieces.append(f"{match.group('label')}={_REDACTED}")
+        copied_until = end
+    if not pieces:
+        return text
+    pieces.append(text[copied_until:])
+    return "".join(pieces)
 
 
 def _redact_message(
@@ -206,48 +459,46 @@ def _redact_message(
     def collect(
         value: object,
         name: object,
-        seen: set[int],
+        seen: dict[int, bool],
         depth: int,
         force: bool,
     ) -> None:
         nonlocal inspection_failed
-        del name
         # ``force`` requests value replacement for a boundary that has already
         # classified its input as untrusted. Other exception classes retain
         # useful static messages while heuristic transport/credential leaves are
-        # still redacted.
+        # still redacted. A mapping value under a sensitive field name is such
+        # a credential leaf even when the opaque text itself is not heuristic.
+        if name is not None and _is_sensitive_name(name):
+            force = True
         if depth > 16:
             inspection_failed = True
             return
-        if id(value) in seen:
-            return
-        if value is None or type(value) in {bool, int, float}:
-            return
-        if isinstance(value, str) and type(value) is not str:
-            try:
-                text = str.__str__(value)
-            except BaseException:
-                inspection_failed = True
+        value_id = id(value)
+        if value_id in seen:
+            if seen[value_id] or not force:
                 return
-            if text:
-                sensitive_values.add(text)
+            seen[value_id] = True
+        value_type = type(value)
+        if (
+            value is None
+            or value_type is bool
+            or value_type is int
+            or value_type is float
+        ):
             return
-        if isinstance(value, bytes) and type(value) is not bytes:
+        # Use the actual class MRO instead of ``isinstance``: an untrusted
+        # object can define a ``__class__`` property, which ``isinstance``
+        # consults, and a property that raises would escape this redaction
+        # boundary instead of failing closed.
+        if value_type is str:
+            exact_text = cast(str, value)
+            if force or _looks_sensitive_text(exact_text):
+                sensitive_values.add(exact_text)
+            return
+        if value_type is bytes:
             try:
-                text = bytes.decode(value, "utf-8")
-            except BaseException:
-                inspection_failed = True
-                return
-            if text:
-                sensitive_values.add(text)
-            return
-        if type(value) is str:
-            if force or _looks_sensitive_text(value):
-                sensitive_values.add(value)
-            return
-        if type(value) is bytes:
-            try:
-                text = value.decode("utf-8")
+                text = cast(bytes, value).decode("utf-8")
             except UnicodeDecodeError:
                 # An undecodable value cannot be compared against the message;
                 # retaining the original would expose opaque binary material.
@@ -256,18 +507,36 @@ def _redact_message(
             if force or _looks_sensitive_text(text):
                 sensitive_values.add(text)
             return
+        if issubclass(value_type, str):
+            try:
+                text = str.__str__(cast(str, value))
+            except BaseException:
+                inspection_failed = True
+                return
+            if text:
+                sensitive_values.add(text)
+            return
+        if issubclass(value_type, bytes):
+            try:
+                text = bytes.decode(cast(bytes, value), "utf-8")
+            except BaseException:
+                inspection_failed = True
+                return
+            if text:
+                sensitive_values.add(text)
+            return
         secret = _secret_text(value)
         if secret is not None:
             sensitive_values.add(_secret_as_text(secret))
             return
-        if isinstance(value, dict):
+        if issubclass(value_type, dict):
             mapping = cast(dict[object, object], value)
-            seen.add(id(value))
+            seen[value_id] = seen.get(value_id, False) or force
             try:
                 # Base descriptors bypass hostile subclass protocol overrides.
                 entries = tuple(
                     mapping.items()
-                    if type(value) is dict
+                    if value_type is dict
                     else dict.items(cast(dict[object, object], value))
                 )
             except BaseException:
@@ -284,12 +553,12 @@ def _redact_message(
                     collect(key, None, seen, depth + 1, force)
                 collect(item, key, seen, depth + 1, force)
             return
-        if isinstance(value, list):
-            seen.add(id(value))
+        if issubclass(value_type, list):
+            seen[value_id] = seen.get(value_id, False) or force
             try:
                 list_entries: list[object] = list(
                     cast(list[object], value)
-                    if type(value) is list
+                    if value_type is list
                     else list.__iter__(cast(list[object], value))
                 )
             except BaseException:
@@ -298,12 +567,12 @@ def _redact_message(
             for item in list_entries:
                 collect(item, None, seen, depth + 1, force)
             return
-        if isinstance(value, tuple):
-            seen.add(id(value))
+        if issubclass(value_type, tuple):
+            seen[value_id] = seen.get(value_id, False) or force
             try:
                 tuple_entries: tuple[object, ...] = tuple(
                     cast(tuple[object, ...], value)
-                    if type(value) is tuple
+                    if value_type is tuple
                     else tuple.__iter__(cast(tuple[object, ...], value))
                 )
             except BaseException:
@@ -312,12 +581,14 @@ def _redact_message(
             for item in tuple_entries:
                 collect(item, None, seen, depth + 1, force)
             return
-        if isinstance(value, set):
-            seen.add(id(value))
+        if issubclass(value_type, set):
+            seen[value_id] = seen.get(value_id, False) or force
             try:
-                set_entries: set[object] = set(
+                # Copying into a tuple preserves the already-stored hashes and
+                # never re-invokes hostile element ``__hash__``/``__eq__`` hooks.
+                set_entries: tuple[object, ...] = tuple(
                     cast(set[object], value)
-                    if type(value) is set
+                    if value_type is set
                     else set.__iter__(cast(set[object], value))
                 )
             except BaseException:
@@ -326,12 +597,12 @@ def _redact_message(
             for item in set_entries:
                 collect(item, None, seen, depth + 1, force)
             return
-        if isinstance(value, frozenset):
-            seen.add(id(value))
+        if issubclass(value_type, frozenset):
+            seen[value_id] = seen.get(value_id, False) or force
             try:
-                frozenset_entries: frozenset[object] = frozenset(
+                frozenset_entries: tuple[object, ...] = tuple(
                     cast(frozenset[object], value)
-                    if type(value) is frozenset
+                    if value_type is frozenset
                     else frozenset.__iter__(cast(frozenset[object], value))
                 )
             except BaseException:
@@ -344,7 +615,7 @@ def _redact_message(
         # may carry a value we cannot safely discover, so fail closed below.
         inspection_failed = True
 
-    collect(setting_value, None, set(), 0, force_setting_value)
+    collect(setting_value, None, {}, 0, force_setting_value)
     if inspection_failed:
         # A partially traversed graph is not a safe basis for preserving a
         # caller-supplied diagnostic.  The copied public setting value is also
@@ -370,6 +641,30 @@ def _redact_message(
         else:
             safe_message = safe_message.replace(value, _REDACTED)
 
+    folded = _fold_prefilter_text(safe_message)
+    has_assignment_fragment = _has_sensitive_fragment_hint(folded)
+    has_assignment = has_assignment_fragment and (
+        "=" in safe_message or ":" in safe_message
+    )
+    has_auth_scheme = "basic" in folded or "bearer" in folded
+    has_header_token = any(token in folded for token in _PREFILTER_HEADER_TOKENS)
+    has_uri_scheme = "://" in safe_message
+    has_userinfo = ":" in safe_message and "@" in safe_message
+    has_cloud_key = "AKIA" in safe_message or "ASIA" in safe_message
+    has_jwt = "eyJ" in safe_message
+    if not (
+        has_assignment
+        or has_auth_scheme
+        or has_header_token
+        or has_uri_scheme
+        or has_userinfo
+        or has_cloud_key
+        or has_jwt
+    ):
+        # None of the message-level redaction patterns can match: each one
+        # requires at least one of the literal preconditions checked above.
+        return safe_message
+
     # A caller can interpolate a URI/header into a message without also passing
     # it as ``setting_value``. Replace the complete transport token, while
     # leaving safe scheme-only documentation such as ``mongodb://`` intact.
@@ -382,11 +677,8 @@ def _redact_message(
     # internal whitespace in the password class would mask ordinary
     # ``name: value @mention`` prose. This is a documented contract boundary,
     # not an oversight.
-    safe_message = re.sub(
-        r"(?i)\b[a-z][a-z0-9+.-]*://[^\s'\"),]+",
-        _REDACTED,
-        safe_message,
-    )
+    if has_uri_scheme:
+        safe_message = _URI_IN_MESSAGE.sub(_REDACTED, safe_message)
     # ``urlsplit`` cannot recover userinfo without a ``scheme://`` prefix, so a
     # schemeless ``user:pw@host`` (or empty-username ``:pw@host``) that exists
     # only in the message text needs its own fallback.  The lookbehind keeps
@@ -395,25 +687,30 @@ def _redact_message(
     # X1-1 boundary decision: the raw-space password form
     # ``user:hu nter2@host`` deliberately misses here too (the password class
     # excludes whitespace); see the RFC 3986 contract note above.
-    safe_message = re.sub(
-        r"(?<![\w/@.])[^/\s:@]*:[^/\s@]*@[^\s'\"),]*",
-        _REDACTED,
-        safe_message,
-    )
+    if has_userinfo:
+        safe_message = _SCHEMELESS_USERINFO_IN_MESSAGE.sub(_REDACTED, safe_message)
     # Bare ``Authorization``-scheme credentials (X5-2) carry no structural
-    # wrapper at all; the line-anchored scheme+token form is masked on its own.
-    safe_message = _AUTH_SCHEME_CREDENTIAL.sub(_REDACTED, safe_message)
-    safe_message = _SENSITIVE_HEADER_LINE.sub("<redacted-header>:", safe_message)
-    safe_message = re.sub(
-        r"(?i)(?:password|pass|pwd|private[_-]?key|secret|token|credential|"
-        r"authorization|api[_-]?key)"
-        r"\s*[=:]\s*(?!none\b)[^\s,;]+",
-        lambda match: (
-            match.group(0).split("=", 1)[0].split(":", 1)[0] + "=" + _REDACTED
-        ),
-        safe_message,
-    )
-    if _SENSITIVE_HEADER.search(safe_message):
+    # wrapper at all; both the credential-shaped scheme+token form and a token
+    # carrying a known credential fragment are masked anywhere in the message.
+    if has_auth_scheme:
+        safe_message = _AUTH_SCHEME_CREDENTIAL.sub(_REDACTED, safe_message)
+        safe_message = _AUTH_SCHEME_SENSITIVE_TOKEN.sub(_REDACTED, safe_message)
+    # Bare cloud access-key ids and JWT tokens are credential-shaped even when
+    # no key=value/header/URL wrapper is present.
+    if has_cloud_key:
+        safe_message = _AWS_ACCESS_KEY_ID.sub(_REDACTED, safe_message)
+    if has_jwt:
+        safe_message = _JWT_TOKEN.sub(_REDACTED, safe_message)
+    if has_header_token:
+        safe_message = _SENSITIVE_HEADER_LINE.sub("<redacted-header>:", safe_message)
+    if has_assignment and any(opener in safe_message for opener in "[({"):
+        safe_message = _redact_container_assignments(safe_message)
+    if has_assignment:
+        safe_message = _SENSITIVE_ASSIGNMENT.sub(
+            lambda match: f"{match.group('label')}={_REDACTED}",
+            safe_message,
+        )
+    if has_header_token and _SENSITIVE_HEADER.search(safe_message):
         safe_message = _SENSITIVE_HEADER.sub("<redacted-header>:", safe_message)
     return safe_message
 
@@ -441,9 +738,232 @@ def _safe_mapping_key(key: object) -> object:
     """Retain only ordinary configuration labels as nested mapping keys."""
     if type(key) is str:
         return key if _SAFE_SETTING_NAME.fullmatch(key) else _REDACTED
-    if type(key) in {bool, int, float, type(None)}:
+    key_type = type(key)
+    if (
+        key_type is bool
+        or key_type is int
+        or key_type is float
+        or key_type is type(None)
+    ):
         return key
     return _REDACTED
+
+
+def _taint_scalar_text(
+    text: str,
+    tainted_text: set[str],
+    tainted_bytes: set[bytes],
+) -> None:
+    if not text:
+        return
+    tainted_text.add(text)
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return
+    if encoded:
+        tainted_bytes.add(encoded)
+
+
+def _taint_scalar_bytes(
+    raw: bytes,
+    tainted_text: set[str],
+    tainted_bytes: set[bytes],
+) -> None:
+    if not raw:
+        return
+    tainted_bytes.add(raw)
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    if decoded:
+        tainted_text.add(decoded)
+
+
+def _taint_sensitive_graph(
+    value: object,
+    tainted_ids: set[int],
+    tainted_text: set[str],
+    tainted_bytes: set[bytes],
+    depth: int,
+) -> None:
+    """Record every alias inside a value that sits under a sensitive name."""
+    if depth > 16:
+        return
+    value_type = type(value)
+    if value is None or value_type is bool or value_type is int or value_type is float:
+        return
+    if issubclass(value_type, str):
+        try:
+            text = (
+                cast(str, value) if value_type is str else str.__str__(cast(str, value))
+            )
+        except BaseException:
+            return
+        if type(text) is str:
+            _taint_scalar_text(text, tainted_text, tainted_bytes)
+        return
+    if issubclass(value_type, bytes):
+        try:
+            raw = (
+                cast(bytes, value)
+                if value_type is bytes
+                else bytes.__bytes__(cast(bytes, value))
+            )
+        except BaseException:
+            return
+        if type(raw) is bytes:
+            _taint_scalar_bytes(raw, tainted_text, tainted_bytes)
+        return
+    if issubclass(value_type, bytearray):
+        try:
+            if value_type is bytearray:
+                raw_bytes = bytes(cast(bytearray, value))
+            else:
+                segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
+                raw_bytes = bytes(segment) if type(segment) is bytearray else None
+        except BaseException:
+            raw_bytes = None
+        if type(raw_bytes) is bytes:
+            _taint_scalar_bytes(raw_bytes, tainted_text, tainted_bytes)
+        return
+    secret = _secret_text(value)
+    if secret is not None:
+        if type(secret) is bytes:
+            _taint_scalar_bytes(secret, tainted_text, tainted_bytes)
+        elif type(secret) is str:
+            _taint_scalar_text(secret, tainted_text, tainted_bytes)
+        return
+    if (
+        value_type is not dict
+        and value_type is not list
+        and value_type is not tuple
+        and value_type is not set
+        and value_type is not frozenset
+    ):
+        return
+    value_id = id(value)
+    if value_id in tainted_ids:
+        return
+    tainted_ids.add(value_id)
+    if value_type is dict:
+        for item in dict.values(cast(dict[object, object], value)):
+            _taint_sensitive_graph(
+                item, tainted_ids, tainted_text, tainted_bytes, depth + 1
+            )
+    elif value_type is list:
+        for item in cast(list[object], value):
+            _taint_sensitive_graph(
+                item, tainted_ids, tainted_text, tainted_bytes, depth + 1
+            )
+    elif value_type is tuple:
+        for item in cast(tuple[object, ...], value):
+            _taint_sensitive_graph(
+                item, tainted_ids, tainted_text, tainted_bytes, depth + 1
+            )
+    elif value_type is set:
+        for item in cast(set[object], value):
+            _taint_sensitive_graph(
+                item, tainted_ids, tainted_text, tainted_bytes, depth + 1
+            )
+    else:
+        for item in cast(frozenset[object], value):
+            _taint_sensitive_graph(
+                item, tainted_ids, tainted_text, tainted_bytes, depth + 1
+            )
+
+
+def _collect_tainted_aliases(
+    value: object,
+    setting_name: object,
+    seen: set[int],
+    tainted_ids: set[int],
+    tainted_text: set[str],
+    tainted_bytes: set[bytes],
+    depth: int,
+) -> None:
+    """Locate values reachable through sensitive field names before copying."""
+    if depth > 16:
+        return
+    if setting_name is not None and _is_sensitive_name(setting_name):
+        _taint_sensitive_graph(value, tainted_ids, tainted_text, tainted_bytes, depth)
+        return
+    value_type = type(value)
+    if value is None or value_type is bool or value_type is int or value_type is float:
+        return
+    if value_type is str or value_type is bytes:
+        return
+    if _is_secret_value(value):
+        _taint_sensitive_graph(value, tainted_ids, tainted_text, tainted_bytes, depth)
+        return
+    if (
+        value_type is not dict
+        and value_type is not list
+        and value_type is not tuple
+        and value_type is not set
+        and value_type is not frozenset
+    ):
+        return
+    value_id = id(value)
+    if value_id in seen:
+        return
+    seen.add(value_id)
+    if value_type is dict:
+        for key, item in dict.items(cast(dict[object, object], value)):
+            _collect_tainted_aliases(
+                item,
+                key,
+                seen,
+                tainted_ids,
+                tainted_text,
+                tainted_bytes,
+                depth + 1,
+            )
+    elif value_type is list:
+        for item in cast(list[object], value):
+            _collect_tainted_aliases(
+                item,
+                setting_name,
+                seen,
+                tainted_ids,
+                tainted_text,
+                tainted_bytes,
+                depth + 1,
+            )
+    elif value_type is tuple:
+        for item in cast(tuple[object, ...], value):
+            _collect_tainted_aliases(
+                item,
+                setting_name,
+                seen,
+                tainted_ids,
+                tainted_text,
+                tainted_bytes,
+                depth + 1,
+            )
+    elif value_type is set:
+        for item in cast(set[object], value):
+            _collect_tainted_aliases(
+                item,
+                setting_name,
+                seen,
+                tainted_ids,
+                tainted_text,
+                tainted_bytes,
+                depth + 1,
+            )
+    else:
+        for item in cast(frozenset[object], value):
+            _collect_tainted_aliases(
+                item,
+                setting_name,
+                seen,
+                tainted_ids,
+                tainted_text,
+                tainted_bytes,
+                depth + 1,
+            )
 
 
 def _redact_setting_value(
@@ -452,6 +972,9 @@ def _redact_setting_value(
     *,
     _seen: set[int] | None = None,
     _depth: int = 0,
+    _tainted_ids: set[int] | None = None,
+    _tainted_text: set[str] | None = None,
+    _tainted_bytes: set[bytes] | None = None,
 ) -> object:
     """Copy nested configuration containers without secret or transport leaves.
 
@@ -463,20 +986,28 @@ def _redact_setting_value(
         return _REDACTED
     # A hostile key subclass can override ``lower`` or other protocol methods.
     # Treat values under such keys as sensitive instead of attempting to inspect
-    # the key or retaining an opaque value beneath a redacted key.
-    if setting_name is not None and type(setting_name) not in {
-        str,
-        bool,
-        int,
-        float,
-        bytes,
-        type(None),
-    }:
-        return _REDACTED
+    # the key or retaining an opaque value beneath a redacted key.  Identity
+    # comparisons avoid dispatching a hostile metaclass ``__hash__``/``__eq__``.
+    if setting_name is not None:
+        setting_name_type = type(setting_name)
+        if (
+            setting_name_type is not str
+            and setting_name_type is not bool
+            and setting_name_type is not int
+            and setting_name_type is not float
+            and setting_name_type is not bytes
+            and setting_name_type is not type(None)
+        ):
+            return _REDACTED
     if value is None:
         # Preserve the historical contract for omitted secret fields. URI/URL
         # fields can legitimately be omitted and therefore retain ``None``.
-        lowered_name = setting_name.lower() if type(setting_name) is str else ""
+        if type(setting_name) is str:
+            lowered_name = setting_name.lower()
+        elif type(setting_name) is bytes:
+            lowered_name = bytes.decode(setting_name, "latin-1").lower()
+        else:
+            lowered_name = ""
         if _is_sensitive_name(setting_name) and not any(
             fragment in lowered_name for fragment in ("uri", "url")
         ):
@@ -485,8 +1016,12 @@ def _redact_setting_value(
     if _is_sensitive_name(setting_name) or _is_secret_value(value):
         return _REDACTED
     if type(value) is str:
+        if _tainted_text is not None and value in _tainted_text:
+            return _REDACTED
         return _REDACTED if _looks_sensitive_text(value) else value
     if type(value) is bytes:
+        if _tainted_bytes is not None and value in _tainted_bytes:
+            return _REDACTED
         try:
             decoded = value.decode("utf-8")
         except UnicodeDecodeError:
@@ -497,8 +1032,21 @@ def _redact_setting_value(
 
     if _seen is None:
         _seen = set()
+    if _tainted_ids is None:
+        _tainted_ids = set()
+        _tainted_text = set()
+        _tainted_bytes = set()
+        _collect_tainted_aliases(
+            value,
+            setting_name,
+            set(),
+            _tainted_ids,
+            _tainted_text,
+            _tainted_bytes,
+            _depth,
+        )
     value_id = id(value)
-    if value_id in _seen:
+    if value_id in _tainted_ids or value_id in _seen:
         return _REDACTED
     if type(value) is dict:
         mapping = cast(dict[object, object], value)
@@ -514,35 +1062,74 @@ def _redact_setting_value(
                 redacted[safe_key] = _REDACTED
             else:
                 redacted[safe_key] = _redact_setting_value(
-                    item, key, _seen=_seen, _depth=_depth + 1
+                    item,
+                    key,
+                    _seen=_seen,
+                    _depth=_depth + 1,
+                    _tainted_ids=_tainted_ids,
+                    _tainted_text=_tainted_text,
+                    _tainted_bytes=_tainted_bytes,
                 )
         return redacted
     if type(value) is list:
         _seen.add(value_id)
         return [
-            _redact_setting_value(item, setting_name, _seen=_seen, _depth=_depth + 1)
+            _redact_setting_value(
+                item,
+                setting_name,
+                _seen=_seen,
+                _depth=_depth + 1,
+                _tainted_ids=_tainted_ids,
+                _tainted_text=_tainted_text,
+                _tainted_bytes=_tainted_bytes,
+            )
             for item in cast(list[object], value)
         ]
     if type(value) is tuple:
         _seen.add(value_id)
         return tuple(
-            _redact_setting_value(item, setting_name, _seen=_seen, _depth=_depth + 1)
+            _redact_setting_value(
+                item,
+                setting_name,
+                _seen=_seen,
+                _depth=_depth + 1,
+                _tainted_ids=_tainted_ids,
+                _tainted_text=_tainted_text,
+                _tainted_bytes=_tainted_bytes,
+            )
             for item in cast(tuple[object, ...], value)
         )
     if type(value) is set:
         _seen.add(value_id)
         return {
-            _redact_setting_value(item, setting_name, _seen=_seen, _depth=_depth + 1)
+            _redact_setting_value(
+                item,
+                setting_name,
+                _seen=_seen,
+                _depth=_depth + 1,
+                _tainted_ids=_tainted_ids,
+                _tainted_text=_tainted_text,
+                _tainted_bytes=_tainted_bytes,
+            )
             for item in cast(set[object], value)
         }
     if type(value) is frozenset:
         _seen.add(value_id)
         return frozenset(
-            _redact_setting_value(item, setting_name, _seen=_seen, _depth=_depth + 1)
+            _redact_setting_value(
+                item,
+                setting_name,
+                _seen=_seen,
+                _depth=_depth + 1,
+                _tainted_ids=_tainted_ids,
+                _tainted_text=_tainted_text,
+                _tainted_bytes=_tainted_bytes,
+            )
             for item in cast(frozenset[object], value)
         )
     # Primitive non-secret values remain useful in configuration diagnostics.
-    if type(value) in {bool, int, float}:
+    value_type = type(value)
+    if value_type is bool or value_type is int or value_type is float:
         return value
     # Do not retain arbitrary plugin objects: their repr/attributes may contain
     # credentials and they are not needed after validation has failed.
@@ -572,9 +1159,13 @@ class BackendOperationTimeout(BackendError):
             if type(operation) is str and not _looks_sensitive_text(operation)
             else "backend-operation"
         )
+        timeout_type = type(timeout)
+        safe_timeout: float | int | None = (
+            timeout if timeout_type is int or timeout_type is float else None
+        )
         super().__init__(f"Backend operation timed out: {safe_operation}.")
         self.operation = safe_operation
-        self.timeout = timeout
+        self.timeout = safe_timeout
 
 
 class BackendConnectionError(BackendError):
@@ -726,11 +1317,13 @@ class SerializationError(BackendError):
         serializer: str | None = None,
     ) -> None:
         safe_data = _redact_setting_value(data, "data")
+        data_type = type(data)
+        string_like_data = issubclass(data_type, (str, bytes))
         safe_message = _redact_message(
             message,
             data,
             force_setting_value=(
-                isinstance(data, (str, bytes)) and type(data) not in {str, bytes}
+                string_like_data and data_type is not str and data_type is not bytes
             ),
         )
         safe_message = _redact_message(
@@ -779,18 +1372,25 @@ class ConfigurationError(BackendError):
         if secret is None and _is_sensitive_name(setting_name):
             if type(setting_value) is str or type(setting_value) is bytes:
                 secret = setting_value
-        safe_message = _redact_message(
-            message,
-            setting_value,
-            # Configuration diagnostics are a terminal boundary: an opaque
-            # value may be a credential even when its label is innocuous.
-            force_setting_value=setting_value is not None
-            or (
-                setting_name is not None
-                and (safe_name is None or _is_sensitive_name(setting_name))
-            ),
+        trusted_static_message = (
+            type(message) is str and message in _TRUSTED_STATIC_MESSAGES
         )
-        if secret is not None:
+        if trusted_static_message:
+            assert type(message) is str
+            safe_message = message
+        else:
+            safe_message = _redact_message(
+                message,
+                setting_value,
+                # Configuration diagnostics are a terminal boundary: an opaque
+                # value may be a credential even when its label is innocuous.
+                force_setting_value=setting_value is not None
+                or (
+                    setting_name is not None
+                    and (safe_name is None or _is_sensitive_name(setting_name))
+                ),
+            )
+        if not trusted_static_message and secret is not None:
             # An empty needle would interleave the mask between every character
             # of the message; a whitespace-only needle would swap every space
             # for the mask. Neither carries secret material, so skip both.

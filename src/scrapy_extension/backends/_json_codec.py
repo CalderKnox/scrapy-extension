@@ -1,4 +1,4 @@
-"""The escaped recursive JSON codec for queue/storage payloads.
+r"""The escaped recursive JSON codec for queue/storage payloads.
 
 P3-2 (R144): this codec is a cohesive seam of ``backends/base.py`` — the
 bytes/datetime/date markers, the escaped-dict collision guards, the
@@ -26,8 +26,8 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from pathlib import Path
-from typing import NoReturn, Protocol, cast
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from typing import Any, NoReturn, Protocol, cast
 
 from pydantic import SecretStr
 
@@ -44,6 +44,134 @@ _CODEC_DICT = "dict"
 _CODEC_DATETIME = "datetime"
 _CODEC_DATE = "date"
 
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+_MISSING = object()
+
+
+def _safe_type_name(obj_type: type) -> str:
+    """Read a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(obj_type, type(obj_type))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _raw_bytes(value: object) -> bytes:
+    """Copy bytes/bytearray content without invoking subclass protocol hooks."""
+    value_type = type(value)
+    if value_type is bytes:
+        return cast(bytes, value)
+    if value_type is bytearray:
+        return bytes(cast(bytearray, value))
+    if issubclass(value_type, bytes):
+        return bytes.__bytes__(cast(bytes, value))
+    if issubclass(value_type, bytearray):
+        # Base slicing returns an exact bytearray, bypassing hostile
+        # ``__getitem__``/``__bytes__``/``__iter__`` overrides.
+        segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
+        if type(segment) is bytearray:
+            return bytes(segment)
+    raise TypeError("Unsupported bytes value")
+
+
+def _datetime_text(value: object) -> str | None:
+    try:
+        text = datetime.isoformat(cast(datetime, value))
+    except BaseException:
+        return None
+    return text if type(text) is str else None
+
+
+def _date_text(value: object) -> str | None:
+    try:
+        text = date.isoformat(cast(date, value))
+    except BaseException:
+        return None
+    return text if type(text) is str else None
+
+
+def _enum_value(value: object) -> object:
+    try:
+        return object.__getattribute__(value, "_value_")
+    except BaseException:
+        return _MISSING
+
+
+def _uuid_text(value: object) -> str | None:
+    descriptor = uuid.UUID.__dict__.get("int")
+    if descriptor is None:
+        try:
+            candidate = uuid.UUID.__str__(cast(uuid.UUID, value))
+        except BaseException:
+            return None
+        return candidate if type(candidate) is str else None
+    try:
+        raw_int = descriptor.__get__(value, uuid.UUID)
+    except BaseException:
+        return None
+    if type(raw_int) is not int or not 0 <= raw_int < 1 << 128:
+        return None
+    hex_value = f"{raw_int:032x}"
+    return (
+        f"{hex_value[:8]}-{hex_value[8:12]}-{hex_value[12:16]}-"
+        f"{hex_value[16:20]}-{hex_value[20:]}"
+    )
+
+
+def _path_text(value: object) -> str | None:
+    obj_type = type(value)
+    cached = PurePath.__dict__.get("_str")
+    if cached is not None:
+        try:
+            text_value = cached.__get__(value, PurePath)
+        except BaseException:
+            text_value = None
+        if type(text_value) is str:
+            return text_value
+    try:
+        drv = PurePath.__dict__["_drv"].__get__(value, PurePath)
+        root = PurePath.__dict__["_root"].__get__(value, PurePath)
+        parts = PurePath.__dict__["_parts"].__get__(value, PurePath)
+    except BaseException:
+        drv = root = parts = None
+    if (
+        type(drv) is str
+        and type(root) is str
+        and type(parts) is list
+        and all(type(part) is str for part in parts)
+    ):
+        try:
+            is_windows = issubclass(obj_type, PureWindowsPath)
+        except BaseException:
+            is_windows = False
+        base_type = PureWindowsPath if is_windows else PurePosixPath
+        try:
+            formatter = getattr(base_type, "_format_parsed_parts")
+            computed = formatter(drv, root, parts)
+        except BaseException:
+            computed = None
+        if type(computed) is str:
+            return computed
+    try:
+        computed = PurePath.__str__(cast(PurePath, value))
+    except BaseException:
+        return None
+    return computed if type(computed) is str else None
+
+
+def _raise_unsupported_json_type(obj_type: type) -> NoReturn:
+    type_name = _safe_type_name(obj_type)
+    raise TypeError(
+        f"Object of type {type_name} is not JSON serializable. "
+        f"Pre-serialize {type_name} instances before pushing to the queue, "
+        f"or extend scrapy_extension.backends.base._json_default."
+    )
+
+
+def _raise_non_string_key(type_name: str) -> NoReturn:
+    raise TypeError(f"JSON object keys must be strings, got {type_name}")
+
 
 class _SecretWrapperSerializationRejected(Exception):
     """Internal signal whose fields contain only a non-sensitive wrapper name."""
@@ -59,6 +187,37 @@ def _raise_terminal_secret_serialization_error(wrapper_name: str) -> NoReturn:
         f"{wrapper_name} values cannot be JSON serialized; explicitly encrypt or "
         "unwrap only after accepting persistence risk."
     ) from None
+
+
+def _raise_terminal_serialization_error(
+    error_type: type[BaseException], message: str
+) -> NoReturn:
+    """Raise a static codec failure after the payload-bearing frames unwind."""
+    raise error_type(message) from None
+
+
+def _raise_terminal_deserialize_error(
+    kind: str,
+    message: str,
+    *,
+    json_message: str,
+    pos: int,
+    lineno: int,
+    colno: int,
+) -> NoReturn:
+    """Raise a payload-free deserialization error at a clean boundary."""
+    if kind == "decode":
+        error = json.JSONDecodeError(json_message, "", 0)
+        error.args = (message,)
+        error.pos = pos
+        error.lineno = lineno
+        error.colno = colno
+        raise error from None
+    if kind == "unicode":
+        raise UnicodeDecodeError(
+            "utf-8", b"\x00", 0, 1, "invalid UTF-8 input"
+        ) from None
+    raise ValueError(message) from None
 
 
 def _json_default(obj: object) -> object:
@@ -91,44 +250,68 @@ def _json_default(obj: object) -> object:
     Raises:
         TypeError: If the object's type isn't handled.
     """
-    if isinstance(obj, datetime):
-        return {
-            _CODEC_TAG: _CODEC_DATETIME,
-            _CODEC_DATA: obj.isoformat(),
-        }
-    if isinstance(obj, date):
-        return {
-            _CODEC_TAG: _CODEC_DATE,
-            _CODEC_DATA: obj.isoformat(),
-        }
-    if isinstance(obj, (bytes, bytearray)):
+    obj_type = type(obj)
+    raw: Any = obj
+    if issubclass(obj_type, datetime):
+        text = _datetime_text(raw)
+        if text is not None:
+            return {
+                _CODEC_TAG: _CODEC_DATETIME,
+                _CODEC_DATA: text,
+            }
+        del obj, raw
+        _raise_unsupported_json_type(obj_type)
+    if issubclass(obj_type, date):
+        text = _date_text(raw)
+        if text is not None:
+            return {
+                _CODEC_TAG: _CODEC_DATE,
+                _CODEC_DATA: text,
+            }
+        del obj, raw
+        _raise_unsupported_json_type(obj_type)
+    if issubclass(obj_type, (bytes, bytearray)):
         return {
             _CODEC_TAG: _CODEC_BYTES,
-            _CODEC_DATA: base64.b64encode(bytes(obj)).decode("ascii"),
+            _CODEC_DATA: base64.b64encode(_raw_bytes(raw)).decode("ascii"),
         }
-    if isinstance(obj, Decimal):
-        if not obj.is_finite():
-            raise ValueError(f"Cannot serialize non-finite Decimal: {obj!r}")
-        return str(obj)
-    if isinstance(obj, uuid.UUID):
-        return str(obj)
-    if isinstance(obj, (set, frozenset)):
-        return list(obj)
-    if isinstance(obj, Enum):
-        return obj.value
-    if isinstance(obj, Path):
-        return str(obj)
-    type_name = type(obj).__name__
-    if type_name in {"SecretStr", "SecretBytes"}:
-        raise TypeError(
-            f"{type_name} values cannot be JSON serialized; explicitly encrypt or "
-            "unwrap only after accepting persistence risk."
+    if issubclass(obj_type, Decimal):
+        try:
+            finite = Decimal.is_finite(raw)
+            text_value = Decimal.__str__(raw)
+        except BaseException:
+            finite = None
+            text_value = None
+        if type(finite) is bool:
+            if not finite:
+                message = "Cannot serialize non-finite Decimal"
+                del obj, raw
+                raise ValueError(message)
+            if type(text_value) is str:
+                return text_value
+    if issubclass(obj_type, uuid.UUID):
+        text = _uuid_text(raw)
+        if text is not None:
+            return text
+    if issubclass(obj_type, (set, frozenset)):
+        iterator = (
+            set.__iter__(raw) if issubclass(obj_type, set) else frozenset.__iter__(raw)
         )
-    raise TypeError(
-        f"Object of type {type_name} is not JSON serializable. "
-        f"Pre-serialize {type_name} instances before pushing to the queue, "
-        f"or extend scrapy_extension.backends.base._json_default."
-    )
+        return list(iterator)
+    if issubclass(obj_type, Enum):
+        enum_value = _enum_value(raw)
+        if enum_value is not _MISSING:
+            return enum_value
+    if issubclass(obj_type, Path):
+        text = _path_text(raw)
+        if text is not None:
+            return text
+    type_name = _safe_type_name(obj_type)
+    if type_name == "SecretStr" or type_name == "SecretBytes":
+        del obj, raw
+        _raise_terminal_secret_serialization_error(type_name)
+    del obj, raw
+    _raise_unsupported_json_type(obj_type)
 
 
 def _decode_bytes_tag(obj: object) -> object:
@@ -144,8 +327,9 @@ def _decode_bytes_tag(obj: object) -> object:
     Returns:
         ``bytes`` for a tagged marker dict; the original dict otherwise.
     """
-    if isinstance(obj, dict) and len(obj) == 1:
-        value = obj.get(_BYTES_TAG)
+    raw: Any = obj
+    if issubclass(type(obj), dict) and len(raw) == 1:
+        value = dict.get(raw, _BYTES_TAG)
         if isinstance(value, str):
             try:
                 return base64.b64decode(value, validate=True)
@@ -159,7 +343,7 @@ def _decode_bytes_tag(obj: object) -> object:
     return obj
 
 
-def _looks_like_codec_marker(obj: dict[object, object]) -> bool:
+def _looks_like_codec_marker(obj: dict[str, object]) -> bool:
     """Whether a caller-owned dict would collide with a supported wire marker."""
     if len(obj) == 1 and isinstance(obj.get(_BYTES_TAG), str):
         return True
@@ -175,49 +359,182 @@ def _looks_like_codec_marker(obj: dict[object, object]) -> bool:
     )
 
 
-def _encode_json_value(obj: object) -> object:
-    """Recursively encode rich types (bytes/datetime/date), escaping marker-shaped dicts."""
-    type_name = type(obj).__name__
-    if type_name in {"SecretStr", "SecretBytes"}:
-        raise _SecretWrapperSerializationRejected(type_name)
-    if isinstance(obj, (bytes, bytearray)):
+def _encode_dict_key(key: object) -> str:
+    """Validate and normalize one non-exact-string mapping key."""
+    key_type = type(key)
+    key_type_name = _safe_type_name(key_type)
+    if key_type_name == "SecretStr" or key_type_name == "SecretBytes":
+        raise _SecretWrapperSerializationRejected(key_type_name)
+    if not issubclass(key_type, str):
+        del key
+        _raise_non_string_key(key_type_name)
+    return str.__str__(cast(str, key))
+
+
+def _encode_json_value(obj: object, _active: set[int] | None = None) -> object:
+    """Recursively encode rich types (bytes/datetime/date), escaping marker-shaped dicts.
+
+    Exact built-in JSON-native types take a fast path that avoids subclass
+    dispatch on every node; subclasses and rich types keep the historical slow
+    path (including hostile protocol handling and secret-wrapper rejection).
+    ``_active`` tracks the current container path so cyclic structures raise
+    the standard ``json.dumps`` ``ValueError`` instead of recursing until the
+    interpreter recursion limit, while shared (DAG) references remain valid.
+    """
+    obj_type = type(obj)
+    if obj_type is str:
+        return obj
+    if obj_type is int or obj_type is bool or obj is None:
+        return obj
+    if obj_type is float:
+        numeric_value = float.__float__(cast(float, obj))
+        if not math.isfinite(numeric_value):
+            raise ValueError("JSON numbers must be finite")
+        return numeric_value
+    if obj_type is bytes or obj_type is bytearray:
         return {
             _CODEC_TAG: _CODEC_BYTES,
-            _CODEC_DATA: base64.b64encode(bytes(obj)).decode("ascii"),
+            _CODEC_DATA: base64.b64encode(bytes(cast(bytes | bytearray, obj))).decode(
+                "ascii"
+            ),
         }
-    if isinstance(obj, datetime):
+    if obj_type is datetime:
+        text = _datetime_text(obj)
+        if text is None:
+            _raise_unsupported_json_type(obj_type)
         return {
             _CODEC_TAG: _CODEC_DATETIME,
-            _CODEC_DATA: obj.isoformat(),
+            _CODEC_DATA: text,
         }
-    if isinstance(obj, date):
+    if obj_type is date:
+        text = _date_text(obj)
+        if text is None:
+            _raise_unsupported_json_type(obj_type)
         return {
             _CODEC_TAG: _CODEC_DATE,
-            _CODEC_DATA: obj.isoformat(),
+            _CODEC_DATA: text,
         }
-    if isinstance(obj, dict):
-        for key in obj:
-            key_type_name = type(key).__name__
-            if key_type_name in {"SecretStr", "SecretBytes"}:
-                raise _SecretWrapperSerializationRejected(key_type_name)
-            if not isinstance(key, str):
-                raise TypeError(
-                    f"JSON object keys must be strings, got {key_type_name}"
+    if _active is None:
+        _active = set()
+    if obj_type is list or obj_type is tuple:
+        node_id = id(obj)
+        if node_id in _active:
+            raise ValueError("Circular reference detected")
+        _active.add(node_id)
+        try:
+            items: Any = obj
+            return [_encode_json_value(value, _active) for value in items]
+        finally:
+            _active.remove(node_id)
+    if obj_type is dict:
+        node_id = id(obj)
+        if node_id in _active:
+            raise ValueError("Circular reference detected")
+        _active.add(node_id)
+        try:
+            encoded: dict[str, object] = {}
+            for key, value in dict.items(cast(dict[object, object], obj)):
+                if type(key) is not str:
+                    key = _encode_dict_key(key)
+                encoded[key] = _encode_json_value(value, _active)
+            if len(encoded) <= 2 and _looks_like_codec_marker(encoded):
+                return {
+                    _CODEC_TAG: _CODEC_DICT,
+                    _CODEC_DATA: list(encoded.items()),
+                }
+            return encoded
+        finally:
+            _active.remove(node_id)
+    return _encode_json_value_slow(obj, _active)
+
+
+def _encode_json_value_slow(obj: object, _active: set[int]) -> object:
+    """Encode subclasses and rich types that need historical dispatch order."""
+    obj_type = type(obj)
+    raw: Any = obj
+    type_name = _safe_type_name(obj_type)
+    if type_name == "SecretStr" or type_name == "SecretBytes":
+        raise _SecretWrapperSerializationRejected(type_name)
+    if issubclass(obj_type, (bytes, bytearray)):
+        return {
+            _CODEC_TAG: _CODEC_BYTES,
+            _CODEC_DATA: base64.b64encode(_raw_bytes(raw)).decode("ascii"),
+        }
+    if issubclass(obj_type, datetime):
+        text = _datetime_text(raw)
+        if text is None:
+            del obj, raw
+            _raise_unsupported_json_type(obj_type)
+        return {
+            _CODEC_TAG: _CODEC_DATETIME,
+            _CODEC_DATA: text,
+        }
+    if issubclass(obj_type, date):
+        text = _date_text(raw)
+        if text is None:
+            del obj, raw
+            _raise_unsupported_json_type(obj_type)
+        return {
+            _CODEC_TAG: _CODEC_DATE,
+            _CODEC_DATA: text,
+        }
+    if issubclass(obj_type, dict):
+        node_id = id(obj)
+        if node_id in _active:
+            raise ValueError("Circular reference detected")
+        _active.add(node_id)
+        try:
+            encoded: dict[str, object] = {}
+            for key, value in dict.items(cast(dict[object, object], raw)):
+                if type(key) is not str:
+                    key = _encode_dict_key(key)
+                encoded[key] = _encode_json_value(value, _active)
+            if _looks_like_codec_marker(encoded):
+                return {
+                    _CODEC_TAG: _CODEC_DICT,
+                    _CODEC_DATA: list(encoded.items()),
+                }
+            return encoded
+        finally:
+            _active.remove(node_id)
+    if issubclass(obj_type, (list, tuple)):
+        node_id = id(obj)
+        if node_id in _active:
+            raise ValueError("Circular reference detected")
+        _active.add(node_id)
+        try:
+            items: Any = raw
+            return [
+                _encode_json_value(value, _active)
+                for value in (
+                    list.__iter__(items)
+                    if issubclass(obj_type, list)
+                    else tuple.__iter__(items)
                 )
-        encoded = {key: _encode_json_value(value) for key, value in obj.items()}
-        if _looks_like_codec_marker(encoded):
-            return {
-                _CODEC_TAG: _CODEC_DICT,
-                _CODEC_DATA: list(encoded.items()),
-            }
-        return encoded
-    if isinstance(obj, (list, tuple)):
-        return [_encode_json_value(value) for value in obj]
-    if isinstance(obj, float) and not math.isfinite(obj):
-        raise ValueError(f"JSON numbers must be finite, got {obj!r}")
-    if obj is None or isinstance(obj, (str, int, float, bool)):
-        return obj
-    return _encode_json_value(_json_default(obj))
+            ]
+        finally:
+            _active.remove(node_id)
+    if issubclass(obj_type, float):
+        numeric_value = float.__float__(raw)
+        if not math.isfinite(numeric_value):
+            raise ValueError("JSON numbers must be finite")
+        return numeric_value
+    if obj is None:
+        return None
+    if issubclass(obj_type, str):
+        return str.__str__(raw)
+    if issubclass(obj_type, bool):
+        return bool(raw)
+    if issubclass(obj_type, int):
+        return int.__int__(raw)
+    node_id = id(obj)
+    if node_id in _active:
+        raise ValueError("Circular reference detected")
+    _active.add(node_id)
+    try:
+        return _encode_json_value(_json_default(obj), _active)
+    finally:
+        _active.remove(node_id)
 
 
 def _decode_marker_dict(obj: dict[str, object]) -> object:
@@ -231,12 +548,14 @@ def _decode_marker_dict(obj: dict[str, object]) -> object:
     dict, matching the historical contract for corrupt-but-recoverable
     values.
     """
+    length = len(obj)
+    if length == 1:
+        return _decode_bytes_tag(obj)
+    if length != 2:
+        return obj
     data_value: object = obj.get(_CODEC_DATA)
-    if (
-        len(obj) == 2
-        and obj.get(_CODEC_TAG) == _CODEC_DICT
-        and isinstance(data_value, list)
-    ):
+    tag: object = obj.get(_CODEC_TAG)
+    if tag == _CODEC_DICT and isinstance(data_value, list):
         items: list[object] = data_value
         if all(
             isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
@@ -246,12 +565,11 @@ def _decode_marker_dict(obj: dict[str, object]) -> object:
             for item in items:
                 pair = cast("list[str]", item)
                 if pair[0] in decoded:
-                    raise ValueError(f"Duplicate escaped JSON object key: {pair[0]!r}")
+                    raise ValueError("Duplicate escaped JSON object key")
                 decoded[pair[0]] = pair[1]
             return decoded
 
-    if len(obj) == 2 and isinstance(data_value, str):
-        tag = obj.get(_CODEC_TAG)
+    if isinstance(data_value, str):
         if tag == _CODEC_BYTES:
             try:
                 return base64.b64decode(data_value, validate=True)
@@ -268,7 +586,7 @@ def _decode_marker_dict(obj: dict[str, object]) -> object:
             except ValueError:
                 pass
 
-    return _decode_bytes_tag(obj)
+    return obj
 
 
 def _reject_non_finite_json_constant(value: str) -> object:
@@ -304,7 +622,7 @@ def _json_object_from_pairs(pairs: list[tuple[str, object]]) -> object:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"Duplicate JSON object key: {key!r}")
+            raise ValueError("Duplicate JSON object key")
         result[key] = value
     return _decode_marker_dict(result)
 
@@ -324,9 +642,19 @@ def secret_value(s: SecretStr | str | None) -> str | None:
     """
     if s is None:
         return None
-    if isinstance(s, SecretStr):
-        return s.get_secret_value()
-    return s
+    raw: object = s
+    s_type = type(raw)
+    if issubclass(s_type, SecretStr):
+        try:
+            getter = SecretStr.get_secret_value
+            return cast("str | None", getter(cast(SecretStr, raw)))
+        except BaseException:
+            return None
+    if s_type is str:
+        return cast(str, raw)
+    if issubclass(s_type, str):
+        return cast("str | None", str.__str__(cast(str, raw)))
+    return cast("str | None", raw)
 
 
 class Serializer(Protocol):
@@ -384,21 +712,39 @@ class JSONSerializer:
         Raises:
             TypeError: If the object contains types not handled by _json_default.
         """
+        failure_type: type[BaseException] | None = None
+        failure_message = ""
+        wrapper_name: str | None = None
+        encoded: object = None
+        wire: bytes | None = None
         try:
-            return json.dumps(
-                _encode_json_value(obj),
+            encoded = _encode_json_value(obj)
+            wire = json.dumps(
+                encoded,
                 default=_json_default,
                 allow_nan=False,
             ).encode("utf-8")
+        except RecursionError:
+            failure_type = ValueError
+            failure_message = "JSON payload nesting is too deep"
         except _SecretWrapperSerializationRejected as source_error:
             wrapper_name = source_error.wrapper_name
-
-        # Reconstruct at a terminal boundary only after the internal exception and
-        # its secret-bearing codec frames have unwound. Removing the public frame's
-        # receiver and input prevents the replacement traceback from retaining the
-        # serializer, caller container, wrapper, or underlying secret.
-        del self, obj
-        _raise_terminal_secret_serialization_error(wrapper_name)
+        except Exception as error:  # noqa: BLE001 - normalize untrusted codec failures
+            error_type = type(error)
+            if error_type is ValueError or error_type is TypeError:
+                failure_type = error_type
+                failure_message = str(error)
+            else:
+                failure_type = TypeError
+                failure_message = "Object is not JSON serializable."
+        if wrapper_name is not None:
+            del self, obj, encoded, wire
+            _raise_terminal_secret_serialization_error(wrapper_name)
+        if failure_type is not None:
+            del self, obj, encoded, wire
+            _raise_terminal_serialization_error(failure_type, failure_message)
+        assert wire is not None
+        return wire
 
     def deserialize(self, data: bytes) -> object:
         """Deserialize JSON bytes to an object.
@@ -414,14 +760,61 @@ class JSONSerializer:
         Returns:
             The deserialized object.
         """
-        return json.loads(
-            data.decode("utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-            parse_float=_parse_finite_json_float,
-            object_pairs_hook=_json_object_from_pairs,
-        )
-
-
-# Shared utilities for backends
-
-# Uses \Z instead of $ so the pattern only matches at the string's absolute
+        data_type = type(data)
+        if not issubclass(data_type, (bytes, bytearray)):
+            del self, data
+            raise TypeError("JSON input must be bytes or bytearray")
+        failure_kind = ""
+        failure_message = ""
+        json_message = ""
+        failure_pos = 0
+        failure_lineno = 1
+        failure_colno = 1
+        result: object = None
+        succeeded = False
+        raw_bytes: bytes | None = None
+        text: str | None = None
+        try:
+            raw_bytes = _raw_bytes(data)
+            text = bytes.decode(raw_bytes, "utf-8")
+            result = json.loads(
+                text,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
+                object_pairs_hook=_json_object_from_pairs,
+            )
+            succeeded = True
+        except RecursionError:
+            failure_kind = "value"
+            failure_message = "JSON payload nesting is too deep"
+        except UnicodeDecodeError:
+            failure_kind = "unicode"
+        except json.JSONDecodeError as error:
+            failure_kind = "decode"
+            json_message = error.msg
+            failure_pos = error.pos
+            failure_lineno = error.lineno
+            failure_colno = error.colno
+            failure_message = (
+                f"{error.msg}: line {error.lineno} column {error.colno} "
+                f"(char {error.pos})"
+            )
+        except Exception as error:  # noqa: BLE001 - normalize codec failures
+            error_type = type(error)
+            if error_type is ValueError:
+                failure_kind = "value"
+                failure_message = str(error)
+            else:
+                failure_kind = "value"
+                failure_message = "Invalid JSON payload"
+        if not succeeded:
+            del self, data, raw_bytes, text, result
+            _raise_terminal_deserialize_error(
+                failure_kind,
+                failure_message,
+                json_message=json_message,
+                pos=failure_pos,
+                lineno=failure_lineno,
+                colno=failure_colno,
+            )
+        return result

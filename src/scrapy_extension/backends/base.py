@@ -19,7 +19,9 @@ __all__ = [
 import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from inspect import getattr_static
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 # P3-1: BackendType lives in the dependency-free core.types leaf and is
 # re-exported here (an __all__ member) for the existing backends.base
@@ -30,7 +32,15 @@ from scrapy_extension.backends._json_codec import (
     Serializer,
 )
 from scrapy_extension.core.types import BackendType
-from scrapy_extension.exceptions.base import VALIDATION_VALUE_FRAGMENTS
+from scrapy_extension.exceptions.base import (
+    _AUTH_SCHEME,
+    _AUTH_SCHEME_CREDENTIAL,
+    _AWS_ACCESS_KEY_ID,
+    _JWT_TOKEN,
+    _SCHEMELESS_USERINFO,
+    _SENSITIVE_HEADER,
+    VALIDATION_VALUE_FRAGMENTS,
+)
 
 # key-derived physical name (mirrors TOPIC_NAME_PATTERN in kafka.py).
 _SENSITIVE_DIAGNOSTIC_FRAGMENTS = VALIDATION_VALUE_FRAGMENTS
@@ -40,10 +50,26 @@ def _safe_diagnostic_value(value: object) -> str:
     """Render validation values without echoing URI/credential-shaped text."""
     if type(value) is not str:
         return "<redacted>"
+    if value == "<redacted>":
+        return value
     lowered = value.lower()
-    if "://" in value or any(
-        fragment in lowered for fragment in _SENSITIVE_DIAGNOSTIC_FRAGMENTS
+    if (
+        "://" in value
+        or any(fragment in lowered for fragment in _SENSITIVE_DIAGNOSTIC_FRAGMENTS)
+        or _SENSITIVE_HEADER.match(value) is not None
+        or _AUTH_SCHEME.match(value) is not None
+        or _AUTH_SCHEME_CREDENTIAL.search(value) is not None
+        or _AWS_ACCESS_KEY_ID.search(value) is not None
+        or _JWT_TOKEN.search(value) is not None
+        or _SCHEMELESS_USERINFO.search(value) is not None
     ):
+        return "<redacted>"
+    try:
+        parsed = urlsplit(value)
+        has_userinfo = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        has_userinfo = True
+    if has_userinfo:
         return "<redacted>"
     return repr(value)
 
@@ -57,7 +83,9 @@ def _validate_ttl(ttl: int | None) -> None:
     """
     if ttl is None:
         return
-    if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+    # Exact int validation avoids dispatching rich comparisons or bool
+    # protocols on caller-controlled int subclasses.
+    if type(ttl) is not int or ttl <= 0:
         raise ValueError("ttl must be a positive integer or None")
 
 
@@ -70,6 +98,8 @@ def _hash_item(item: bytes) -> str:
     Returns:
         SHA256 hex digest.
     """
+    if type(item) is not bytes:
+        raise TypeError("item must be bytes")
     return hashlib.sha256(item).hexdigest()
 
 
@@ -83,9 +113,12 @@ def _get_mode_text(mode: object) -> str:
         A string representation of the mode.
     """
     try:
-        return str(mode)
-    except (TypeError, ValueError):
+        text = str(mode)
+    except BaseException:
         return "<invalid-mode>"
+    if type(text) is not str:
+        return "<invalid-mode>"
+    return text
 
 
 class Backend(ABC):
@@ -103,7 +136,7 @@ class Backend(ABC):
         prepare the backend for use.
 
         Raises:
-            ConnectionError: If the connection cannot be established.
+            BackendConnectionError: If the connection cannot be established.
         """
 
     @abstractmethod
@@ -147,7 +180,7 @@ class Backend(ABC):
         """
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class _QueuePushReceipt:
     """Internal proof returned by the exact backend push operation.
 
@@ -157,6 +190,33 @@ class _QueuePushReceipt:
     """
 
     worker_crash_durable: bool
+
+    def __post_init__(self) -> None:
+        if type(self.worker_crash_durable) is not bool:
+            raise TypeError("worker_crash_durable must be a boolean")
+
+    def __eq__(self, other: object) -> bool:
+        # Compare without invoking hostile ``__class__``/``__eq__`` hooks on
+        # either operand; only an exact receipt with the same exact bool is
+        # equal. Non-bool fields fall back to identity comparison.
+        if type(other) is not _QueuePushReceipt:
+            return False
+        left = self.worker_crash_durable
+        right = other.worker_crash_durable
+        return left is right
+
+    def __hash__(self) -> int:
+        value = self.worker_crash_durable
+        if type(value) is bool:
+            return hash((value,))
+        # Never dispatch a hostile field's ``__hash__``; identity equality for
+        # non-bool fields is consistent with an id-based digest.
+        return hash((id(type(value)), id(value)))
+
+    def __repr__(self) -> str:
+        value = self.worker_crash_durable
+        rendered = repr(value) if type(value) is bool else "<redacted>"
+        return f"{type(self).__name__}(worker_crash_durable={rendered})"
 
 
 class _DurablePushRequired(Exception):
@@ -224,7 +284,11 @@ class QueueBackend(ABC):
         public :meth:`push`, while a durable-required transfer is rejected before
         the backend can mutate any process-local queue.
         """
-        durable = self._push_is_durable is True
+        if type(require_durable) is not bool:
+            raise ValueError("require_durable must be a boolean")
+        # Read the declaration statically: hostile descriptors and ``__getattr__``
+        # hooks cannot promote a volatile plugin to durable.
+        durable = getattr_static(self, "_push_is_durable", False) is True
         if require_durable and not durable:
             raise _DurablePushRequired
         self.push(queue_name, item, priority)

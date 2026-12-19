@@ -19,22 +19,24 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from scrapy_extension.exceptions.base import TRANSPORT_DIAGNOSTIC_FRAGMENTS
+from scrapy_extension.exceptions.base import (
+    _AUTH_SCHEME_CREDENTIAL,
+    _AUTH_SCHEME_SENSITIVE_TOKEN,
+    _AWS_ACCESS_KEY_ID,
+    _JWT_TOKEN,
+    _SCHEMELESS_USERINFO,
+    TRANSPORT_DIAGNOSTIC_FRAGMENTS,
+)
 
 __all__ = ["_RedactedStr"]
 
-_URI_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URI_PREFIX = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://")
 _SENSITIVE_HEADER = re.compile(
-    r"^[ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|"
+    r"(?:^|[\s;,({\[])[ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|"
     r"x-api-key|x-auth-token)[ \t]*:",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _AUTH_SCHEME = re.compile(r"^(?:bearer|basic)\s+", re.IGNORECASE)
-# ``urlsplit`` cannot recover userinfo without a ``scheme://`` prefix (the
-# authority parses as a path and ``username``/``password`` stay ``None``), so
-# any ``x:y@`` — or ``:y@``, since an empty username still carries a password —
-# prefix before the first "/" is checked structurally.
-_SCHEMELESS_USERINFO = re.compile(r"^[^/\s:@]*:[^/\s@]*@")
 
 
 class _RedactedStr(str):
@@ -83,11 +85,21 @@ def _diagnostic_repr(value: Any) -> str:
     lowered = value.lower()
     if any(fragment in lowered for fragment in TRANSPORT_DIAGNOSTIC_FRAGMENTS):
         return "<redacted>"
-    if _SENSITIVE_HEADER.match(value) or _AUTH_SCHEME.match(value):
+    if (
+        _SENSITIVE_HEADER.search(value)
+        or _AUTH_SCHEME.match(value)
+        or _AUTH_SCHEME_CREDENTIAL.search(value)
+        or _AUTH_SCHEME_SENSITIVE_TOKEN.search(value)
+    ):
         return "<redacted>"
-    if _URI_PREFIX.match(value):
+    if (
+        _AWS_ACCESS_KEY_ID.search(value) is not None
+        or _JWT_TOKEN.search(value) is not None
+    ):
         return "<redacted>"
-    if _SCHEMELESS_USERINFO.match(value.split("/", 1)[0]):
+    if _URI_PREFIX.search(value):
+        return "<redacted>"
+    if _SCHEMELESS_USERINFO.search(value):
         return "<redacted>"
     try:
         parsed = urlsplit(value)
@@ -120,6 +132,11 @@ def _redact(value: Any) -> Any:
         # A subclass is not trusted: it can override ``__repr__`` and defeat the
         # masking contract, so it is copied into the exact safe type below.
         return value
-    if isinstance(value, str) and str.__len__(value) > 0:
-        return _RedactedStr(value)
+    value_type = type(value)
+    if issubclass(value_type, str):
+        # Use the base ``str`` implementation so a hostile subclass cannot run
+        # overridden ``__len__``/``__str__``/``__class__`` hooks during redaction.
+        raw = str.__str__(value)
+        if len(raw) > 0:
+            return _RedactedStr(raw)
     return value

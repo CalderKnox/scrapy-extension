@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import re
 from enum import Enum
+from typing import Any, cast
 
 from scrapy_extension.exceptions.base import _looks_sensitive_text
 
@@ -74,17 +75,56 @@ class BackendType(str, Enum):
             ValueError: Always — ``_missing_`` must return ``None`` or a
                 member; we choose to raise for fail-fast UX.
         """
-        valid = ", ".join(repr(member.value) for member in cls)
-        # Values reaching this backstop can echo credential-shaped text into
-        # the error message; keep the leaf dependency-free by using the
-        # exception layer's structural sensitivity probe (not repr) for them.
-        rendered = (
-            "<redacted>"
-            if type(value) is str and _looks_sensitive_text(value)
-            else repr(value)
-        )
-        msg = f"{rendered} is not a valid {cls.__name__}. Valid values: {valid}."
-        raise ValueError(msg)
+        message = _invalid_backend_type_message(cls, value)
+        value = None
+        raise ValueError(message)
+
+
+def _backend_type_value_repr(value: object) -> str:
+    """Render a rejected lookup value without invoking hostile ``__repr__``."""
+    if type(value) is str:
+        return "<redacted>" if _looks_sensitive_text(value) else repr(value)
+    if type(value) in {bool, int, float, type(None)}:
+        try:
+            return repr(value)
+        except Exception:
+            # CPython refuses to render integers beyond its configured digit
+            # limit; keep the diagnostic static rather than exposing that error.
+            return "<redacted>"
+    return "<redacted>"
+
+
+def _invalid_backend_type_message(cls: Any, value: object) -> str:
+    """Build the stable invalid-value diagnostic for ``BackendType`` lookups."""
+    valid = ", ".join(repr(member.value) for member in cls)
+    return (
+        f"{_backend_type_value_repr(value)} is not a valid {cls.__name__}. "
+        f"Valid values: {valid}."
+    )
+
+
+def _safe_backend_type_new(cls: Any, value: object) -> BackendType:
+    """Resolve exact value lookups without CPython Enum's ``value!r`` path.
+
+    ``Enum.__new__`` formats the rejected value with ``repr`` even after
+    ``_missing_`` raises, so a caller-defined object could execute code or
+    raise an unrelated exception through ``__repr__`` before the redacted
+    ``ValueError`` is published.  This replacement keeps the exact same
+    member lookup and diagnostic for supported exact strings while rejecting
+    all other types with a static redacted error.
+    """
+    if type(value) is cls:
+        return cast(BackendType, value)
+    if type(value) is str:
+        member = cls._value2member_map_.get(value)
+        if member is not None:
+            return cast(BackendType, member)
+    message = _invalid_backend_type_message(cls, value)
+    value = None
+    raise ValueError(message)
+
+
+BackendType.__new__ = _safe_backend_type_new  # type: ignore[method-assign]
 
 
 # Policy ceiling (reject, not clamp): an OPEN breaker must always be able to
@@ -123,18 +163,23 @@ def validate_key_name(
     partition keys, the snapshot repository's per-backend map) so the
     documented per-backend contracts are unchanged.
     """
-    invalid = False
+    invalid = max_length is not None and (type(max_length) is not int or max_length < 0)
     safe_field_name = _safe_diagnostic_label(field_name, "name")
     try:
-        invalid = (
-            not name
-            or KEY_NAME_PATTERN.match(name) is None
-            or (max_length is not None and len(name) > max_length)
-        )
+        if not invalid and type(name) is not str:
+            invalid = True
+        elif not invalid:
+            invalid = (
+                not name
+                or KEY_NAME_PATTERN.match(name) is None
+                or (max_length is not None and len(name) > max_length)
+            )
     finally:
         # Validation failures are frequently translated at a public boundary.
-        # Do not retain the supplied key in this private traceback frame.
+        # Do not retain caller-supplied inputs in this private traceback frame.
         name = ""
+        field_name = ""
+        max_length = None
     if invalid:
         raise ValueError(
             f"Invalid {safe_field_name}. Only alphanumeric, dots, underscores, "
@@ -150,18 +195,12 @@ def normalize_pop_timeout(timeout: float) -> float:
     otherwise wait one second. Call this before any backend I/O so the
     ``ValueError`` stays outside the queue error boundary.
     """
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ValueError(
-            f"timeout must be a finite non-negative number, got {timeout!r}"
-        )
+    if type(timeout) not in (int, float):
+        raise ValueError("timeout must be a finite non-negative number")
     try:
         normalized = float(timeout)
-    except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(
-            f"timeout must be a finite non-negative number, got {timeout!r}"
-        ) from exc
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError("timeout must be a finite non-negative number") from None
     if not math.isfinite(normalized) or normalized < 0:
-        raise ValueError(
-            f"timeout must be a finite non-negative number, got {timeout!r}"
-        )
+        raise ValueError("timeout must be a finite non-negative number")
     return normalized

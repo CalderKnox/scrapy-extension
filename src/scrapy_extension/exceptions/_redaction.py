@@ -22,6 +22,116 @@ from scrapy_extension.exceptions.base import (
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
+_EXCEPTION_STATE_DESCRIPTORS: tuple[tuple[object, object], ...] = (
+    (BaseException.__dict__["__traceback__"], None),
+    (BaseException.__dict__["__cause__"], None),
+    (BaseException.__dict__["__context__"], None),
+    (BaseException.__dict__["__suppress_context__"], True),
+)
+
+
+def _is_static_container(collection: object) -> bool:
+    """Whether ``collection`` is an exact built-in container type."""
+    collection_type = type(collection)
+    return (
+        collection_type is frozenset
+        or collection_type is set
+        or collection_type is tuple
+        or collection_type is list
+        or collection_type is dict
+    )
+
+
+def _is_static_member(value: object, collection: Collection[str]) -> bool:
+    """Membership test against a static built-in allowlist without dispatch.
+
+    Decorator allowlists are package-owned constant containers.  Rejecting
+    custom containers (and comparing only exact strings) prevents a hostile
+    ``__contains__``/``__eq__`` hook from running or raising during a boundary.
+    """
+    if type(value) is not str or not _is_static_container(collection):
+        return False
+    for item in collection:
+        if type(item) is str and item == value:
+            return True
+    return False
+
+
+def _matches_exception_types(
+    error_type: type[BaseException],
+    collection: Collection[type[Exception]],
+    *,
+    subclasses: bool,
+) -> bool:
+    """Match one exception type against a static allowed type collection."""
+    if not _is_static_container(collection):
+        return False
+    for candidate in collection:
+        try:
+            if not issubclass(type(candidate), type):
+                continue
+            matched = (
+                issubclass(error_type, candidate)
+                if subclasses
+                else error_type is candidate
+            )
+        except BaseException:  # noqa: S112 - hostile type protocols fail closed
+            continue
+        if matched:
+            return True
+    return False
+
+
+def _scrub_exception_state(error: BaseException) -> None:
+    """Clear chain/traceback fields via base descriptors, bypassing overrides."""
+    for descriptor, value in _EXCEPTION_STATE_DESCRIPTORS:
+        try:
+            descriptor.__set__(error, value)  # type: ignore[attr-defined]
+        except BaseException:
+            pass
+
+
+def _clear_instance_attributes(error: BaseException) -> None:
+    """Drop attributes installed by a custom exception allocator."""
+    try:
+        descriptor = BaseException.__dict__["__dict__"]
+        state = descriptor.__get__(error, BaseException)
+        if type(state) is dict:
+            state.clear()
+    except BaseException:
+        pass
+    try:
+        error_type = type(error)
+        mro = type.__getattribute__(error_type, "__mro__")
+    except BaseException:
+        return
+    if type(mro) is not tuple:
+        return
+    for base in mro:
+        if base is BaseException:
+            break
+        try:
+            namespace = type.__getattribute__(base, "__dict__")
+        except BaseException:  # noqa: S112 - hostile metaclass metadata
+            continue
+        slots = namespace.get("__slots__")
+        if type(slots) is str:
+            slot_names: tuple[object, ...] = (slots,)
+        elif type(slots) is tuple or type(slots) is list:
+            slot_names = tuple(slots)
+        else:
+            continue
+        for slot in slot_names:
+            if type(slot) is not str or slot in {"__dict__", "__weakref__"}:
+                continue
+            slot_descriptor = namespace.get(slot)
+            if slot_descriptor is None:
+                continue
+            try:
+                slot_descriptor.__delete__(error)
+            except BaseException:  # noqa: S112 - slot may be unset/hostile
+                continue
+
 
 def sanitize_backend_error(
     error: BackendError,
@@ -43,37 +153,38 @@ def sanitize_backend_error(
     untrusted object graph.
     """
     error_type = type(error)
-    if error_type in (QueueError, QueueOutcomeIndeterminateError):
+    if error_type is QueueError or error_type is QueueOutcomeIndeterminateError:
         queue_error = cast(QueueError, error)
         operation = queue_error.operation
-        safe_operation = (
-            operation
-            if type(operation) is str and operation in safe_queue_operations
-            else (
-                fallback_queue_operation
-                if fallback_queue_operation in safe_queue_operations
-                else None
-            )
-        )
+        if type(operation) is str and _is_static_member(
+            operation, safe_queue_operations
+        ):
+            safe_operation: str | None = operation
+        elif _is_static_member(fallback_queue_operation, safe_queue_operations):
+            safe_operation = fallback_queue_operation
+        else:
+            safe_operation = None
         if error_type is QueueOutcomeIndeterminateError:
             return QueueOutcomeIndeterminateError(message, operation=safe_operation)
         return QueueError(message, operation=safe_operation)
-    if error_type in (StorageError, StorageOutcomeIndeterminateError):
+    if error_type is StorageError or error_type is StorageOutcomeIndeterminateError:
         storage_error = cast(StorageError, error)
         operation = storage_error.operation
-        safe_operation = (
-            operation
-            if type(operation) is str and operation in safe_storage_operations
-            else (
-                fallback_storage_operation
-                if fallback_storage_operation in safe_storage_operations
-                else None
-            )
-        )
+        if type(operation) is str and _is_static_member(
+            operation, safe_storage_operations
+        ):
+            safe_operation = operation
+        elif _is_static_member(fallback_storage_operation, safe_storage_operations):
+            safe_operation = fallback_storage_operation
+        else:
+            safe_operation = None
         if error_type is StorageOutcomeIndeterminateError:
             return StorageOutcomeIndeterminateError(message, operation=safe_operation)
         return StorageError(message, operation=safe_operation)
-    if error_type in (BackendConnectionError, SetOutcomeIndeterminateError):
+    if (
+        error_type is BackendConnectionError
+        or error_type is SetOutcomeIndeterminateError
+    ):
         if error_type is SetOutcomeIndeterminateError:
             return SetOutcomeIndeterminateError(message)
         return BackendConnectionError(message)
@@ -89,14 +200,19 @@ def sanitize_backend_error(
     # attributes.  ``BaseException.__init__`` gives it a single static arg; an
     # exotic allocator that cannot support this safely falls back to the base.
     try:
-        replacement = error_type.__new__(error_type)
+        new_method = type.__getattribute__(error_type, "__new__")
+        replacement = new_method(error_type)
+        if type(replacement) is not error_type:
+            return BackendError(message)
         BaseException.__init__(replacement, message)
+        _clear_instance_attributes(replacement)
+        _scrub_exception_state(replacement)
     except BaseException:
         # A plugin exception type can run arbitrary code from ``__new__``.
         # Allocation failure must collapse to the static base error rather than
         # publish that control-flow object or its traceback graph.
         return BackendError(message)
-    if isinstance(replacement, BackendError):
+    if issubclass(error_type, BackendError):
         return replacement
     return BackendError(message)
 
@@ -130,9 +246,8 @@ def queue_operation_error_boundary(
             try:
                 return function(*args, **kwargs)
             except Exception as error:  # noqa: BLE001 - terminal public boundary
-                if (
-                    handled_exception_types is not None
-                    and type(error) not in handled_exception_types
+                if handled_exception_types is not None and not _matches_exception_types(
+                    type(error), handled_exception_types, subclasses=False
                 ):
                     del args
                     del kwargs
@@ -146,13 +261,16 @@ def queue_operation_error_boundary(
             replacement_message = message
             raw_args: object = None
             caught_type = type(caught_error)
-            if caught_type in (QueueError, QueueOutcomeIndeterminateError):
+            if (
+                caught_type is QueueError
+                or caught_type is QueueOutcomeIndeterminateError
+            ):
                 raw_args = caught_error.args
                 if (
                     type(raw_args) is tuple
                     and len(raw_args) == 1
                     and type(raw_args[0]) is str
-                    and raw_args[0] in safe_messages
+                    and _is_static_member(raw_args[0], safe_messages)
                 ):
                     replacement_message = raw_args[0]
             if caught_type is QueueOutcomeIndeterminateError:
@@ -204,9 +322,10 @@ def set_operation_error_boundary(
             try:
                 return function(*args, **kwargs)
             except BackendConnectionError as error:
-                if type(error) not in (
-                    BackendConnectionError,
-                    SetOutcomeIndeterminateError,
+                caught_error_type = type(error)
+                if (
+                    caught_error_type is not BackendConnectionError
+                    and caught_error_type is not SetOutcomeIndeterminateError
                 ):
                     del args
                     del kwargs
@@ -224,7 +343,7 @@ def set_operation_error_boundary(
                 type(raw_args) is tuple
                 and len(raw_args) == 1
                 and type(raw_args[0]) is str
-                and raw_args[0] in safe_messages
+                and _is_static_member(raw_args[0], safe_messages)
             ):
                 replacement_message = raw_args[0]
             if type(caught_connection_error) is SetOutcomeIndeterminateError:
@@ -295,9 +414,14 @@ def serialization_error_boundary(
                 and type(raw_args) is tuple
                 and len(raw_args) == 1
                 and type(raw_args[0]) is str
-                and raw_args[0] in monitor_messages
+                and _is_static_member(raw_args[0], monitor_messages)
             )
-            monitor = getattr(args[0], "_monitor", None) if notify_monitor else None
+            monitor = None
+            if notify_monitor and args:
+                try:
+                    monitor = getattr(args[0], "_monitor", None)
+                except BaseException:  # noqa: BLE001 - hostile backend metadata
+                    monitor = None
             event_error = SerializationError(message, serializer=serializer)
             sanitized_error = SerializationError(message, serializer=serializer)
             del args
@@ -309,7 +433,7 @@ def serialization_error_boundary(
             if monitor is not None and monitor_operation is not None:
                 try:
                     monitor.on_error(monitor_operation, event_error)
-                except Exception:  # noqa: BLE001 - telemetry cannot mask serialization
+                except BaseException:  # noqa: BLE001 - telemetry cannot mask serialization
                     monitor_failed = True
             if monitor_failed and logger is not None:
                 try:
@@ -359,9 +483,10 @@ def storage_operation_error_boundary(
             try:
                 return function(*args, **kwargs)
             except StorageError as error:
-                if type(error) not in (
-                    StorageError,
-                    StorageOutcomeIndeterminateError,
+                caught_error_type = type(error)
+                if (
+                    caught_error_type is not StorageError
+                    and caught_error_type is not StorageOutcomeIndeterminateError
                 ):
                     del args
                     del kwargs
@@ -388,14 +513,19 @@ def storage_operation_error_boundary(
                     raw_message = raw_args[0]
                     if type(raw_message) is str and safe_message_predicate is not None:
                         try:
-                            predicate_matches = safe_message_predicate(raw_message)
-                        except Exception:  # noqa: BLE001 - safe checks must fail closed
+                            predicate_matches = bool(
+                                safe_message_predicate(raw_message)
+                            )
+                        except BaseException:  # noqa: BLE001 - safe checks must fail closed
                             predicate_matches = False
                 if (
                     type(raw_args) is tuple
                     and len(raw_args) == 1
                     and type(raw_args[0]) is str
-                    and (raw_args[0] in safe_messages or predicate_matches)
+                    and (
+                        _is_static_member(raw_args[0], safe_messages)
+                        or predicate_matches
+                    )
                 ):
                     replacement_message = raw_args[0]
                 if type(caught_storage_error) is StorageOutcomeIndeterminateError:
@@ -417,7 +547,7 @@ def storage_operation_error_boundary(
                     type(raw_args) is tuple
                     and len(raw_args) == 1
                     and type(raw_args[0]) is str
-                    and raw_args[0] in safe_connection_messages
+                    and _is_static_member(raw_args[0], safe_connection_messages)
                 ):
                     replacement_message = raw_args[0]
                 sanitized_error = BackendConnectionError(
@@ -504,10 +634,11 @@ def sanitize_configuration_error(
     so public boundaries must never re-raise it.  Exact built-in strings are
     the only names safe to retain; every other value collapses to ``fallback``.
     """
-    candidate = error.setting_name
+    candidate = error.setting_name if type(error) is ConfigurationError else None
     setting_name = (
         candidate
-        if type(candidate) is str and candidate in allowed_setting_names
+        if type(candidate) is str
+        and _is_static_member(candidate, allowed_setting_names)
         else fallback_setting_name
     )
     return ConfigurationError(message, setting_name=setting_name)
@@ -560,20 +691,28 @@ def configuration_error_boundary(
                     unexpected_failure = True
             except Exception as error:  # noqa: BLE001 - validation input methods are untrusted
                 error_type = type(error)
-                if any(
-                    issubclass(error_type, exception_type)
-                    for exception_type in pass_through_exception_types
+                if _matches_exception_types(
+                    error_type,
+                    pass_through_exception_types,
+                    subclasses=True,
                 ):
                     pass_through_error = error
-                elif any(
-                    issubclass(error_type, exception_type)
-                    for exception_type in sanitize_exception_types
+                elif _matches_exception_types(
+                    error_type,
+                    sanitize_exception_types,
+                    subclasses=True,
                 ):
                     unexpected_failure = True
                 elif not catch_unexpected:
+                    del args
+                    del kwargs
                     raise
                 else:
                     unexpected_failure = True
+            except BaseException:
+                del args
+                del kwargs
+                raise
             if pass_through_error is not None:
                 escaped_error = pass_through_error
                 del args
@@ -589,11 +728,14 @@ def configuration_error_boundary(
                 original_message = caught_error.args[0] if caught_error.args else None
                 if type(original_message) is str and safe_message_predicate is not None:
                     try:
-                        predicate_matches = safe_message_predicate(original_message)
-                    except Exception:  # noqa: BLE001 - safe-message check must fail closed
+                        predicate_matches = bool(
+                            safe_message_predicate(original_message)
+                        )
+                    except BaseException:  # noqa: BLE001 - safe-message check must fail closed
                         predicate_matches = False
                 message_is_safe = type(original_message) is str and (
-                    original_message in safe_messages or predicate_matches
+                    _is_static_member(original_message, safe_messages)
+                    or predicate_matches
                 )
                 if preserve_static_message and message_is_safe:
                     assert type(original_message) is str
@@ -650,10 +792,7 @@ def control_exception_traceback_boundary(
             caught_error = error
 
         assert caught_error is not None
-        caught_error.__traceback__ = None
-        caught_error.__cause__ = None
-        caught_error.__context__ = None
-        caught_error.__suppress_context__ = True
+        _scrub_exception_state(caught_error)
         sanitized_error = caught_error
         del args
         del kwargs
@@ -687,10 +826,7 @@ def import_error_traceback_boundary(
             del kwargs
             raise
         assert caught_error is not None
-        caught_error.__traceback__ = None
-        caught_error.__cause__ = None
-        caught_error.__context__ = None
-        caught_error.__suppress_context__ = True
+        _scrub_exception_state(caught_error)
         sanitized_error = caught_error
         del args
         del kwargs
@@ -740,11 +876,11 @@ def backend_connection_error_boundary(
                     raw_message = raw_args[0]
                 if type(raw_message) is str and safe_message_predicate is not None:
                     try:
-                        predicate_matches = safe_message_predicate(raw_message)
-                    except Exception:  # noqa: BLE001 - diagnostic predicates fail closed
+                        predicate_matches = bool(safe_message_predicate(raw_message))
+                    except BaseException:  # noqa: BLE001 - diagnostic predicates fail closed
                         predicate_matches = False
                 if type(raw_message) is str and (
-                    raw_message in safe_messages or predicate_matches
+                    _is_static_member(raw_message, safe_messages) or predicate_matches
                 ):
                     connection_message = raw_message
             sanitized_error = BackendConnectionError(

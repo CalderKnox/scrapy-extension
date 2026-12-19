@@ -47,7 +47,7 @@ class swallow_close_failures:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
         if exc_type is None:
             return False
-        if not isinstance(exc, Exception):
+        if not issubclass(type(exc), Exception):
             return False
         self.did_suppress = True
         return True
@@ -64,8 +64,8 @@ def close_handles(*clients: Any) -> tuple[bool, BaseException | None]:
 
     Args:
         *clients: Opaque driver handles to close; ``None`` entries are
-            skipped. Callers deduplicate aliased handles before calling
-            (identity semantics: each non-``None`` argument is closed once).
+            skipped. Aliased handles are deduplicated by identity and each
+            distinct live handle is closed once, in first-seen order.
 
     Returns:
         ``(failed, control_error)``: ``failed`` is ``True`` when any
@@ -74,9 +74,14 @@ def close_handles(*clients: Any) -> tuple[bool, BaseException | None]:
     """
     failed = False
     control_error: BaseException | None = None
+    seen_ids: set[int] = set()
     for client in clients:
         if client is None:
             continue
+        identity = id(client)
+        if identity in seen_ids:
+            continue
+        seen_ids.add(identity)
         try:
             client.close()
         except Exception:
