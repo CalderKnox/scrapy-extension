@@ -2380,6 +2380,7 @@ class BackendSpiderMixin(Spider):
                     attached_dupefilter = getattr(candidate, "dupefilter", None)
                     if (
                         attached_dupefilter is not None
+                        and getattr(candidate, "_owns_dupefilter", False)
                         and self._dupefilter is attached_dupefilter
                     ):
                         # The failed candidate owns the filter from attachment
