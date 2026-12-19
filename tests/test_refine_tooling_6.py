@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -37,40 +35,6 @@ def _step(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 def _normalized(value: object) -> str:
     return " ".join(str(value).split())
-
-
-def _heredoc_script(run: str) -> str:
-    match = re.search(r"<<'PY'\n(?P<script>.*?)\n\s*PY(?:\n|$)", run, flags=re.DOTALL)
-    assert match is not None, "CI evidence heredoc not found"
-    return match.group("script")
-
-
-def _run_gate(
-    script: str,
-    filename: str,
-    payload: object,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    (tmp_path / filename).write_text(json.dumps(payload), encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    exec(compile(script, f"<ci-{filename}-gate>", "exec"), {})
-
-
-def _coverage_script() -> str:
-    step = _step(
-        _workflow()["jobs"]["unit-tests"],
-        "Unit tests with statement and branch coverage (integration deselected)",
-    )
-    return _heredoc_script(str(step["run"]))
-
-
-def _benchmark_smoke_script() -> str:
-    step = _step(
-        _workflow()["jobs"]["unit-tests"],
-        "Benchmark smoke (five measurements)",
-    )
-    return _heredoc_script(str(step["run"]))
 
 
 def _benchmark_payload(
@@ -110,6 +74,27 @@ def test_every_ci_uv_sync_pins_the_job_python_version() -> None:
             assert f"--python {expected}" in run, (
                 f"{job_name}: {step.get('name')} syncs uv without --python {expected}"
             )
+
+
+def test_ci_evidence_steps_use_the_shared_evaluator() -> None:
+    """Both CI evidence gates must invoke the single shared evaluator."""
+    coverage_step = _step(
+        _workflow()["jobs"]["unit-tests"],
+        "Unit tests with statement and branch coverage (integration deselected)",
+    )
+    coverage_run = str(coverage_step["run"])
+    assert "tools/evaluate_ci_evidence.py" in coverage_run
+    assert "--coverage coverage.json" in coverage_run
+    assert "<<'PY'" not in coverage_run
+
+    benchmark_step = _step(
+        _workflow()["jobs"]["unit-tests"],
+        "Benchmark smoke (five measurements)",
+    )
+    benchmark_run = str(benchmark_step["run"])
+    assert "tools/evaluate_ci_evidence.py" in benchmark_run
+    assert "--benchmark benchmark-smoke.json" in benchmark_run
+    assert "<<'PY'" not in benchmark_run
 
 
 @pytest.mark.parametrize(
@@ -153,20 +138,10 @@ def test_every_ci_uv_sync_pins_the_job_python_version() -> None:
         },
     ],
 )
-def test_ci_coverage_gate_rejects_malformed_totals_like_the_evaluator(
+def test_coverage_evaluator_rejects_malformed_totals(
     totals: dict[str, object],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Zero/malformed counts must not satisfy the inline percentage gate."""
-    with pytest.raises(AssertionError):
-        _run_gate(
-            _coverage_script(),
-            "coverage.json",
-            {"totals": totals},
-            tmp_path,
-            monkeypatch,
-        )
+    """Zero/malformed counts must not satisfy the percentage floors."""
     with pytest.raises(EvidenceError):
         coverage_results({"totals": totals})
 
@@ -187,28 +162,15 @@ def test_ci_coverage_gate_rejects_malformed_totals_like_the_evaluator(
         _benchmark_payload(mean=float("inf")),
     ],
 )
-def test_ci_benchmark_smoke_gate_matches_the_evaluator(
+def test_benchmark_evaluator_rejects_malformed_payloads(
     payload: dict[str, object],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Timing evidence must be validated identically before and after upload."""
-    with pytest.raises(AssertionError):
-        _run_gate(
-            _benchmark_smoke_script(),
-            "benchmark-smoke.json",
-            payload,
-            tmp_path,
-            monkeypatch,
-        )
+    """Timing evidence must be validated before and after upload."""
     with pytest.raises(EvidenceError):
         benchmark_results(payload)
 
 
-def test_ci_evidence_gates_accept_valid_boundary_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ci_evidence_gates_accept_valid_boundary_evidence() -> None:
     """The stricter validation keeps exact-boundary evidence passing."""
     totals = {
         "covered_lines": 95,
@@ -216,24 +178,10 @@ def test_ci_evidence_gates_accept_valid_boundary_evidence(
         "covered_branches": 91,
         "num_branches": 100,
     }
-    _run_gate(
-        _coverage_script(),
-        "coverage.json",
-        {"totals": totals},
-        tmp_path,
-        monkeypatch,
-    )
     _, passed = coverage_results({"totals": totals})
     assert passed is True
 
     benchmark_payload = _benchmark_payload(mean=0)
-    _run_gate(
-        _benchmark_smoke_script(),
-        "benchmark-smoke.json",
-        benchmark_payload,
-        tmp_path,
-        monkeypatch,
-    )
     assert len(benchmark_results(benchmark_payload)) == 5
 
 

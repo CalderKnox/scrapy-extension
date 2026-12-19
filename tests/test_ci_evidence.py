@@ -167,6 +167,47 @@ class EvidenceTests(unittest.TestCase):
                 assert "benchmark" in result.stderr
                 assert "Traceback" not in result.stderr
 
+    def test_single_evidence_modes_are_independently_supported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            coverage_path, benchmark_path = (
+                root / "coverage.json",
+                root / "benchmark.json",
+            )
+            coverage_path.write_text(json.dumps(COVERAGE), encoding="utf-8")
+            benchmark_path.write_text(json.dumps(BENCHMARK), encoding="utf-8")
+
+            coverage_only = subprocess.run(
+                [sys.executable, str(SCRIPT), "--coverage", str(coverage_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert coverage_only.returncode == 0, coverage_only.stderr
+            assert "statement coverage" in coverage_only.stdout
+            assert "benchmark result" not in coverage_only.stdout
+
+            benchmark_only = subprocess.run(
+                [sys.executable, str(SCRIPT), "--benchmark", str(benchmark_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert benchmark_only.returncode == 0, benchmark_only.stderr
+            assert "benchmark result 5" in benchmark_only.stdout
+            assert "coverage:" not in benchmark_only.stdout
+
+    def test_at_least_one_evidence_argument_is_required(self):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "at least one of --coverage or --benchmark is required" in result.stderr
+        assert "Traceback" not in result.stderr
+
 
 if __name__ == "__main__":
     unittest.main()

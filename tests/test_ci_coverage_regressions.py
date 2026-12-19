@@ -252,12 +252,11 @@ def test_ci_gates_statement_and_branch_coverage_independently() -> None:
     run = coverage_step["run"]
 
     assert "--cov-report=json:coverage.json" in run
-    assert "statement_floor = 95\n" in run
-    assert "branch_floor = 91\n" in run
-    assert "covered_lines * 100 >= num_statements * statement_floor" in run
-    assert "covered_branches * 100 >= num_branches * branch_floor" in run
-    assert "statement_rate" not in run
-    assert "branch_rate" not in run
+    assert "tools/evaluate_ci_evidence.py" in run
+    assert "--coverage coverage.json" in run
+    assert "<<'PY'" not in run
+    assert "statement_floor" not in run
+    assert "branch_floor" not in run
 
     with (repository_root / "pyproject.toml").open("rb") as stream:
         pyproject = tomllib.load(stream)

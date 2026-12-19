@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import re
 import warnings
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from tools.evaluate_ci_evidence import coverage_results
+from tools.evaluate_ci_evidence import EvidenceError, coverage_results
 
 _ROOT = Path(__file__).resolve().parents[1]
 _CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
@@ -23,7 +21,14 @@ def _workflow(path: Path) -> dict[str, Any]:
     return document
 
 
-def _coverage_gate_script() -> str:
+def test_ci_coverage_step_uses_the_shared_evaluator() -> None:
+    """The CI lane and the lifecycle evaluator must share one floor check.
+
+    Integer cross-multiplication refuses to let binary floating-point
+    rounding turn a just-below ratio (e.g. 94.9999999999999999%) into a
+    passing 95.0%; the workflow invokes the shared tool instead of
+    duplicating that arithmetic.
+    """
     workflow = _workflow(_CI_WORKFLOW)
     coverage_step = next(
         step
@@ -32,46 +37,9 @@ def _coverage_gate_script() -> str:
         == "Unit tests with statement and branch coverage (integration deselected)"
     )
     run = str(coverage_step["run"])
-    heredoc = re.search(
-        r"<<'PY'\n(?P<script>.*?)\n\s*PY(?:\n|$)",
-        run,
-        flags=re.DOTALL,
-    )
-    assert heredoc is not None
-    return heredoc.group("script")
-
-
-def _execute_gate(
-    script: str,
-    totals: dict[str, int],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    (tmp_path / "coverage.json").write_text(
-        json.dumps({"totals": totals}), encoding="utf-8"
-    )
-    monkeypatch.chdir(tmp_path)
-    exec(compile(script, "<ci-coverage-gate>", "exec"), {})
-
-
-def test_ci_coverage_gate_cross_multiplies_exactly_like_the_evaluator(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Floating-point rates can round a below-floor ratio up to the floor.
-
-    With very large counts, ``100 * covered / total`` rounds to the exact
-    threshold in binary floating point even though the ratio is strictly below
-    it. The inline CI gate must cross-multiply integers, matching
-    ``tools/evaluate_ci_evidence.py``.
-    """
-    script = _coverage_gate_script()
-    assert "statement_floor = 95\n" in script
-    assert "branch_floor = 91\n" in script
-    assert "covered_lines * 100 >= num_statements * statement_floor" in script
-    assert "covered_branches * 100 >= num_branches * branch_floor" in script
-    assert "statement_rate" not in script
-    assert "branch_rate" not in script
+    assert "tools/evaluate_ci_evidence.py" in run
+    assert "--coverage coverage.json" in run
+    assert "<<'PY'" not in run
 
     passing = {
         "covered_lines": 95,
@@ -79,24 +47,23 @@ def test_ci_coverage_gate_cross_multiplies_exactly_like_the_evaluator(
         "covered_branches": 91,
         "num_branches": 100,
     }
-    _execute_gate(script, passing, tmp_path, monkeypatch)
     _, evaluator_passed = coverage_results({"totals": passing})
     assert evaluator_passed is True
 
     precision = 10**18
-    for label, covered_key, total_key, floor in (
-        ("statement", "covered_lines", "num_statements", 95),
-        ("branch", "covered_branches", "num_branches", 91),
+    for covered_key, total_key, floor in (
+        ("covered_lines", "num_statements", 95),
+        ("covered_branches", "num_branches", 91),
     ):
         below_floor = {
             **passing,
             total_key: precision,
             covered_key: floor * precision // 100 - 1,
         }
-        with pytest.raises(AssertionError, match=label):
-            _execute_gate(script, below_floor, tmp_path, monkeypatch)
         _, evaluator_passed = coverage_results({"totals": below_floor})
         assert evaluator_passed is False
+        with pytest.raises(EvidenceError):
+            coverage_results({"totals": {**passing, total_key: 0}})
 
 
 def test_release_ci_precondition_requires_a_successful_push_event_run() -> None:

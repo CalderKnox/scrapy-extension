@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import inspect
-import json
 import re
 import tomllib
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
+from tools.evaluate_ci_evidence import EvidenceError, coverage_results
 
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.backends.connectors import ConnectionManager
@@ -107,7 +107,7 @@ def test_pre_release_support_and_symbol_tiers_are_explicit() -> None:
     assert "Public surface is determined by the owning namespace" in _STABILITY
 
 
-def _coverage_gate_script() -> str:
+def _coverage_step_run() -> str:
     workflow = yaml.safe_load(
         (_REPOSITORY_ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8"
@@ -125,61 +125,48 @@ def _coverage_gate_script() -> str:
         if isinstance(run, str) and "--cov-report=json:coverage.json" in run
     ]
     assert len(coverage_runs) == 1
-    heredoc = re.search(
-        r"<<'PY'\n(?P<script>.*?)\n\s*PY(?:\n|$)",
-        coverage_runs[0],
-        flags=re.DOTALL,
-    )
-    assert heredoc is not None
-    return heredoc.group("script")
+    return coverage_runs[0]
 
 
-def _execute_coverage_gate(
-    script: str,
-    totals: dict[str, int],
-    temporary_directory: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    (temporary_directory / "coverage.json").write_text(
-        json.dumps({"totals": totals}), encoding="utf-8"
-    )
-    monkeypatch.chdir(temporary_directory)
-    exec(compile(script, "<ci-coverage-gate>", "exec"), {})
-
-
-def test_coverage_configuration_and_ci_floors_are_enforced_semantically(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_coverage_configuration_and_ci_floors_are_enforced_semantically() -> None:
     with (_REPOSITORY_ROOT / "pyproject.toml").open("rb") as stream:
         pyproject = tomllib.load(stream)
     coverage = pyproject["tool"]["coverage"]
     assert coverage["run"]["branch"] is True
     assert coverage["report"]["fail_under"] == 0
 
-    script = _coverage_gate_script()
+    run = _coverage_step_run()
+    assert "tools/evaluate_ci_evidence.py" in run
+    assert "--coverage coverage.json" in run
+    assert "<<'PY'" not in run
+
     exact_floors = {
         "covered_lines": 95,
         "num_statements": 100,
         "covered_branches": 91,
         "num_branches": 100,
     }
-    _execute_coverage_gate(script, exact_floors, tmp_path, monkeypatch)
+    _, passed = coverage_results({"totals": exact_floors})
+    assert passed is True
 
     below_statement_floor = {
         **exact_floors,
         "covered_lines": 9499,
         "num_statements": 10000,
     }
-    with pytest.raises(AssertionError):
-        _execute_coverage_gate(script, below_statement_floor, tmp_path, monkeypatch)
+    _, passed = coverage_results({"totals": below_statement_floor})
+    assert passed is False
 
     below_branch_floor = {
         **exact_floors,
         "covered_branches": 9099,
         "num_branches": 10000,
     }
-    with pytest.raises(AssertionError):
-        _execute_coverage_gate(script, below_branch_floor, tmp_path, monkeypatch)
+    _, passed = coverage_results({"totals": below_branch_floor})
+    assert passed is False
+
+    with pytest.raises(EvidenceError):
+        coverage_results({"totals": {**exact_floors, "num_statements": 0}})
 
 
 def test_configuration_error_families_match_runtime_boundaries() -> None:

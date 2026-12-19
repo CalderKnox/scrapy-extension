@@ -84,18 +84,25 @@ def benchmark_results(data: object) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coverage", type=Path, required=True)
-    parser.add_argument("--benchmark", type=Path, required=True)
+    parser.add_argument("--coverage", type=Path)
+    parser.add_argument("--benchmark", type=Path)
     args = parser.parse_args()
+    if args.coverage is None and args.benchmark is None:
+        parser.error("at least one of --coverage or --benchmark is required")
     try:
-        coverage_messages, passed = coverage_results(
-            read_json(args.coverage, "coverage")
-        )
-        benchmark_messages = benchmark_results(read_json(args.benchmark, "benchmark"))
+        messages: list[str] = []
+        passed = True
+        if args.coverage is not None:
+            coverage_messages, passed = coverage_results(
+                read_json(args.coverage, "coverage")
+            )
+            messages.extend(coverage_messages)
+        if args.benchmark is not None:
+            messages.extend(benchmark_results(read_json(args.benchmark, "benchmark")))
     except EvidenceError as error:
         print(f"CI evidence invalid: {error}", file=sys.stderr)
         return 1
-    print("\n".join(coverage_messages + benchmark_messages))
+    print("\n".join(messages))
     return 0 if passed else 1
 
 

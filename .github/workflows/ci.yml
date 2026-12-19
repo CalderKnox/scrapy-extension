@@ -203,35 +203,8 @@ jobs:
             tests/test_bench_serialization.py::test_serialize_deserialize_roundtrip \
             --benchmark-only --benchmark-warmup=off \
             --benchmark-json=benchmark-smoke.json -q
-          uv run --no-sync python - <<'PY'
-          import json
-          import math
-          from pathlib import Path
-
-          benchmarks = json.loads(
-              Path("benchmark-smoke.json").read_text(encoding="utf-8")
-          )["benchmarks"]
-          assert isinstance(benchmarks, list), (
-              f"benchmark results must be a list, got {type(benchmarks).__name__}"
-          )
-          assert len(benchmarks) == 5, (
-              f"expected 5 benchmark results, got {len(benchmarks)}"
-          )
-          # Mirror tools/evaluate_ci_evidence.py exactly so the smoke gate and
-          # the lifecycle evaluator cannot disagree on malformed timing data.
-          for index, result in enumerate(benchmarks, 1):
-              stats = result["stats"]
-              rounds = stats["rounds"]
-              mean = stats["mean"]
-              assert type(rounds) is int and rounds > 0, (
-                  f"benchmark result {index} stats.rounds must be a positive integer"
-              )
-              assert (
-                  type(mean) in (int, float)
-                  and mean >= 0
-                  and not (isinstance(mean, float) and not math.isfinite(mean))
-              ), f"benchmark result {index} stats.mean must be finite and nonnegative"
-          PY
+          uv run --no-sync python tools/evaluate_ci_evidence.py \
+            --benchmark benchmark-smoke.json
       - name: Build package artifacts from a clean tracked archive twice
         if: matrix.python-version == '3.11'
         shell: bash
@@ -462,57 +435,8 @@ jobs:
             --randomly-seed=1125147632 \
             --cov=scrapy_extension --cov-report=term-missing \
             --cov-report=json:coverage.json
-          uv run --no-sync python - <<'PY'
-          import json
-          from pathlib import Path
-
-          totals = json.loads(Path("coverage.json").read_text(encoding="utf-8"))["totals"]
-          covered_lines = totals["covered_lines"]
-          num_statements = totals["num_statements"]
-          covered_branches = totals["covered_branches"]
-          num_branches = totals["num_branches"]
-          # Validate counts before applying floors, matching
-          # tools/evaluate_ci_evidence.py so 0/0 or malformed evidence cannot
-          # satisfy a percentage comparison by accident.
-          for name, value in (
-              ("covered_lines", covered_lines),
-              ("num_statements", num_statements),
-              ("covered_branches", covered_branches),
-              ("num_branches", num_branches),
-          ):
-              assert type(value) is int and value >= 0, (
-                  f"coverage totals.{name} must be a nonnegative integer"
-              )
-          for covered_name, covered, total_name, total in (
-              ("covered_lines", covered_lines, "num_statements", num_statements),
-              ("covered_branches", covered_branches, "num_branches", num_branches),
-          ):
-              assert total > 0, (
-                  f"coverage totals.{total_name} must be a positive integer"
-              )
-              assert covered <= total, (
-                  f"coverage totals.{covered_name} exceeds {total_name}"
-              )
-          statement_floor = 95
-          branch_floor = 91
-          print(
-              f"statement coverage: {covered_lines}/{num_statements} "
-              f"(required >= {statement_floor}%)"
-          )
-          print(
-              f"branch coverage: {covered_branches}/{num_branches} "
-              f"(required >= {branch_floor}%)"
-          )
-          # Integer cross-multiplication refuses to let binary floating-point
-          # rounding turn a just-below ratio (e.g. 94.9999999999999999%) into
-          # a passing 95.0%. This matches tools/evaluate_ci_evidence.py.
-          assert covered_lines * 100 >= num_statements * statement_floor, (
-              "statement coverage floor failed"
-          )
-          assert covered_branches * 100 >= num_branches * branch_floor, (
-              "branch coverage floor failed"
-          )
-          PY
+          uv run --no-sync python tools/evaluate_ci_evidence.py \
+            --coverage coverage.json
       - name: Unit tests (integration deselected)
         if: matrix.python-version != '3.11'
         env:
