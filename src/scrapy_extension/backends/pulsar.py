@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from _thread import start_new_thread
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Condition, Event, Lock, Thread, current_thread
@@ -99,6 +99,10 @@ _MAX_IN_FLIGHT = 10_000
 _PULSAR_RECEIVE_BUFFER_SIZE = 100
 _PULSAR_RECEIVE_TIMEOUT_MS = 1_000
 _PULSAR_RECEIVE_SHUTDOWN_TIMEOUT = 1.0
+# Platform condition/event waits can overflow beyond the C ``time_t`` range.
+# Slice long finite caller budgets so arbitrarily large (but validated) timeouts
+# remain interruptible instead of raising ``OverflowError`` from ``Condition.wait``.
+_PULSAR_WAIT_SLICE_SECONDS = 60.0
 
 
 def _validate_queue_name_argument(
@@ -283,22 +287,74 @@ class _PulsarConsumerRetirement:
 
     topic: str
     client: Any
-    generation: int
     consumer: Any = None
     started: Event = field(default_factory=Event)
     completed: Event = field(default_factory=Event)
     worker: Thread | None = None
+    # True once some worker or caller owns the close, including low-level
+    # ``start_new_thread`` fallbacks that have no ``Thread`` handle.
+    worker_started: bool = False
     outcome_lock: Lock = field(default_factory=Lock)
     accepting_outcome: bool = True
     outcome_completed: bool = False
     control_error: BaseException | None = None
     generation_record: GenerationRecord[_PulsarGenerationHandles] | None = None
+    completion_callbacks: list[Callable[[], None]] = field(default_factory=list)
 
     def fence_and_collect(self) -> tuple[bool, BaseException | None]:
         """Stop late result publication and return the admitted close outcome."""
         with self.outcome_lock:
             self.accepting_outcome = False
             return self.outcome_completed, self.control_error
+
+    def add_completion_callback(self, callback: Callable[[], None]) -> bool:
+        """Queue one callback for close exit, or report already-completed.
+
+        Returns False when ``completed`` is already set so the caller can run
+        its action directly without waiting on a retired tombstone.
+        """
+        with self.outcome_lock:
+            if self.completed.is_set():
+                return False
+            self.completion_callbacks.append(callback)
+            return True
+
+
+class _PulsarDeferredClientClose:
+    """Close one client only after every tracked consumer close has exited."""
+
+    def __init__(self, close_client: Callable[[], None]) -> None:
+        self._close_client = close_client
+        self._lock = Lock()
+        self._pending: set[int] = set()
+        self._armed = False
+        self._started = False
+
+    def track(self, retirement: _PulsarConsumerRetirement) -> None:
+        """Track one consumer retirement that may still be closing."""
+        key = id(retirement)
+        with self._lock:
+            self._pending.add(key)
+        if not retirement.add_completion_callback(
+            lambda: self._retirement_finished(key)
+        ):
+            self._retirement_finished(key)
+
+    def _retirement_finished(self, key: int) -> None:
+        with self._lock:
+            self._pending.discard(key)
+            if not self._armed or self._pending or self._started:
+                return
+            self._started = True
+        self._close_client()
+
+    def arm(self) -> bool:
+        """Return True when deferred ownership owns the client close."""
+        with self._lock:
+            if not self._pending:
+                return False
+            self._armed = True
+            return True
 
 
 @dataclass
@@ -502,7 +558,11 @@ class PulsarBackend(Backend, QueueBackend):
         # Compatibility view for callers/tests that inspect the historical
         # single-consumer state. Message-token routing uses ``_consumers``.
         self._consumer: Any = None
-        self._deferred_receive_client: Any = None
+        # Clients whose same-thread receive callback re-entered disconnect while
+        # their close had to wait for that callback to return. Keyed by identity
+        # so overlapping reentrant disconnects from different generations cannot
+        # overwrite and leak an older deferred handle.
+        self._deferred_receive_clients: dict[int, Any] = {}
         self._subscribed_topic: str | None = None
         # Legacy single-slot for the ``ack(token=None)`` fallback path. Kept so
         # external callers that pop() then ack() without a token still work.
@@ -727,7 +787,7 @@ class PulsarBackend(Backend, QueueBackend):
     @contextmanager
     def _lease_generation(
         self, operation: str
-    ) -> Iterator[GenerationRecord[_PulsarGenerationHandles] | None]:
+    ) -> Generator[GenerationRecord[_PulsarGenerationHandles] | None, None, None]:
         """Lease a live Pulsar client for one blocking SDK operation.
 
         Direct private-handle injection remains supported for older integrations;
@@ -743,18 +803,14 @@ class PulsarBackend(Backend, QueueBackend):
         if current is None:
             yield None
             return
+        unavailable = False
         try:
             with self._generation_gate.lease(operation) as record:
                 yield record
         except GenerationUnavailable:
-            raise QueueError(
-                "Pulsar backend is disconnected.", operation=operation
-            ) from None
-
-    def _retire_generation(self) -> BaseException | None:
-        """Stop admission and drain admitted SDK work outside lifecycle locks."""
-        retired = self._generation_gate.retire()
-        return self._generation_gate.drain(retired)
+            unavailable = True
+        if unavailable:
+            raise QueueError("Pulsar backend is disconnected.", operation=operation)
 
     def _abort_failed_connect(
         self, client: Any, published_generation: int | None
@@ -782,6 +838,10 @@ class PulsarBackend(Backend, QueueBackend):
         consumers: dict[int, Any] = {}
         producers: dict[int, Any] = {}
         retired_generation = None
+        # A private candidate is always ours to close. A published client is
+        # ours only while this exact connect generation still owns it; after a
+        # concurrent disconnect/reconnect that teardown owns the old handle.
+        owns_client = published_generation is None
         if published_generation is None:
             # Construction completed but publication did not.  No public teardown
             # could have claimed this private candidate; the common cleanup below
@@ -793,6 +853,7 @@ class PulsarBackend(Backend, QueueBackend):
                     self._client is client
                     and self._lifecycle_generation == published_generation
                 ):
+                    owns_client = True
                     retired_generation = self._generation_gate.retire()
                     consumers = {
                         id(consumer): consumer for consumer in self._consumers.values()
@@ -818,6 +879,22 @@ class PulsarBackend(Backend, QueueBackend):
                             if retirement is None:
                                 retirement = self._new_consumer_retirement_locked(pump)
                             abort_retirements.append(retirement)
+                    if client is not None:
+                        # A terminal poll may have detached its pump after retiring
+                        # its consumer, leaving the close pending in a topic
+                        # tombstone. Claim those exact client retirements so abort
+                        # waits for the close instead of dropping ownership and
+                        # closing the client underneath it.
+                        claimed_retirements = {
+                            id(retirement) for retirement in abort_retirements
+                        }
+                        for retirement in self._consumer_retirements.values():
+                            if (
+                                retirement.client is client
+                                and id(retirement) not in claimed_retirements
+                            ):
+                                abort_retirements.append(retirement)
+                                claimed_retirements.add(id(retirement))
                     self._receive_pumps.clear()
                     # Replace, rather than clear, generation-local maps. An
                     # admitted operation retains the retired map until its lease
@@ -843,7 +920,9 @@ class PulsarBackend(Backend, QueueBackend):
         # Retire/drain before closing detached handles. The drain is outside the
         # lifecycle lock so an admitted operation can finish its publication.
         self._generation_gate.drain(retired_generation)
-        handles = [*consumers.values(), *producers.values(), client]
+        handles = [*consumers.values(), *producers.values()]
+        if owns_client:
+            handles.append(client)
         if retired_generation is not None:
             # Receive consumers are owned by their retirement tombstones. Only
             # producer candidates created after the detach need to be recovered
@@ -852,13 +931,21 @@ class PulsarBackend(Backend, QueueBackend):
                 if all(handle is not existing for existing in handles):
                     handles.append(handle)
         teardown_deadline = monotonic() + max(0.0, self._receive_shutdown_timeout)
-        close_errors, close_timeout_count = self._run_bounded_close_tasks(
-            *handles, deadline=teardown_deadline
-        )
-        # A driver close must never replace the connection failure currently being
-        # handled. The normal failure path logs after this helper returns.
-        cleanup_failure_count = len(close_errors) + close_timeout_count
-        for retirement in abort_retirements:
+        cleanup_failure_count = 0
+        close_timeout_logged = False
+        consumer_retirements = [
+            retirement
+            for retirement in abort_retirements
+            if retirement.consumer is not None
+        ]
+        post_handle_retirements = [
+            retirement
+            for retirement in abort_retirements
+            if retirement.consumer is None
+        ]
+
+        def await_retirement(retirement: _PulsarConsumerRetirement) -> None:
+            nonlocal cleanup_failure_count, close_timeout_logged
             try:
                 retirement.completed.wait(max(0.0, teardown_deadline - monotonic()))
             except BaseException:
@@ -869,7 +956,30 @@ class PulsarBackend(Backend, QueueBackend):
             completed, _control_error = retirement.fence_and_collect()
             if not completed:
                 cleanup_failure_count += 1
+                close_timeout_logged = True
                 self._log_close_shutdown_timeout()
+
+        # A blocked consumer close must not overlap client.close(). Placeholder
+        # tombstones without a consumer yet are waited after handle closure so
+        # client shutdown can still interrupt a blocked subscribe().
+        for retirement in consumer_retirements:
+            await_retirement(retirement)
+        if (
+            owns_client
+            and any(handle is client for handle in handles)
+            and self._defer_client_close_until_retirements(client, abort_retirements)
+        ):
+            handles = [handle for handle in handles if handle is not client]
+        close_errors, close_timeout_count = self._run_bounded_close_tasks(
+            *handles,
+            deadline=teardown_deadline,
+            report_timeout=not close_timeout_logged,
+        )
+        # A driver close must never replace the connection failure currently being
+        # handled. The normal failure path logs after this helper returns.
+        cleanup_failure_count += len(close_errors) + close_timeout_count
+        for retirement in post_handle_retirements:
+            await_retirement(retirement)
         for pump in pumps:
             worker = pump.worker
             if worker is not None and worker is not current_thread():
@@ -900,6 +1010,7 @@ class PulsarBackend(Backend, QueueBackend):
             }
             pumps = list(self._receive_pumps.values())
             disconnect_retirements: list[_PulsarConsumerRetirement] = []
+            client = self._client
             # Admission is stopped at the lifecycle linearization point. A receive
             # that completes after this fence cannot publish into its old buffer.
             # Every possibly live topic consumer receives a retirement tombstone
@@ -930,12 +1041,28 @@ class PulsarBackend(Backend, QueueBackend):
                     if retirement is None:
                         retirement = self._new_consumer_retirement_locked(pump)
                     disconnect_retirements.append(retirement)
-            client = self._client
-            if any(pump.receive_thread is current_thread() for pump in pumps):
+            if client is not None:
+                # A terminal poll can detach a failed pump from ``_receive_pumps``
+                # while its consumer close is still pending in the topic tombstone.
+                # Claim those exact client retirements so teardown waits for the
+                # close and fences its outcome instead of dropping ownership.
+                claimed_retirements = {
+                    id(retirement) for retirement in disconnect_retirements
+                }
+                for retirement in self._consumer_retirements.values():
+                    if (
+                        retirement.client is client
+                        and id(retirement) not in claimed_retirements
+                    ):
+                        disconnect_retirements.append(retirement)
+                        claimed_retirements.add(id(retirement))
+            if client is not None and any(
+                pump.receive_thread is current_thread() for pump in pumps
+            ):
                 # A same-thread receive callback re-entered disconnect. The client
                 # is part of that SDK call's handle graph too; defer it alongside
                 # the consumer until the callback returns.
-                self._deferred_receive_client = client
+                self._deferred_receive_clients[id(client)] = client
             self._lifecycle_generation += 1
             self._receive_pumps.clear()
             # Detach maps by replacement so the retired generation's record keeps
@@ -972,46 +1099,70 @@ class PulsarBackend(Backend, QueueBackend):
         # the SDK call has returned.
         teardown_deadline = monotonic() + max(0.0, self._receive_shutdown_timeout)
         close_error: BaseException | None = None
+        close_timeout_logged = False
 
         def finalize_handles() -> None:
             nonlocal close_error
             try:
-                handles_to_close = (
-                    [
-                        handle
-                        for handle in handles
-                        if handle is not self._deferred_receive_client
+                with self._lifecycle_lock:
+                    deferred_clients = tuple(self._deferred_receive_clients.values())
+                handles_to_close = [
+                    handle
+                    for handle in handles
+                    if all(handle is not deferred for deferred in deferred_clients)
+                ]
+                if (
+                    client is not None
+                    and any(handle is client for handle in handles_to_close)
+                    and self._defer_client_close_until_retirements(
+                        client, disconnect_retirements
+                    )
+                ):
+                    handles_to_close = [
+                        handle for handle in handles_to_close if handle is not client
                     ]
-                    if self._deferred_receive_client is not None
-                    else handles
-                )
                 # Consumers are first so close() interrupts any blocked sync receive.
                 self._close_detached_handles(
-                    *handles_to_close, deadline=teardown_deadline
+                    *handles_to_close,
+                    deadline=teardown_deadline,
+                    report_timeout=not close_timeout_logged,
                 )
             except BaseException as error:
                 close_error = error
 
-        generation_control_error = self._generation_gate.drain(
-            retired, finalize_handles
-        )
-
-        retirement_errors: list[BaseException] = []
-        generation_owned_by_caller = bool(
+        generation_owned_by_caller = (
             retired is not None
             and retired.active_threads is not None
             and retired.active_threads.get(current_thread().ident or -1, 0) > 0
         )
-        for retirement in disconnect_retirements:
-            if generation_owned_by_caller or any(
-                pump.retirement is retirement
-                and pump.receive_thread is current_thread()
-                for pump in pumps
-            ):
-                # This disconnect is running inside that worker's SDK receive
-                # callback. Waiting here would deadlock the callback before it can
-                # return and perform the deferred close.
-                continue
+        retirement_errors: list[BaseException] = []
+        caller_ident = current_thread().ident or -1
+
+        def retirement_owned_by_caller(
+            retirement: _PulsarConsumerRetirement,
+        ) -> bool:
+            if retirement.worker is current_thread():
+                return True
+            record = retirement.generation_record
+            return (
+                record is not None
+                and record.active_threads is not None
+                and record.active_threads.get(caller_ident, 0) > 0
+            )
+
+        def skip_retirement(retirement: _PulsarConsumerRetirement) -> bool:
+            return (
+                generation_owned_by_caller
+                or retirement_owned_by_caller(retirement)
+                or any(
+                    pump.retirement is retirement
+                    and pump.receive_thread is current_thread()
+                    for pump in pumps
+                )
+            )
+
+        def await_retirement(retirement: _PulsarConsumerRetirement) -> None:
+            nonlocal close_timeout_logged
             try:
                 retirement.completed.wait(max(0.0, teardown_deadline - monotonic()))
             except BaseException as error:
@@ -1021,9 +1172,40 @@ class PulsarBackend(Backend, QueueBackend):
                 retirement_errors.append(error)
             completed, outcome_error = retirement.fence_and_collect()
             if not completed:
+                close_timeout_logged = True
                 self._log_close_shutdown_timeout()
             elif outcome_error is not None:
                 retirement_errors.append(outcome_error)
+
+        if generation_owned_by_caller:
+            # The lease-releasing caller owns deferred handle cleanup. Do not wait
+            # on another thread's retirement from an SDK callback that may still
+            # be inside the close it triggered.
+            generation_control_error = self._generation_gate.drain(
+                retired, finalize_handles
+            )
+        else:
+            # Wait admitted SDK work before daemon retirements so leases can
+            # release without the shutdown budget being consumed while closing the
+            # consumer they still use.
+            generation_control_error = self._generation_gate.drain(retired)
+            consumer_retirements: list[_PulsarConsumerRetirement] = []
+            post_handle_retirements: list[_PulsarConsumerRetirement] = []
+            for retirement in disconnect_retirements:
+                if skip_retirement(retirement):
+                    continue
+                if retirement.consumer is None:
+                    post_handle_retirements.append(retirement)
+                else:
+                    consumer_retirements.append(retirement)
+            # A blocked consumer close must not overlap client.close(). Placeholder
+            # tombstones without a consumer yet are waited after handle closure so
+            # client shutdown can still interrupt a blocked subscribe().
+            for retirement in consumer_retirements:
+                await_retirement(retirement)
+            finalize_handles()
+            for retirement in post_handle_retirements:
+                await_retirement(retirement)
 
         join_error: BaseException | None = None
         for pump in pumps:
@@ -1074,7 +1256,10 @@ class PulsarBackend(Backend, QueueBackend):
             pass
 
     def _run_bounded_close_tasks(
-        self, *handles: Any, deadline: float | None = None
+        self,
+        *handles: Any,
+        deadline: float | None = None,
+        report_timeout: bool = True,
     ) -> tuple[list[BaseException], int]:
         """Close detached SDK handles concurrently within one finite join budget.
 
@@ -1140,16 +1325,19 @@ class PulsarBackend(Backend, QueueBackend):
             elif outcome_error is not None:
                 errors.append(outcome_error)
         errors.extend(management_errors)
-        if timeout_count:
+        if timeout_count and report_timeout:
             self._log_close_shutdown_timeout()
         return errors, timeout_count
 
     def _close_detached_handles(
-        self, *handles: Any, deadline: float | None = None
+        self,
+        *handles: Any,
+        deadline: float | None = None,
+        report_timeout: bool = True,
     ) -> None:
         """Close every detached handle, retaining the first control exception."""
         errors, _timeout_count = self._run_bounded_close_tasks(
-            *handles, deadline=deadline
+            *handles, deadline=deadline, report_timeout=report_timeout
         )
         primary_error: BaseException | None = None
         for error in errors:
@@ -1469,74 +1657,124 @@ class PulsarBackend(Backend, QueueBackend):
                     and self._receive_pumps.get(topic) is pump
                 )
                 if not generation_is_live:
-                    return None
-                # This check deliberately follows the lifecycle fence. A buffered
-                # record from a detached generation must never be extracted first
-                # and published after disconnect has cleared legacy/token state.
-                if pump.records:
-                    record = pump.records.popleft()
-                    if (
-                        pump.consumer is None
-                        or self._consumers.get(topic) is not pump.consumer
-                        or record.consumer is not pump.consumer
-                    ):
+                    # Another poll, disconnect, or a failed close already detached
+                    # this exact pump while this waiter was queued on it. Preserve
+                    # a shared terminal outcome, but never mutate retirement state:
+                    # the detached pump may have a replacement in ``_receive_pumps``
+                    # and its buffered records must not be published after detach.
+                    if pump.control_error is not None:
+                        terminal_error = pump.control_error
+                    elif pump.failed:
+                        terminal_error = QueueError(
+                            "Pulsar receive pump failed.",
+                            queue_name=topic,
+                            operation="pop",
+                        )
+                    else:
                         return None
-                    result = publish(record)
-                    pump.condition.notify_all()
-                    return result
-                if pump.control_error is not None:
-                    terminal_error = pump.control_error
-                elif pump.failed:
-                    terminal_error = QueueError(
-                        "Pulsar receive pump failed.",
-                        queue_name=topic,
-                        operation="pop",
-                    )
-
-                if terminal_error is not None:
-                    # Terminal worker state belongs to this exact live pump. Retire
-                    # it under the same lifecycle/condition fence used for record
-                    # extraction so a later poll can create a fresh consumer without
-                    # an old worker or disconnect removing its replacement.
-                    pump.accepting = False
-                    pump.records.clear()
-                    self._receive_pumps.pop(topic, None)
-                    retired_consumer = pump.consumer
-                    if (
-                        retired_consumer is not None
-                        and self._consumers.get(topic) is retired_consumer
-                    ):
-                        self._consumers.pop(topic, None)
-                    if (
-                        retired_consumer is not None
-                        and self._consumer is retired_consumer
-                    ):
-                        self._consumer = None
-                        self._subscribed_topic = None
-                        for active_topic, active_consumer in self._consumers.items():
-                            self._consumer = active_consumer
-                            self._subscribed_topic = active_topic
-                            break
-                    if retired_consumer is not None:
+                    if pump.consumer is not None:
                         retirement = pump.retirement
-                        if retirement is None:
-                            retirement = self._start_consumer_retirement_locked(
-                                pump, retired_consumer
-                            )
-                    pump.condition.notify_all()
-                elif deadline is None:
-                    return None
                 else:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        return None
+                    # This check deliberately follows the lifecycle fence. A
+                    # buffered record from a detached generation must never be
+                    # extracted first and published after disconnect has cleared
+                    # legacy/token state.
+                    if pump.records:
+                        record = pump.records.popleft()
+                        if (
+                            pump.consumer is None
+                            or self._consumers.get(topic) is not pump.consumer
+                            or record.consumer is not pump.consumer
+                        ):
+                            return None
+                        result = publish(record)
+                        pump.condition.notify_all()
+                        return result
+                    if pump.control_error is not None:
+                        terminal_error = pump.control_error
+                    elif pump.failed:
+                        terminal_error = QueueError(
+                            "Pulsar receive pump failed.",
+                            queue_name=topic,
+                            operation="pop",
+                        )
 
-                    # Retain the condition across lifecycle release and wait so worker
-                    # publication cannot be missed. Lock acquisition everywhere else
-                    # is lifecycle -> condition, while the wait holds no lifecycle.
-                    self._lifecycle_lock.release()
-                    lifecycle_held = False
-                    pump.condition.wait(remaining)
+                    if terminal_error is not None:
+                        # Terminal worker state belongs to this exact live pump.
+                        # Retire it under the same lifecycle/condition fence used
+                        # for record extraction so a later poll can create a fresh
+                        # consumer without an old worker or disconnect removing its
+                        # replacement.
+                        pump.accepting = False
+                        pump.records.clear()
+                        self._receive_pumps.pop(topic, None)
+                        retired_consumer = pump.consumer
+                        legacy_retired = retired_consumer is not None and (
+                            (
+                                self._last_delivery is not None
+                                and self._last_delivery[0] is retired_consumer
+                            )
+                            or (
+                                self._last_delivery is None
+                                and self._last_msg is not None
+                                and self._consumer is retired_consumer
+                            )
+                        )
+                        if legacy_retired:
+                            # The retired consumer can no longer settle its legacy
+                            # slot; replace or clear the delivery along with it.
+                            self._last_msg = None
+                            self._last_delivery = None
+                        if (
+                            retired_consumer is not None
+                            and self._consumers.get(topic) is retired_consumer
+                        ):
+                            self._consumers.pop(topic, None)
+                        if (
+                            retired_consumer is not None
+                            and self._consumer is retired_consumer
+                        ):
+                            self._consumer = None
+                            self._subscribed_topic = None
+                            for (
+                                active_topic,
+                                active_consumer,
+                            ) in self._consumers.items():
+                                self._consumer = active_consumer
+                                self._subscribed_topic = active_topic
+                                break
+                        if retired_consumer is not None:
+                            retirement = pump.retirement
+                            if retirement is None:
+                                current_generation = self._generation_gate.current
+                                admitted_generation = (
+                                    current_generation
+                                    if current_generation is not None
+                                    and current_generation.value.client is pump.client
+                                    and current_generation.value.lifecycle_generation
+                                    == pump.generation
+                                    else None
+                                )
+                                retirement = self._start_consumer_retirement_locked(
+                                    pump,
+                                    retired_consumer,
+                                    admitted_generation,
+                                )
+                        pump.condition.notify_all()
+                    elif deadline is None:
+                        return None
+                    else:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            return None
+
+                        # Retain the condition across lifecycle release and wait so
+                        # worker publication cannot be missed. Lock acquisition
+                        # everywhere else is lifecycle -> condition, while the wait
+                        # holds no lifecycle.
+                        self._lifecycle_lock.release()
+                        lifecycle_held = False
+                        pump.condition.wait(min(remaining, _PULSAR_WAIT_SLICE_SECONDS))
             finally:
                 if condition_held:
                     pump.condition.release()
@@ -1572,14 +1810,16 @@ class PulsarBackend(Backend, QueueBackend):
         pump: _PulsarReceivePump,
         consumer: Any = None,
         generation_record: GenerationRecord[_PulsarGenerationHandles] | None = None,
+        *,
+        worker_started: bool = False,
     ) -> _PulsarConsumerRetirement:
         """Publish one topic tombstone before an old consumer can be replaced."""
         retirement = _PulsarConsumerRetirement(
             topic=pump.topic,
             client=pump.client,
-            generation=pump.generation,
             consumer=consumer,
             generation_record=generation_record,
+            worker_started=worker_started,
         )
         pump.retirement = retirement
         self._consumer_retirements[pump.topic] = retirement
@@ -1593,14 +1833,20 @@ class PulsarBackend(Backend, QueueBackend):
     ) -> _PulsarConsumerRetirement:
         """Publish and start one consumer retirement under the lifecycle lock."""
         retirement = self._new_consumer_retirement_locked(
-            pump, consumer, generation_record
+            pump, consumer, generation_record, worker_started=True
         )
-        worker = Thread(
-            target=self._run_consumer_retirement,
-            args=(retirement,),
-            name="pulsar-failed-consumer-retirement",
-            daemon=True,
-        )
+        try:
+            worker = Thread(
+                target=self._run_consumer_retirement,
+                args=(retirement,),
+                name="pulsar-failed-consumer-retirement",
+                daemon=True,
+            )
+        except BaseException:
+            # No close worker was created; let a still-running pump finally own
+            # the consumer close instead of stranding the tombstone.
+            retirement.worker_started = False
+            raise
         retirement.worker = worker
         self._consumer_retirements[pump.topic] = retirement
         try:
@@ -1612,13 +1858,18 @@ class PulsarBackend(Backend, QueueBackend):
             # worker receives a low-level daemon fallback, so close still begins
             # without replacing the pump's already-selected terminal exception.
             if self._thread_definitely_unstarted(worker):
+                retirement.worker_started = True
                 retirement.worker = None
                 try:
                     start_new_thread(self._run_consumer_retirement, (retirement,))
                 except BaseException:
                     # With no worker available, conservatively retain the fence. A
                     # replacement subscription is less safe than a stuck tombstone.
-                    pass
+                    retirement.worker_started = False
+            else:
+                retirement.worker_started = True
+        else:
+            retirement.worker_started = True
         return retirement
 
     @staticmethod
@@ -1636,11 +1887,14 @@ class PulsarBackend(Backend, QueueBackend):
         control_error: BaseException | None = None,
     ) -> None:
         """Publish an admitted outcome, then release a no-longer-live topic fence."""
+        callbacks: list[Callable[[], None]] = []
         with retirement.outcome_lock:
             if retirement.accepting_outcome:
                 retirement.control_error = control_error
                 retirement.outcome_completed = True
-        retirement.completed.set()
+            retirement.completed.set()
+            callbacks = retirement.completion_callbacks
+            retirement.completion_callbacks = []
         try:
             with self._lifecycle_lock:
                 if self._consumer_retirements.get(retirement.topic) is retirement:
@@ -1649,9 +1903,45 @@ class PulsarBackend(Backend, QueueBackend):
             # The completed Event is authoritative. A later poll prunes a
             # tombstone even if an injected lifecycle-lock fault hit cleanup.
             pass
+        for callback in callbacks:
+            try:
+                callback()
+            except BaseException:
+                # Deferred cleanup is secondary to the completed retirement.
+                pass
+
+    def _defer_client_close_until_retirements(
+        self,
+        client: Any,
+        retirements: list[_PulsarConsumerRetirement],
+    ) -> bool:
+        """Hand client.close() to still-running consumer retirements.
+
+        Pulsar cannot safely close its client while a consumer retirement is
+        blocked in ``consumer.close()``. Deferring ownership to the last stuck
+        retirement keeps public teardown bounded while preserving the ordering.
+        """
+        candidates = [
+            retirement
+            for retirement in retirements
+            if retirement.client is client and retirement.consumer is not None
+        ]
+        if not candidates:
+            return False
+
+        def close_client() -> None:
+            self._run_bounded_close_tasks(
+                client, deadline=monotonic(), report_timeout=False
+            )
+
+        deferred = _PulsarDeferredClientClose(close_client)
+        for retirement in candidates:
+            deferred.track(retirement)
+        return deferred.arm()
 
     def _run_consumer_retirement(self, retirement: _PulsarConsumerRetirement) -> None:
         """Close one consumer and release its replacement fence after close exits."""
+        retirement.worker_started = True
         retirement.started.set()
         ordinary_failure = False
         control_error: BaseException | None = None
@@ -1690,6 +1980,7 @@ class PulsarBackend(Backend, QueueBackend):
                 return
             retirement.consumer = candidate
             retirement.worker = current_thread()
+            retirement.worker_started = True
         self._run_consumer_retirement(retirement)
 
     def _ensure_receive_pump(
@@ -1764,8 +2055,12 @@ class PulsarBackend(Backend, QueueBackend):
             if deadline is None:
                 return None
             remaining = deadline - monotonic()
-            if remaining <= 0 or not retirement.completed.wait(remaining):
+            if remaining <= 0:
                 return None
+            if not retirement.completed.wait(
+                min(remaining, _PULSAR_WAIT_SLICE_SECONDS)
+            ):
+                continue
 
     @staticmethod
     def _subscribe_pump_consumer(pump: _PulsarReceivePump) -> Any:
@@ -1933,18 +2228,23 @@ class PulsarBackend(Backend, QueueBackend):
             elif (
                 retirement is not None
                 and retirement.worker is None
+                and not retirement.worker_started
                 and retirement.consumer is pump.consumer
             ):
                 # A same-thread reentrant disconnect deliberately deferred this
-                # close until the SDK receive call returned.
+                # close until the SDK receive call returned. A fallback worker
+                # started with ``start_new_thread`` has no ``Thread`` object but
+                # still owns its close; ``worker_started`` keeps this path from
+                # closing the consumer a second time.
+                retirement.worker_started = True
                 retirement.worker = current_thread()
                 self._run_consumer_retirement(retirement)
             pump.stopped.set()
             deferred_client = None
             with self._lifecycle_lock:
-                if self._deferred_receive_client is pump.client:
-                    deferred_client = self._deferred_receive_client
-                    self._deferred_receive_client = None
+                deferred_key = id(pump.client)
+                if self._deferred_receive_clients.get(deferred_key) is pump.client:
+                    deferred_client = self._deferred_receive_clients.pop(deferred_key)
             if deferred_client is not None:
                 try:
                     deferred_client.close()
@@ -2018,8 +2318,12 @@ class PulsarBackend(Backend, QueueBackend):
                     f"Failed to ack Pulsar message: {e}", operation="ack"
                 ) from e
             else:
-                self._last_msg = None
-                self._last_delivery = None
+                # A reconnect during the broker call may already have armed the
+                # replacement generation's legacy slot; only clear the slot this
+                # settlement actually consumed.
+                if self._last_msg is message_value:
+                    self._last_msg = None
+                    self._last_delivery = None
 
     def _ack_token(self, token: _PulsarAckToken) -> None:
         """Ack the specific message identified by ``token``.
@@ -2117,8 +2421,11 @@ class PulsarBackend(Backend, QueueBackend):
                     f"Failed to nack Pulsar message: {e}", operation="nack"
                 ) from e
             else:
-                self._last_msg = None
-                self._last_delivery = None
+                # Preserve a replacement generation's legacy slot if reconnect
+                # happened while this settlement was in flight.
+                if self._last_msg is message_value:
+                    self._last_msg = None
+                    self._last_delivery = None
 
     def _nack_token(self, token: _PulsarAckToken) -> None:
         """Nack one token exactly once, retaining it after client failure."""

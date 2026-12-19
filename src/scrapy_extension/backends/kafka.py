@@ -17,7 +17,7 @@ import math
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -71,6 +71,7 @@ from scrapy_extension.exceptions import (
     QueueOutcomeIndeterminateError,
     backend_connection_error_boundary,
     configuration_error_boundary,
+    control_exception_traceback_boundary,
     queue_operation_error_boundary,
 )
 from scrapy_extension.settings import (
@@ -140,6 +141,25 @@ def _validate_queue_name_argument(
     _validate_logical_queue_name(queue_name)
 
 
+def _validate_push_arguments(
+    _backend: object,
+    queue_name: str,
+    item: bytes,
+    priority: float = 0.0,
+) -> None:
+    """Reject invalid priorities before any Kafka client or topic I/O."""
+    _validate_logical_queue_name(queue_name)
+    del item
+    valid_priority = False
+    if type(priority) in (int, float):
+        try:
+            valid_priority = math.isfinite(float(priority))
+        except (OverflowError, ValueError):
+            valid_priority = False
+    if not valid_priority:
+        raise ValueError("priority must be a finite non-boolean number")
+
+
 def _validate_pop_arguments(
     _backend: object,
     queue_name: str,
@@ -152,9 +172,7 @@ def _validate_pop_arguments(
     normalized = normalize_pop_timeout(timeout)
     milliseconds = normalized * 1000.0
     if not math.isfinite(milliseconds) or milliseconds > _KAFKA_MAX_POLL_TIMEOUT_MS:
-        raise ValueError(
-            f"timeout must be a finite non-negative number, got {timeout!r}"
-        )
+        raise ValueError("timeout must be a finite non-negative number")
 
 
 logger = logging.getLogger(__name__)
@@ -201,6 +219,7 @@ _KAFKA_CONNECTION_CHANGED_PUSH_MESSAGE = "Kafka connection changed during push."
 _KAFKA_CONNECTION_CHANGED_OPERATION_MESSAGE = (
     "Kafka connection changed during operation."
 )
+_KAFKA_INVALID_DELIVERY_RECORD_MESSAGE = "Kafka returned an invalid delivery record."
 
 
 class _KafkaConnectionAttemptFenced(RuntimeError):
@@ -225,6 +244,7 @@ _KAFKA_SAFE_QUEUE_MESSAGES: frozenset[str] = frozenset(
         _KAFKA_MIXED_MODE_ACK_REFUSED_MESSAGE,
         _KAFKA_CONNECTION_CHANGED_PUSH_MESSAGE,
         _KAFKA_CONNECTION_CHANGED_OPERATION_MESSAGE,
+        _KAFKA_INVALID_DELIVERY_RECORD_MESSAGE,
     }
 )
 
@@ -285,6 +305,7 @@ class _KafkaGenerationHandles:
     retired: bool = False
     legacy_record: Any = None
     rebalance_listener: Any = None
+    admin_io_lock: Any = None
 
 
 class _KafkaAckToken:
@@ -462,7 +483,6 @@ class KafkaBackend(Backend, QueueBackend):
         self._connection_snapshot: _KafkaConnectionSnapshot | None = None
         self._producer: KafkaProducer | None = None
         self._consumer: KafkaConsumer | None = None
-        self._consumer_auto_offset_reset: str | None = None
         # The same topic/partition/offset may be delivered again after reconnect.
         # Generation-scoped tokens keep late completions from touching that new
         # delivery on the replacement consumer.
@@ -504,6 +524,10 @@ class KafkaBackend(Backend, QueueBackend):
         # walks into not-yet-popped offsets or runs away on an empty set).
         self._high_water: dict[tuple[str, int], int] = {}
         self._admin_client: KafkaAdminClient | None = None
+        # kafka-python's KafkaAdminClient wraps KafkaClient (explicitly documented as
+        # not thread-safe). Serialize admin SDK calls per generation without holding
+        # this lock across delivery/connection state or another generation's teardown.
+        self._admin_io_lock = threading.RLock()
         # Cache known topics to avoid repeated existence checks
         self._known_topics: set[str] = set()
         self._known_topic_policies: dict[str, tuple[int, int, int, int]] = {}
@@ -713,13 +737,24 @@ class KafkaBackend(Backend, QueueBackend):
             # A complete producer/admin graph belongs to the current generation and
             # must never be replaced by a redundant or overlapping connect().
             if self._producer is not None and self._admin_client is not None:
-                self._publish_generation_locked()
-                return
+                current = self._generation_gate.current
+                if current is None or (
+                    current.value.producer is self._producer
+                    and current.value.admin_client is self._admin_client
+                ):
+                    self._publish_generation_locked()
+                    return
 
-            # A prior interrupted attempt can leave exactly one handle assigned.
-            # Detach it before beginning a fresh generation; otherwise a successful
-            # retry would overwrite and leak that residual client.
-            if self._producer is not None or self._admin_client is not None:
+            # A prior interrupted attempt or lazy consumer can leave a partial
+            # handle graph assigned (including a consumer-only compatibility
+            # generation from pop-before-connect). Detach it before beginning a
+            # fresh generation; otherwise a successful retry would overwrite and
+            # leak that residual client or leave it blocking publication.
+            if (
+                self._producer is not None
+                or self._admin_client is not None
+                or self._consumer is not None
+            ):
                 residual_cleanup_failed = self._abort_partial_connect(
                     suppress_process_control=True
                 )
@@ -729,8 +764,13 @@ class KafkaBackend(Backend, QueueBackend):
                 # generation. Never overwrite that callback-owned generation with
                 # this stale connect attempt.
                 if self._producer is not None and self._admin_client is not None:
-                    self._publish_generation_locked()
-                    return
+                    current = self._generation_gate.current
+                    if current is None or (
+                        current.value.producer is self._producer
+                        and current.value.admin_client is self._admin_client
+                    ):
+                        self._publish_generation_locked()
+                        return
 
             mode = getattr(self.config, "mode", None)
             if mode not in (
@@ -845,16 +885,19 @@ class KafkaBackend(Backend, QueueBackend):
         producer = (
             generation_handles.producer
             if generation_handles is not None
+            and generation_handles.producer is not None
             else self._producer
         )
         admin = (
             generation_handles.admin_client
             if generation_handles is not None
+            and generation_handles.admin_client is not None
             else self._admin_client
         )
         consumer = (
             generation_handles.consumer
             if generation_handles is not None
+            and generation_handles.consumer is not None
             else self._consumer
         )
         self._producer = None
@@ -879,15 +922,26 @@ class KafkaBackend(Backend, QueueBackend):
                 self._watermarks = {}
                 self._high_water = {}
             self._last_record = None
+            self._consumer_generation += 1
+            self._assignment_epoch += 1
+            self._subscribed_topic = None
+            self._known_topics = set()
+            self._known_topic_policies = {}
+            self._rebalance_listener = _KafkaRebalanceListener(self)
 
         ordinary_close_failed = False
         primary_error: BaseException | None = None
 
         def finalize() -> None:
             nonlocal ordinary_close_failed, primary_error
+            seen_ids: set[int] = set()
             for closer in (producer, consumer, admin):
                 if closer is None:
                     continue
+                identity = id(closer)
+                if identity in seen_ids:
+                    continue
+                seen_ids.add(identity)
                 try:
                     closer.close()
                 except Exception:
@@ -939,7 +993,10 @@ class KafkaBackend(Backend, QueueBackend):
             raise settings_error
         assert validated is not None
 
-        if validated.request_timeout_ms <= 0:
+        if (
+            validated.request_timeout_ms <= 0
+            or validated.request_timeout_ms > _KAFKA_MAX_POLL_TIMEOUT_MS
+        ):
             raise ConfigurationError(
                 _KAFKA_REQUEST_TIMEOUT_ERROR,
                 setting_name="request_timeout_ms",
@@ -1058,6 +1115,7 @@ class KafkaBackend(Backend, QueueBackend):
         # late old-generation topic check write into a newly connected client.
         self._known_topics = set(self._known_topics)
         self._known_topic_policies = dict(self._known_topic_policies)
+        self._admin_io_lock = threading.RLock()
         record = _KafkaGenerationHandles(
             producer=self._producer,
             admin_client=self._admin_client,
@@ -1065,6 +1123,7 @@ class KafkaBackend(Backend, QueueBackend):
             snapshot=snapshot,
             known_topics=self._known_topics,
             known_topic_policies=self._known_topic_policies,
+            admin_io_lock=self._admin_io_lock,
             consumer_generation=self._consumer_generation,
             assignment_epoch=self._assignment_epoch,
             active_attempts=self._active_attempts,
@@ -1086,6 +1145,33 @@ class KafkaBackend(Backend, QueueBackend):
         """Stop new operations before detaching compatibility mirrors."""
         return self._generation_gate.retire()
 
+    def _attach_injected_consumer_locked(
+        self,
+        generation: GenerationRecord[_KafkaGenerationHandles] | None,
+    ) -> None:
+        """Bind a compatibility-injected consumer to its accepting generation."""
+        if (
+            generation is None
+            or not generation.accepting
+            or generation.value.retired
+            or generation.value.consumer is not None
+            or self._consumer is None
+        ):
+            return
+        generation.value.consumer = self._consumer
+        generation.value.consumer_generation = self._consumer_generation
+        generation.value.assignment_epoch = self._assignment_epoch
+
+    def _resolve_consumer(self, handles: _KafkaGenerationHandles | None) -> Any:
+        """Return the consumer bound to ``handles`` with compatibility fallback."""
+        if handles is None:
+            return self._consumer
+        if handles.consumer is not None:
+            return handles.consumer
+        if handles.retired:
+            return None
+        return self._consumer
+
     @contextmanager
     def _lease_generation(
         self,
@@ -1093,7 +1179,7 @@ class KafkaBackend(Backend, QueueBackend):
         *,
         queue_name: str | None = None,
         allow_disconnected: bool = False,
-    ) -> Iterator[GenerationRecord[_KafkaGenerationHandles] | None]:
+    ) -> Generator[GenerationRecord[_KafkaGenerationHandles] | None, None, None]:
         """Lease one Kafka client graph for the full SDK operation.
 
         No lease record is created for a disconnected backend.  ``queue_len`` is
@@ -1124,6 +1210,12 @@ class KafkaBackend(Backend, QueueBackend):
                     operation=operation,
                 )
             if current is not None:
+                if operation in {"pop", "ack", "nack", "queue_len"}:
+                    # A producer/admin compatibility generation may predate an
+                    # injected consumer. Bind that exact object before leasing
+                    # so pop, settlement, and depth probes agree on one delivery
+                    # generation instead of silently skipping the consumer.
+                    self._attach_injected_consumer_locked(current)
                 # Compatibility callers may populate the legacy mirror after
                 # publication. Copy only into the accepting record; a retired
                 # record is never rebound to mutable live state.
@@ -1132,6 +1224,7 @@ class KafkaBackend(Backend, QueueBackend):
                     and self._last_record is not None
                 ):
                     current.value.legacy_record = self._last_record
+        unavailable = False
         try:
             if current is None:
                 yield None
@@ -1141,11 +1234,13 @@ class KafkaBackend(Backend, QueueBackend):
                 ) as record:
                     yield record
         except GenerationUnavailable:
+            unavailable = True
+        if unavailable:
             raise QueueError(
                 "Kafka backend is disconnected.",
                 queue_name=queue_name,
                 operation=operation,
-            ) from None
+            )
 
     def _build_common_config(
         self, snapshot: _KafkaConnectionSnapshot | None = None
@@ -1236,37 +1331,65 @@ class KafkaBackend(Backend, QueueBackend):
             config.update(self._build_client_security_config(snapshot))
         return config
 
-    def _connect_standalone(
-        self, snapshot: _KafkaConnectionSnapshot | None = None
+    def _connect_client_graph(
+        self, snapshot: _KafkaConnectionSnapshot, success_message: str
     ) -> None:
-        """Connect to standalone Kafka broker."""
-        snapshot = snapshot or self._connection_snapshot_or_capture()
+        """Construct and publish one complete producer/admin graph.
+
+        Every private candidate is closed if validation, fencing, or state
+        publication is interrupted, and a half-authored mirror is rolled back so
+        ``connect()``'s abort path cannot double-close the same handle.
+        """
         bootstrap = snapshot.bootstrap_servers
         producer_config = self._build_producer_config(snapshot)
         client_security_config = self._build_client_security_config(snapshot)
-
-        producer = KafkaProducer(**producer_config)
-        fenced = self._connect_attempt_is_fenced()
+        previous_producer = self._producer
+        previous_admin = self._admin_client
+        producer: Any = None
+        admin_client: Any = None
         try:
+            producer = KafkaProducer(**producer_config)
+            if producer is None:
+                raise BackendConnectionError(
+                    "KafkaBackend not connected: producer is None",
+                    backend_type="kafka",
+                )
+            fenced = self._connect_attempt_is_fenced()
             admin_client = KafkaAdminClient(
                 bootstrap_servers=bootstrap,
                 client_id="scrapy-extension-admin",
                 **client_security_config,
             )
+            if admin_client is None:
+                raise BackendConnectionError(
+                    "KafkaBackend not connected: admin client is None",
+                    backend_type="kafka",
+                )
+            fenced = fenced or self._connect_attempt_is_fenced()
+            if fenced:
+                raise _KafkaConnectionAttemptFenced()
+            self._producer = producer
+            self._admin_client = admin_client
+            self._log_success_diagnostic(success_message)
         except BaseException:
-            with contextlib.suppress(BaseException):
-                producer.close()
+            if producer is not None and self._producer is producer:
+                self._producer = previous_producer
+            if admin_client is not None and self._admin_client is admin_client:
+                self._admin_client = previous_admin
+            if producer is not None and producer is not previous_producer:
+                with contextlib.suppress(BaseException):
+                    producer.close()
+            if admin_client is not None and admin_client is not previous_admin:
+                with contextlib.suppress(BaseException):
+                    admin_client.close()
             raise
-        fenced = fenced or self._connect_attempt_is_fenced()
-        if fenced:
-            with contextlib.suppress(BaseException):
-                producer.close()
-            with contextlib.suppress(BaseException):
-                admin_client.close()
-            raise _KafkaConnectionAttemptFenced()
-        self._producer = producer
-        self._admin_client = admin_client
-        self._log_success_diagnostic("Connected to standalone Kafka")
+
+    def _connect_standalone(
+        self, snapshot: _KafkaConnectionSnapshot | None = None
+    ) -> None:
+        """Connect to standalone Kafka broker."""
+        snapshot = snapshot or self._connection_snapshot_or_capture()
+        self._connect_client_graph(snapshot, "Connected to standalone Kafka")
 
     def _connect_cluster(
         self, snapshot: _KafkaConnectionSnapshot | None = None
@@ -1276,32 +1399,7 @@ class KafkaBackend(Backend, QueueBackend):
         Uses cluster_brokers if configured, otherwise falls back to bootstrap_servers.
         """
         snapshot = snapshot or self._connection_snapshot_or_capture()
-        bootstrap = snapshot.bootstrap_servers
-        producer_config = self._build_producer_config(snapshot)
-        client_security_config = self._build_client_security_config(snapshot)
-
-        producer = KafkaProducer(**producer_config)
-        fenced = self._connect_attempt_is_fenced()
-        try:
-            admin_client = KafkaAdminClient(
-                bootstrap_servers=bootstrap,
-                client_id="scrapy-extension-admin",
-                **client_security_config,
-            )
-        except BaseException:
-            with contextlib.suppress(BaseException):
-                producer.close()
-            raise
-        fenced = fenced or self._connect_attempt_is_fenced()
-        if fenced:
-            with contextlib.suppress(BaseException):
-                producer.close()
-            with contextlib.suppress(BaseException):
-                admin_client.close()
-            raise _KafkaConnectionAttemptFenced()
-        self._producer = producer
-        self._admin_client = admin_client
-        self._log_success_diagnostic("Connected to Kafka cluster")
+        self._connect_client_graph(snapshot, "Connected to Kafka cluster")
 
     def _connect_confluent(
         self, snapshot: _KafkaConnectionSnapshot | None = None
@@ -1311,33 +1409,9 @@ class KafkaBackend(Backend, QueueBackend):
         Uses SASL/SSL authentication with Confluent-specific settings.
         """
         snapshot = snapshot or self._connection_snapshot_or_capture()
-        bootstrap = snapshot.bootstrap_servers
-        producer_config = self._build_producer_config(snapshot)
-        client_security_config = self._build_client_security_config(snapshot)
+        self._connect_client_graph(snapshot, "Connected to Confluent Cloud")
 
-        producer = KafkaProducer(**producer_config)
-        fenced = self._connect_attempt_is_fenced()
-        try:
-            admin_client = KafkaAdminClient(
-                bootstrap_servers=bootstrap,
-                client_id="scrapy-extension-admin",
-                **client_security_config,
-            )
-        except BaseException:
-            with contextlib.suppress(BaseException):
-                producer.close()
-            raise
-        fenced = fenced or self._connect_attempt_is_fenced()
-        if fenced:
-            with contextlib.suppress(BaseException):
-                producer.close()
-            with contextlib.suppress(BaseException):
-                admin_client.close()
-            raise _KafkaConnectionAttemptFenced()
-        self._producer = producer
-        self._admin_client = admin_client
-        self._log_success_diagnostic("Connected to Confluent Cloud")
-
+    @control_exception_traceback_boundary
     def disconnect(self) -> None:
         """Retire one generation, drain operations, then close its handles."""
         # Fence a constructor that is currently outside the lifecycle lock. The
@@ -1351,22 +1425,24 @@ class KafkaBackend(Backend, QueueBackend):
             producer = (
                 generation_handles.producer
                 if generation_handles is not None
+                and generation_handles.producer is not None
                 else self._producer
             )
             consumer = (
                 generation_handles.consumer
                 if generation_handles is not None
+                and generation_handles.consumer is not None
                 else self._consumer
             )
             admin_client = (
                 generation_handles.admin_client
                 if generation_handles is not None
+                and generation_handles.admin_client is not None
                 else self._admin_client
             )
             with self._delivery_lock:
                 self._producer = None
                 self._consumer = None
-                self._consumer_auto_offset_reset = None
                 self._admin_client = None
                 self._connection_snapshot = None
                 self._consumer_generation += 1
@@ -1398,6 +1474,7 @@ class KafkaBackend(Backend, QueueBackend):
                 self._last_record = None
                 self._known_topics = set()
                 self._known_topic_policies = {}
+                self._rebalance_listener = _KafkaRebalanceListener(self)
 
         cleanup_error: BaseException | None = None
 
@@ -1417,11 +1494,16 @@ class KafkaBackend(Backend, QueueBackend):
 
     @staticmethod
     def _close_detached_clients(*clients: Any) -> None:
-        """Close every detached client, retaining the first control exception."""
+        """Close every distinct detached client, retaining the first control error."""
         primary_error: BaseException | None = None
         ordinary_close_failed = False
+        seen_ids: set[int] = set()
         for client in clients:
             if client is not None:
+                identity = id(client)
+                if identity in seen_ids:
+                    continue
+                seen_ids.add(identity)
                 try:
                     client.close()
                 except Exception:
@@ -1452,7 +1534,8 @@ class KafkaBackend(Backend, QueueBackend):
             with self._lease_generation("ping") as generation:
                 if generation is None or generation.value.admin_client is None:
                     return False
-                generation.value.admin_client.list_topics()
+                with self._admin_io_lock_for(generation.value):
+                    generation.value.admin_client.list_topics()
                 return True
         except Exception:
             return False
@@ -1478,6 +1561,12 @@ class KafkaBackend(Backend, QueueBackend):
             "scrapy-", queue_name, snapshot.topic_name_generation
         )
 
+    def _admin_io_lock_for(self, handles: _KafkaGenerationHandles | None) -> Any:
+        """Return the admin-client I/O lock belonging to one generation."""
+        if handles is not None and handles.admin_io_lock is not None:
+            return handles.admin_io_lock
+        return self._admin_io_lock
+
     def _ensure_topic_exists(
         self,
         queue_name: str,
@@ -1499,6 +1588,16 @@ class KafkaBackend(Backend, QueueBackend):
         """
         _validate_logical_queue_name(queue_name)
         snapshot = snapshot or self._connection_snapshot_or_capture()
+        with self._admin_io_lock_for(handles):
+            self._ensure_topic_exists_locked(queue_name, snapshot, handles)
+
+    def _ensure_topic_exists_locked(
+        self,
+        queue_name: str,
+        snapshot: _KafkaConnectionSnapshot,
+        handles: _KafkaGenerationHandles | None,
+    ) -> None:
+        """Perform the cached topic check while its admin I/O lock is held."""
         topic_name = self._topic_name(queue_name, snapshot)
         partitions = snapshot.num_partitions
         replicas = snapshot.replication_factor
@@ -1728,7 +1827,7 @@ class KafkaBackend(Backend, QueueBackend):
         "push",
         "Failed to push Kafka message.",
         safe_messages=_KAFKA_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_push_arguments,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Push item to priority queue.
@@ -1832,6 +1931,7 @@ class KafkaBackend(Backend, QueueBackend):
                         record = self._poll_record(queue_name, timeout, handles)
                         if record is None:
                             return None
+                        value = record.value
                         if handles is None:
                             current = self._generation_gate.current
                             handles = current.value if current is not None else None
@@ -1842,7 +1942,7 @@ class KafkaBackend(Backend, QueueBackend):
                             # legacy direct-injection callers, but never publish an
                             # empty generation just to retain a diagnostic slot.
                             self._last_record = record
-                        return cast(bytes, record.value)
+                        return cast(bytes, value)
 
     @queue_operation_error_boundary(
         "pop",
@@ -1884,49 +1984,101 @@ class KafkaBackend(Backend, QueueBackend):
                         record = self._poll_record(queue_name, timeout, handles)
                         if record is None:
                             return (None, None)
+                        value = record.value
+                        topic = getattr(record, "topic", None)
+                        partition = getattr(record, "partition", None)
+                        offset = getattr(record, "offset", None)
+                        if (
+                            type(topic) is not str
+                            or not topic
+                            or type(partition) is not int
+                            or partition < 0
+                            or type(offset) is not int
+                            or offset < 0
+                        ):
+                            raise QueueError(
+                                _KAFKA_INVALID_DELIVERY_RECORD_MESSAGE,
+                                queue_name=queue_name,
+                                operation="pop",
+                            )
+                        if handles is None:
+                            current = self._generation_gate.current
+                            handles = current.value if current is not None else None
+                        in_flight_map = (
+                            handles.in_flight
+                            if handles is not None and handles.in_flight is not None
+                            else self._in_flight
+                        )
+                        watermarks_map = (
+                            handles.watermarks
+                            if handles is not None and handles.watermarks is not None
+                            else self._watermarks
+                        )
+                        high_water_map = (
+                            handles.high_water
+                            if handles is not None and handles.high_water is not None
+                            else self._high_water
+                        )
+                        active_attempts_map = (
+                            handles.active_attempts
+                            if handles is not None
+                            and handles.active_attempts is not None
+                            else self._active_attempts
+                        )
+                        attempts_by_partition = (
+                            handles.active_attempts_by_partition
+                            if handles is not None
+                            and handles.active_attempts_by_partition is not None
+                            else self._active_attempts_by_partition
+                        )
                         self._next_delivery_attempt += 1
                         token = _KafkaAckToken(
-                            partition=record.partition,
-                            offset=record.offset,
-                            topic=record.topic,
-                            consumer_generation=self._consumer_generation,
-                            assignment_epoch=self._assignment_epoch,
+                            partition=partition,
+                            offset=offset,
+                            topic=topic,
+                            consumer_generation=(
+                                handles.consumer_generation
+                                if handles is not None
+                                else self._consumer_generation
+                            ),
+                            assignment_epoch=(
+                                handles.assignment_epoch
+                                if handles is not None
+                                else self._assignment_epoch
+                            ),
                             delivery_attempt=self._next_delivery_attempt,
                         )
-                        topic_partition = (record.topic, record.partition)
+                        topic_partition = (topic, partition)
                         # KafkaConsumer.position(tp) points at the NEXT record to fetch after a
                         # poll, so it cannot seed the lowest unprocessed offset. Capture the first
                         # record actually handed to the application instead; this is the commit
                         # watermark base for the current in-flight cohort on this topic-partition.
-                        self._watermarks.setdefault(topic_partition, record.offset)
-                        self._in_flight[topic_partition].add(record.offset)
+                        watermarks_map.setdefault(topic_partition, offset)
+                        in_flight_map.setdefault(topic_partition, set()).add(offset)
                         attempt_key = self._attempt_key(token)
-                        previous_attempt = self._active_attempts.get(attempt_key)
+                        previous_attempt = active_attempts_map.get(attempt_key)
                         if previous_attempt is not None:
-                            previous_partition_attempts = (
-                                self._active_attempts_by_partition.get(topic_partition)
+                            previous_partition_attempts = attempts_by_partition.get(
+                                topic_partition
                             )
                             if previous_partition_attempts is not None:
                                 previous_partition_attempts.discard(previous_attempt)
-                        self._active_attempts[attempt_key] = token.delivery_attempt
-                        self._active_attempts_by_partition.setdefault(
-                            topic_partition, set()
-                        ).add(token.delivery_attempt)
+                        active_attempts_map[attempt_key] = token.delivery_attempt
+                        attempts_by_partition.setdefault(topic_partition, set()).add(
+                            token.delivery_attempt
+                        )
                         # Track the pop frontier so the watermark walk terminates at the highest
                         # popped offset (+1) on this topic-partition — never walks into
                         # not-yet-popped offsets and never runs away on an empty in-flight set.
-                        self._high_water[topic_partition] = max(
-                            self._high_water.get(topic_partition, 0),
-                            record.offset + 1,
+                        high_water_map[topic_partition] = max(
+                            high_water_map.get(topic_partition, 0),
+                            offset + 1,
                         )
                         # Keep an older legacy slot armed. Its offset remains in the
                         # same watermark cohort, so acking this token cannot skip it.
-                        if handles is None:
-                            current = self._generation_gate.current
-                            handles = current.value if current is not None else None
                         if self._last_record is not None and handles is not None:
                             handles.legacy_record = self._last_record
-                        return (record.value, token)
+                        return (value, token)
 
     def _poll_record(
         self,
@@ -1962,6 +2114,19 @@ class KafkaBackend(Backend, QueueBackend):
             ValueError: If ``queue_name`` is invalid.
         """
         _validate_logical_queue_name(queue_name)
+        if (
+            handles is not None
+            and handles.retired
+            and handles.consumer is None
+            and self._consumer is not None
+        ):
+            # A retired consumer-less generation must not adopt a live mirror
+            # consumer or replace its own public mirror during cleanup.
+            raise QueueError(
+                _KAFKA_CONNECTION_CHANGED_OPERATION_MESSAGE,
+                queue_name=queue_name,
+                operation="pop",
+            )
         created_consumer = False
         dynamic_lease_required = False
         consumer: Any = None
@@ -2017,7 +2182,6 @@ class KafkaBackend(Backend, QueueBackend):
                 if consumer is not None:
                     self._consumer_generation += 1
                     self._consumer = consumer
-                    self._consumer_auto_offset_reset = auto_offset_reset
                     if handles is not None:
                         if handles.retired:
                             raise QueueError(
@@ -2093,19 +2257,16 @@ class KafkaBackend(Backend, QueueBackend):
                     self._subscribed_topic = topic_name
 
                 # Poll for messages. The public validator already rejected
-                # non-finite and overflowing values; repeat the conversion guard
-                # so a direct helper call cannot pass infinity into the client.
-                milliseconds = timeout * 1000.0
+                # non-finite and overflowing values; revalidate the exact
+                # primitive type before arithmetic so a direct helper call
+                # cannot invoke hostile methods or pass infinity into the client.
+                normalized_timeout = normalize_pop_timeout(timeout)
+                milliseconds = normalized_timeout * 1000.0
                 if (
-                    isinstance(timeout, bool)
-                    or not isinstance(timeout, (int, float))
-                    or not math.isfinite(milliseconds)
+                    not math.isfinite(milliseconds)
                     or milliseconds > _KAFKA_MAX_POLL_TIMEOUT_MS
-                    or milliseconds < 0
                 ):
-                    raise ValueError(
-                        f"timeout must be a finite non-negative number, got {timeout!r}"
-                    )
+                    raise ValueError("timeout must be a finite non-negative number")
                 timeout_ms = int(milliseconds)
                 with self._consumer_io_lock:
                     messages = consumer.poll(timeout_ms=timeout_ms, max_records=1)
@@ -2147,7 +2308,6 @@ class KafkaBackend(Backend, QueueBackend):
         with self._delivery_lock:
             if self._consumer is consumer:
                 self._consumer = None
-                self._consumer_auto_offset_reset = None
                 self._subscribed_topic = None
                 self._consumer_generation += 1
                 self._assignment_epoch += 1
@@ -2167,13 +2327,16 @@ class KafkaBackend(Backend, QueueBackend):
                 and not generation_handles.retired
             ):
                 generation_handles.consumer = None
+                generation_handles.legacy_record = None
             if (
                 current is not None
                 and current.value.producer is None
                 and current.value.admin_client is None
                 and current.value.consumer is None
             ):
-                self._generation_gate.retire()
+                retired = self._generation_gate.retire()
+                if retired is current:
+                    retired.value.retired = True
         # A retired generation's finalizer owns a registered consumer. Closing it
         # here as well would make a callback-triggered teardown close the same SDK
         # handle twice. An unregistered constructor candidate remains ours.
@@ -2192,11 +2355,11 @@ class KafkaBackend(Backend, QueueBackend):
         offset bookkeeping; retain only the legacy slot in that case rather than
         letting a mock or malformed driver object poison the watermark maps.
         """
-        self._last_record = record
-        handles.legacy_record = record
         topic = getattr(record, "topic", None)
         partition = getattr(record, "partition", None)
         offset = getattr(record, "offset", None)
+        self._last_record = record
+        handles.legacy_record = record
         if (
             type(topic) is not str
             or type(partition) is not int
@@ -2305,7 +2468,7 @@ class KafkaBackend(Backend, QueueBackend):
                 if handles is not None and handles.legacy_record is not None
                 else self._last_record
             )
-            consumer = handles.consumer if handles is not None else self._consumer
+            consumer = self._resolve_consumer(handles)
             if consumer is None or legacy_record is None:
                 return
             record = legacy_record
@@ -2445,7 +2608,7 @@ class KafkaBackend(Backend, QueueBackend):
         if handles is not None:
             # A lease owns these exact maps after retirement; never dereference
             # the backend's replacement mirrors while the commit is in flight.
-            consumer = handles.consumer
+            consumer = self._resolve_consumer(handles)
             in_flight_map = handles.in_flight
             watermarks_map = handles.watermarks
             high_water_map = handles.high_water
@@ -2528,28 +2691,19 @@ class KafkaBackend(Backend, QueueBackend):
                         )
                     }
                 )
-        except KafkaError as e:
-            # Restore only the exact generation/epoch that still owns this
-            # attempt. A rebalance may have cleared these maps while the broker
-            # call was in flight; writing into that old map would resurrect state
-            # in a replacement assignment.
-            with self._delivery_lock:
-                generation_matches = token.consumer_generation == (
-                    handles.consumer_generation
-                    if handles is not None
-                    else self._consumer_generation
-                ) and token.assignment_epoch == (
-                    handles.assignment_epoch
-                    if handles is not None
-                    else self._assignment_epoch
-                )
-                if (
-                    self._token_is_active_locked(token, handles)
-                    or (compatibility_token and generation_matches)
-                ) and token.offset not in in_flight:
-                    in_flight.add(token.offset)
+        except Exception as e:
+            self._restore_token_offset_after_failed_commit_locked(
+                token, handles, in_flight, compatibility_token
+            )
             msg = f"Failed to ack Kafka message: {e}"
             raise QueueError(msg, operation="ack") from e
+        except BaseException:
+            # Process-control flow still needs the in-memory cohort restored so a
+            # resumed retry cannot skip the record when the commit never landed.
+            self._restore_token_offset_after_failed_commit_locked(
+                token, handles, in_flight, compatibility_token
+            )
+            raise
 
         with self._delivery_lock:
             generation_matches = token.consumer_generation == (
@@ -2584,6 +2738,33 @@ class KafkaBackend(Backend, QueueBackend):
                     _KAFKA_CONNECTION_CHANGED_OPERATION_MESSAGE,
                     operation="ack",
                 )
+
+    def _restore_token_offset_after_failed_commit_locked(
+        self,
+        token: _KafkaAckToken,
+        handles: _KafkaGenerationHandles | None,
+        in_flight: set[int],
+        compatibility_token: bool,
+    ) -> None:
+        """Restore one uncommitted offset only for the exact owning cohort."""
+        # A rebalance may have cleared these maps while the broker call was in
+        # flight; writing into that old map would resurrect state in a
+        # replacement assignment.
+        with self._delivery_lock:
+            generation_matches = token.consumer_generation == (
+                handles.consumer_generation
+                if handles is not None
+                else self._consumer_generation
+            ) and token.assignment_epoch == (
+                handles.assignment_epoch
+                if handles is not None
+                else self._assignment_epoch
+            )
+            if (
+                self._token_is_active_locked(token, handles)
+                or (compatibility_token and generation_matches)
+            ) and token.offset not in in_flight:
+                in_flight.add(token.offset)
 
     def _nack_unleased(
         self,
@@ -2624,11 +2805,7 @@ class KafkaBackend(Backend, QueueBackend):
             if not isinstance(token, _KafkaAckToken):
                 return
             with self._delivery_lock:
-                consumer = (
-                    admitted_handles.consumer
-                    if admitted_handles is not None
-                    else self._consumer
-                )
+                consumer = self._resolve_consumer(admitted_handles)
                 if consumer is None or not self._token_is_active_locked(
                     token, admitted_handles
                 ):
@@ -2671,11 +2848,7 @@ class KafkaBackend(Backend, QueueBackend):
                 and admitted_handles.legacy_record is not None
                 else self._last_record
             )
-            consumer = (
-                admitted_handles.consumer
-                if admitted_handles is not None
-                else self._consumer
-            )
+            consumer = self._resolve_consumer(admitted_handles)
             if consumer is None or record is None:
                 return
             topic_partition = (record.topic, record.partition)
@@ -2836,7 +3009,7 @@ class KafkaBackend(Backend, QueueBackend):
         # ``_delivery_lock`` across SDK code: a callback may re-enter
         # disconnect() while another teardown is retiring this generation.
         with self._delivery_lock:
-            consumer = handles.consumer if handles is not None else self._consumer
+            consumer = self._resolve_consumer(handles)
         if consumer is not None:
             try:
                 with self._consumer_io_lock:

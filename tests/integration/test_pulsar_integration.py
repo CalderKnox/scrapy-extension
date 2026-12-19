@@ -65,6 +65,10 @@ def test_push_pop_round_trip() -> None:
         backend.push(topic, payload)
         # Positive polls wait only on the local pump buffer for this budget.
         popped = backend.pop(topic, timeout=10.0)
-        assert popped == payload
+        try:
+            assert popped == payload
+        finally:
+            if popped is not None:
+                backend.ack(topic)
     finally:
         backend.disconnect()

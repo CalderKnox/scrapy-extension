@@ -15,9 +15,10 @@ import logging
 import ssl
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any, Literal, cast
 
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
@@ -58,7 +59,10 @@ from scrapy_extension.exceptions import (
     queue_operation_error_boundary,
 )
 from scrapy_extension.settings import RabbitMQMode, RabbitMQSettings
-from scrapy_extension.settings.rabbitmq import validate_rabbitmq_connection
+from scrapy_extension.settings.rabbitmq import (
+    validate_rabbitmq_connection,
+    validate_rabbitmq_virtual_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +96,6 @@ _RABBITMQ_SAFE_QUEUE_MESSAGES: frozenset[str] = frozenset(
 # signal, never the ack state). 10k is generous for normal CONCURRENT_REQUESTS
 # backpressure and tight enough to flag a real leak.
 _MAX_IN_FLIGHT = 10_000
-_RABBITMQ_GENERATION_CHANGED_MESSAGE = "RabbitMQ connection changed during operation."
 
 
 def _validate_queue_name_argument(
@@ -117,6 +120,50 @@ def _validate_pop_arguments(
     normalize_pop_timeout(timeout)
 
 
+def _rabbitmq_durable_push_error_boundary(
+    function: Callable[..., _QueuePushReceipt],
+) -> Callable[..., _QueuePushReceipt]:
+    """Redact direct durable-push failures without hiding policy rejections.
+
+    The public :meth:`RabbitMQBackend.push` has a terminal queue boundary, but
+    the connection manager calls :meth:`_push_with_durability` directly. This
+    boundary mirrors the public queue contract while passing through the
+    package-private ``_DurablePushRequired`` policy exception unchanged.
+    """
+
+    @wraps(function)
+    def wrapped(*args: Any, **kwargs: Any) -> _QueuePushReceipt:
+        _validate_queue_name_argument(*args, **kwargs)
+        caught_error: Exception | None = None
+        try:
+            return function(*args, **kwargs)
+        except _DurablePushRequired:
+            del args, kwargs
+            raise
+        except Exception as error:
+            caught_error = error
+        except BaseException:
+            del args, kwargs
+            raise
+
+        replacement_message = "Failed to push RabbitMQ message."
+        raw_args: object = None
+        if type(caught_error) is QueueError:
+            raw_args = caught_error.args
+            if (
+                type(raw_args) is tuple
+                and len(raw_args) == 1
+                and type(raw_args[0]) is str
+                and raw_args[0] in _RABBITMQ_SAFE_QUEUE_MESSAGES
+            ):
+                replacement_message = raw_args[0]
+        sanitized_error = QueueError(replacement_message, operation="push")
+        del args, kwargs, caught_error, raw_args, replacement_message
+        raise sanitized_error
+
+    return wrapped
+
+
 class _RabbitMQAckToken:
     """Opaque acknowledgement token for one channel-scoped delivery tag.
 
@@ -126,19 +173,35 @@ class _RabbitMQAckToken:
     on the current channel.
     """
 
-    __slots__ = ("_completed", "channel_generation", "delivery_tag", "queue_name")
+    __slots__ = (
+        "_completed",
+        "_settlement_in_progress",
+        "channel_generation",
+        "delivery_tag",
+        "generation_key",
+        "queue_name",
+    )
 
     def __init__(
         self,
         delivery_tag: int,
         channel_generation: int,
         queue_name: str | None = None,
+        *,
+        generation_key: object | None = None,
     ) -> None:
-        """Initialize a token for ``delivery_tag`` in one channel generation."""
+        """Initialize a token for ``delivery_tag`` in one channel generation.
+
+        ``generation_key`` is the opaque identity of the published admission
+        generation. ``None`` preserves compatibility for manually constructed
+        tokens, which settle against the current generation.
+        """
         self.delivery_tag = delivery_tag
         self.channel_generation = channel_generation
         self.queue_name = queue_name
+        self.generation_key = generation_key
         self._completed = False
+        self._settlement_in_progress = False
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, _RabbitMQAckToken):
@@ -147,10 +210,18 @@ class _RabbitMQAckToken:
             self.delivery_tag == other.delivery_tag
             and self.channel_generation == other.channel_generation
             and self.queue_name == other.queue_name
+            and self.generation_key is other.generation_key
         )
 
     def __hash__(self) -> int:
-        return hash((self.delivery_tag, self.channel_generation, self.queue_name))
+        return hash(
+            (
+                self.delivery_tag,
+                self.channel_generation,
+                self.queue_name,
+                id(self.generation_key),
+            )
+        )
 
     def __repr__(self) -> str:
         # Queue identities are caller-controlled and can contain URI-like or
@@ -315,11 +386,13 @@ class RabbitMQBackend(Backend, QueueBackend):
     @contextmanager
     def _lease_generation(
         self, operation: str, queue_name: str | None = None
-    ) -> Iterator[GenerationRecord[_RabbitMQGenerationHandles] | None]:
+    ) -> Generator[GenerationRecord[_RabbitMQGenerationHandles] | None, None, None]:
         """Lease one exact channel generation for the complete SDK operation."""
         with self._delivery_lock:
             current = self._generation_gate.current
-            if current is None and self._session_is_healthy_locked():
+            if current is not None and not self._handles_are_healthy(current.value):
+                current = None
+            elif current is None and self._session_is_healthy_locked():
                 self._publish_generation_locked()
                 current = self._generation_gate.current
             if current is not None:
@@ -339,17 +412,20 @@ class RabbitMQBackend(Backend, QueueBackend):
         if current is None:
             yield None
             return
+        unavailable = False
         try:
             with self._generation_gate.lease(
                 operation, queue_name=queue_name
             ) as record:
                 yield record
         except GenerationUnavailable:
+            unavailable = True
+        if unavailable:
             raise QueueError(
                 "RabbitMQ connection changed while waiting for a message",
                 queue_name=queue_name,
                 operation=operation,
-            ) from None
+            )
 
     @staticmethod
     def _generation_is_current(
@@ -364,15 +440,44 @@ class RabbitMQBackend(Backend, QueueBackend):
             return False
         _generation, session_channel = session
         try:
-            return bool(
+            if (
                 self._connection is not None
                 and self._connection.is_open
                 and session_channel is not None
                 and self._channel is session_channel
                 and getattr(session_channel, "is_open", False)
+            ):
+                return True
+            return False
+        except Exception:
+            return False
+
+    @staticmethod
+    def _handles_are_healthy(handles: _RabbitMQGenerationHandles) -> bool:
+        """Return whether an admitted generation's exact client handles are open."""
+        try:
+            return bool(
+                getattr(handles.connection, "is_open", False)
+                and getattr(handles.channel, "is_open", False)
             )
         except Exception:
             return False
+
+    def _mirrors_belong_to_handles_locked(
+        self, handles: _RabbitMQGenerationHandles
+    ) -> bool:
+        """Return whether the live mirrors still describe ``handles``."""
+        session = self._channel_session
+        if session is not None:
+            return (
+                session[0] == handles.channel_generation
+                and session[1] is handles.channel
+            )
+        return (
+            self._channel is handles.channel
+            and self._connection is handles.connection
+            and self._channel is not None
+        )
 
     def _capture_connect_intent(self) -> tuple[int, bool]:
         """Capture teardown epoch before waiting for the connect single-flight."""
@@ -482,7 +587,7 @@ class RabbitMQBackend(Backend, QueueBackend):
     def _capture_connection_snapshot(self) -> _RabbitMQConnectionSnapshot:
         """Capture and revalidate every value consumed by one connect attempt."""
         mode = self.config.mode
-        if mode not in (
+        if type(mode) is not RabbitMQMode or mode not in (
             RabbitMQMode.STANDALONE,
             RabbitMQMode.CLUSTER,
             RabbitMQMode.MIRRORED_QUEUES,
@@ -494,8 +599,14 @@ class RabbitMQBackend(Backend, QueueBackend):
 
         host = self.config.host
         port = self.config.port
+        raw_nodes = self.config.cluster_nodes
+        if type(raw_nodes) not in (list, tuple):
+            raise ConfigurationError(
+                "RabbitMQ cluster_nodes must be a list or tuple of host:port values.",
+                setting_name="cluster_nodes",
+            )
         try:
-            raw_cluster_nodes = tuple(self.config.cluster_nodes)
+            raw_cluster_nodes = tuple(raw_nodes)
         except TypeError:
             raise ConfigurationError(
                 "RabbitMQ cluster_nodes must be an iterable of host values.",
@@ -542,17 +653,13 @@ class RabbitMQBackend(Backend, QueueBackend):
                 setting_name="cluster_nodes",
             )
         if mode == RabbitMQMode.MIRRORED_QUEUES and (
-            not ha_mode or not ha_mode.strip()
+            type(ha_mode) is not str or not ha_mode.strip()
         ):
             raise ConfigurationError(
                 "RabbitMQ MIRRORED_QUEUES mode requires ha_mode.",
                 setting_name="ha_mode",
             )
-        if not isinstance(virtual_host, str) or not virtual_host.strip():
-            raise ConfigurationError(
-                "RabbitMQ virtual_host must be a non-empty string.",
-                setting_name="virtual_host",
-            )
+        validate_rabbitmq_virtual_host(virtual_host)
         integer_bounds = (
             ("heartbeat", heartbeat, 0),
             ("blocked_connection_timeout", blocked_connection_timeout, 0),
@@ -562,35 +669,32 @@ class RabbitMQBackend(Backend, QueueBackend):
             ("prefetch_size", prefetch_size, 0),
         )
         for setting_name, value, minimum in integer_bounds:
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            if type(value) is not int or value < minimum:
                 raise ConfigurationError(
                     f"RabbitMQ {setting_name} must be an integer >= {minimum}.",
                     setting_name=setting_name,
                 )
+        if heartbeat > 65535:
+            raise ConfigurationError(
+                "RabbitMQ heartbeat must be an integer between 0 and 65535.",
+                setting_name="heartbeat",
+            )
         for setting_name, value in (
             ("durable", durable),
             ("auto_delete", auto_delete),
             ("exclusive", exclusive),
         ):
-            if not isinstance(value, bool):
+            if type(value) is not bool:
                 raise ConfigurationError(
                     f"RabbitMQ {setting_name} must be a boolean.",
                     setting_name=setting_name,
                 )
-        if (
-            isinstance(max_priority, bool)
-            or not isinstance(max_priority, int)
-            or not 1 <= max_priority <= 255
-        ):
+        if type(max_priority) is not int or not 1 <= max_priority <= 255:
             raise ConfigurationError(
                 "RabbitMQ max_priority must be an integer between 1 and 255.",
                 setting_name="max_priority",
             )
-        if (
-            isinstance(delivery_mode, bool)
-            or not isinstance(delivery_mode, int)
-            or delivery_mode not in (1, 2)
-        ):
+        if type(delivery_mode) is not int or delivery_mode not in (1, 2):
             raise ConfigurationError(
                 "RabbitMQ delivery_mode must be either 1 or 2.",
                 setting_name="delivery_mode",
@@ -786,6 +890,8 @@ class RabbitMQBackend(Backend, QueueBackend):
         """
         if mode is None:
             mode = self.config.ssl_verify_mode
+        if type(mode) is not str:
+            return ssl.CERT_REQUIRED
         if mode == "CERT_NONE":
             return ssl.CERT_NONE
         if mode == "CERT_OPTIONAL":
@@ -934,7 +1040,7 @@ class RabbitMQBackend(Backend, QueueBackend):
             with self._delivery_lock:
                 retired_generation = self._generation_gate.retire()
                 old_channel, old_connection = self._detach_handles_locked()
-            self._generation_gate.drain(
+            control_error = self._generation_gate.drain(
                 retired_generation,
                 lambda: self._close_handles(
                     old_channel,
@@ -943,6 +1049,8 @@ class RabbitMQBackend(Backend, QueueBackend):
                     keep_connection=connection,
                 ),
             )
+            if control_error is not None:
+                raise control_error
             with self._delivery_lock:
                 self._publish_handles_locked(
                     connection,
@@ -1065,6 +1173,7 @@ class RabbitMQBackend(Backend, QueueBackend):
     def disconnect(self) -> None:
         """Retire a channel generation, drain SDK calls, then close its handles."""
         with self._retirement_lock:
+            detach_error: BaseException | None = None
             with self._delivery_lock:
                 self._lifecycle_epoch += 1
                 retired = self._generation_gate.retire()
@@ -1079,7 +1188,30 @@ class RabbitMQBackend(Backend, QueueBackend):
                     if generation_handles is not None
                     else self._connection
                 )
-                self._detach_handles_locked()
+                try:
+                    self._detach_handles_locked()
+                except BaseException as error:
+                    detach_error = error
+                    # An interrupt during mirror teardown must not lose the
+                    # detached handles or leave a replacement generation able to
+                    # observe stale mirrors. Finish clearing them, then drain and
+                    # close the exact handles this teardown owns.
+                    try:
+                        self._detach_handles_locked()
+                    except BaseException:
+                        for attribute, value in (
+                            ("_channel_session", None),
+                            ("_channel", None),
+                            ("_connection", None),
+                            ("_connection_snapshot", None),
+                            ("_declared_queues", set()),
+                            ("_last_delivery_tag", None),
+                            ("_last_delivery_queue", None),
+                            ("_in_flight_tags", set()),
+                            ("_in_flight_overflow_warned", False),
+                            ("_pending_deliveries", {}),
+                        ):
+                            object.__setattr__(self, attribute, value)
 
             cleanup_error: BaseException | None = None
 
@@ -1093,6 +1225,8 @@ class RabbitMQBackend(Backend, QueueBackend):
             control_error = self._generation_gate.drain(retired, finalize)
             if control_error is not None:
                 raise control_error
+            if detach_error is not None:
+                raise detach_error
             # A same-thread reentrant teardown defers this finalizer until the SDK
             # callback releases its lease. It must not inject a late close error into
             # that callback, so only synchronous cleanup errors are propagated here.
@@ -1248,6 +1382,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         """
         self._push_with_durability(queue_name, item, priority)
 
+    @_rabbitmq_durable_push_error_boundary
     def _push_with_durability(
         self,
         queue_name: str,
@@ -1302,7 +1437,7 @@ class RabbitMQBackend(Backend, QueueBackend):
                         priority=clamped_priority,
                         delivery_mode=delivery_mode,
                     )
-                    confirmed = channel.basic_publish(
+                    confirmed: object = channel.basic_publish(
                         exchange="",
                         routing_key=queue_name,
                         body=item,
@@ -1543,6 +1678,7 @@ class RabbitMQBackend(Backend, QueueBackend):
                                 delivery_tag,
                                 channel_generation,
                                 queue_name,
+                                generation_key=generation.key,
                             )
                             self._record_pending_delivery(
                                 queue_name, handles.pending_deliveries
@@ -1563,9 +1699,10 @@ class RabbitMQBackend(Backend, QueueBackend):
                                     operation="pop",
                                 )
                             # Keep compatibility mirrors coherent only while this
-                            # exact generation is still accepting admissions.
-                            self._last_delivery_tag = handles.last_delivery_tag
-                            self._last_delivery_queue = handles.last_delivery_queue
+                            # exact generation still owns the live mirrors.
+                            if self._mirrors_belong_to_handles_locked(handles):
+                                self._last_delivery_tag = handles.last_delivery_tag
+                                self._last_delivery_queue = handles.last_delivery_queue
                             return (body, token)
                     if deadline is None:
                         return (None, None)
@@ -1630,23 +1767,32 @@ class RabbitMQBackend(Backend, QueueBackend):
                 if token is not None:
                     if (
                         token._completed
+                        or token._settlement_in_progress
                         or token.channel_generation != handles.channel_generation
+                        or (
+                            token.generation_key is not None
+                            and token.generation_key is not generation.key
+                        )
                     ):
                         return
+                    token._settlement_in_progress = True
                     try:
-                        handles.channel.basic_ack(
-                            delivery_tag=token.delivery_tag, multiple=False
+                        try:
+                            handles.channel.basic_ack(
+                                delivery_tag=token.delivery_tag, multiple=False
+                            )
+                        except AMQPError as e:
+                            msg = f"Failed to ack RabbitMQ message: {e}"
+                            raise QueueError(
+                                msg, queue_name=queue_name, operation="ack"
+                            ) from e
+                        token._completed = True
+                        handles.in_flight_tags.discard(token)
+                        self._settle_pending_delivery(
+                            token.queue_name, handles.pending_deliveries
                         )
-                    except AMQPError as e:
-                        msg = f"Failed to ack RabbitMQ message: {e}"
-                        raise QueueError(
-                            msg, queue_name=queue_name, operation="ack"
-                        ) from e
-                    token._completed = True
-                    handles.in_flight_tags.discard(token)
-                    self._settle_pending_delivery(
-                        token.queue_name, handles.pending_deliveries
-                    )
+                    finally:
+                        token._settlement_in_progress = False
                     if not self._generation_is_current(generation):
                         raise QueueError(
                             "RabbitMQ connection changed during publish.",
@@ -1667,8 +1813,9 @@ class RabbitMQBackend(Backend, QueueBackend):
                 )
                 handles.last_delivery_tag = None
                 handles.last_delivery_queue = None
-                self._last_delivery_tag = None
-                self._last_delivery_queue = None
+                if self._mirrors_belong_to_handles_locked(handles):
+                    self._last_delivery_tag = None
+                    self._last_delivery_queue = None
                 if not self._generation_is_current(generation):
                     raise QueueError(
                         "RabbitMQ connection changed during publish.",
@@ -1706,23 +1853,32 @@ class RabbitMQBackend(Backend, QueueBackend):
                 if token is not None:
                     if (
                         token._completed
+                        or token._settlement_in_progress
                         or token.channel_generation != handles.channel_generation
+                        or (
+                            token.generation_key is not None
+                            and token.generation_key is not generation.key
+                        )
                     ):
                         return
+                    token._settlement_in_progress = True
                     try:
-                        handles.channel.basic_nack(
-                            delivery_tag=token.delivery_tag, requeue=True
+                        try:
+                            handles.channel.basic_nack(
+                                delivery_tag=token.delivery_tag, requeue=True
+                            )
+                        except AMQPError as e:
+                            msg = f"Failed to nack RabbitMQ message: {e}"
+                            raise QueueError(
+                                msg, queue_name=queue_name, operation="nack"
+                            ) from e
+                        token._completed = True
+                        handles.in_flight_tags.discard(token)
+                        self._settle_pending_delivery(
+                            token.queue_name, handles.pending_deliveries
                         )
-                    except AMQPError as e:
-                        msg = f"Failed to nack RabbitMQ message: {e}"
-                        raise QueueError(
-                            msg, queue_name=queue_name, operation="nack"
-                        ) from e
-                    token._completed = True
-                    handles.in_flight_tags.discard(token)
-                    self._settle_pending_delivery(
-                        token.queue_name, handles.pending_deliveries
-                    )
+                    finally:
+                        token._settlement_in_progress = False
                     if not self._generation_is_current(generation):
                         raise QueueError(
                             "RabbitMQ connection changed during publish.",
@@ -1745,8 +1901,9 @@ class RabbitMQBackend(Backend, QueueBackend):
                 )
                 handles.last_delivery_tag = None
                 handles.last_delivery_queue = None
-                self._last_delivery_tag = None
-                self._last_delivery_queue = None
+                if self._mirrors_belong_to_handles_locked(handles):
+                    self._last_delivery_tag = None
+                    self._last_delivery_queue = None
                 if not self._generation_is_current(generation):
                     raise QueueError(
                         "RabbitMQ connection changed during publish.",

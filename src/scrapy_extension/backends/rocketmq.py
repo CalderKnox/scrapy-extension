@@ -32,7 +32,7 @@ import threading
 import time
 from _thread import start_new_thread
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -79,11 +79,21 @@ _ROCKETMQ_SEND_TIMEOUT_ERROR = (
     "RocketMQ send_timeout must be an integer between 0 and 300000 milliseconds."
 )
 _ROCKETMQ_TOPIC_PREFIX_ERROR = "RocketMQ topic_prefix is invalid."
+_ROCKETMQ_CONSUMER_GROUP_ERROR = "RocketMQ consumer_group must be a non-empty string."
+_ROCKETMQ_MAX_MESSAGE_SIZE_SETTING_ERROR = (
+    "RocketMQ max_message_size must be a positive integer."
+)
+_ROCKETMQ_INVISIBLE_DURATION_ERROR = (
+    "RocketMQ invisible_duration must be an integer between 10 and 43200 seconds."
+)
 _ROCKETMQ_SAFE_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
     {
         ROCKETMQ_NAMESRV_ENDPOINTS_ERROR,
         _ROCKETMQ_SEND_TIMEOUT_ERROR,
         _ROCKETMQ_TOPIC_PREFIX_ERROR,
+        _ROCKETMQ_CONSUMER_GROUP_ERROR,
+        _ROCKETMQ_MAX_MESSAGE_SIZE_SETTING_ERROR,
+        _ROCKETMQ_INVISIBLE_DURATION_ERROR,
         "Unsupported RocketMQ mode.",
         "Cloud mode requires access_key and secret_key.",
     }
@@ -168,6 +178,10 @@ _MAX_REQUEST_TIMEOUT_S = 300
 # SDK must not make ``disconnect`` wait forever for cleanup or the daemon pump.
 _CLIENT_SHUTDOWN_JOIN_TIMEOUT_S = 1.0
 _RECEIVE_PUMP_JOIN_TIMEOUT_S = 1.0
+# Platform condition waits can overflow beyond the C ``time_t`` range. Slice
+# long caller budgets so a valid large timeout stays interruptible instead of
+# raising ``OverflowError`` from ``Condition.wait``.
+_RECEIVE_WAIT_SLICE_SECONDS = 60.0
 
 
 def _validate_queue_name_argument(
@@ -215,6 +229,40 @@ def _validate_send_timeout(send_timeout: object) -> int:
             setting_name="send_timeout",
         )
     return send_timeout
+
+
+def _validate_consumer_group(consumer_group: object) -> str:
+    """Revalidate the mutable consumer group before constructing a client."""
+    if type(consumer_group) is not str or not consumer_group.strip():
+        raise ConfigurationError(
+            _ROCKETMQ_CONSUMER_GROUP_ERROR,
+            setting_name="consumer_group",
+        )
+    return consumer_group
+
+
+def _validate_max_message_size(max_message_size: object) -> int:
+    """Revalidate the mutable client-side message size cap."""
+    if type(max_message_size) is not int or max_message_size <= 0:
+        raise ConfigurationError(
+            _ROCKETMQ_MAX_MESSAGE_SIZE_SETTING_ERROR,
+            setting_name="max_message_size",
+        )
+    return max_message_size
+
+
+def _validate_invisible_duration(invisible_duration: object) -> int:
+    """Revalidate the mutable broker delivery lease duration."""
+    if (
+        type(invisible_duration) is not int
+        or invisible_duration < _MIN_INVISIBLE_DURATION
+        or invisible_duration > 12 * 60 * 60
+    ):
+        raise ConfigurationError(
+            _ROCKETMQ_INVISIBLE_DURATION_ERROR,
+            setting_name="invisible_duration",
+        )
+    return invisible_duration
 
 
 class _RocketMQCleanupResult:
@@ -363,7 +411,11 @@ class RocketMQBackend(Backend, QueueBackend):
         self._receive_stop: threading.Event | None = None
         self._receive_consumer: Any = None
         self._receive_call_thread: threading.Thread | None = None
-        self._deferred_receive_consumer: Any = None
+        # Consumers whose same-thread receive callback re-entered disconnect while
+        # their shutdown had to wait for that callback to return. Keyed by identity
+        # so overlapping reentrant disconnects from different generations cannot
+        # overwrite and leak an older deferred handle.
+        self._deferred_receive_consumers: dict[int, Any] = {}
         self._receive_generation = 0
         self._receive_snapshot: _RocketMQOperationSnapshot | None = None
         self._selected_topic: str | None = None
@@ -393,8 +445,10 @@ class RocketMQBackend(Backend, QueueBackend):
         """Capture and validate naming and delivery settings for a generation."""
         return _RocketMQOperationSnapshot(
             topic_prefix=_validate_topic_prefix(self.config.topic_prefix),
-            max_message_size=self.config.max_message_size,
-            invisible_duration=self.config.invisible_duration,
+            max_message_size=_validate_max_message_size(self.config.max_message_size),
+            invisible_duration=_validate_invisible_duration(
+                self.config.invisible_duration
+            ),
         )
 
     def _publish_generation_locked(self, *, allow_empty: bool = False) -> None:
@@ -413,10 +467,26 @@ class RocketMQBackend(Backend, QueueBackend):
             )
         )
 
+    @staticmethod
+    def _attach_injected_consumer_locked(
+        generation_record: GenerationRecord[_RocketMQGenerationHandles] | None,
+        consumer: Any,
+        generation: int,
+    ) -> None:
+        """Bind a compatibility-injected consumer to an accepting generation."""
+        if (
+            generation_record is not None
+            and generation_record.accepting
+            and generation_record.value.consumer is None
+            and consumer is not None
+        ):
+            generation_record.value.consumer = consumer
+            generation_record.value.consumer_generation = generation
+
     @contextmanager
     def _lease_generation(
         self, operation: str
-    ) -> Iterator[GenerationRecord[_RocketMQGenerationHandles] | None]:
+    ) -> Generator[GenerationRecord[_RocketMQGenerationHandles] | None, None, None]:
         """Lease a RocketMQ handle for the complete SDK operation."""
         with self._connection_lock:
             current = self._generation_gate.current
@@ -432,18 +502,26 @@ class RocketMQBackend(Backend, QueueBackend):
                 if has_required_graph:
                     self._publish_generation_locked()
                 current = self._generation_gate.current
+            if current is not None and operation in {"ack", "nack"}:
+                # A producer-only compatibility generation may predate the injected
+                # consumer. Bind that exact object before leasing so settlement sees
+                # one coherent consumer generation.
+                self._attach_injected_consumer_locked(
+                    current, self._consumer, self._consumer_generation
+                )
         if current is None:
             # Preserve direct-injection compatibility; the existing public
             # connected guards produce the stable QueueError for this case.
             yield None
             return
+        unavailable = False
         try:
             with self._generation_gate.lease(operation) as record:
                 yield record
         except GenerationUnavailable:
-            raise QueueError(
-                "RocketMQ backend is disconnected", operation=operation
-            ) from None
+            unavailable = True
+        if unavailable:
+            raise QueueError("RocketMQ backend is disconnected", operation=operation)
 
     @import_error_traceback_boundary
     @backend_connection_error_boundary(
@@ -506,7 +584,7 @@ class RocketMQBackend(Backend, QueueBackend):
         namesrv_address = self.config.namesrv_address
         access_key = self.config.access_key
         secret_key = self.config.secret_key
-        consumer_group = self.config.consumer_group
+        consumer_group = _validate_consumer_group(self.config.consumer_group)
         send_timeout = _validate_send_timeout(self.config.send_timeout)
         tls_enabled = self.config.tls_enabled
         allow_remote_plaintext = self.config.allow_remote_plaintext
@@ -642,12 +720,15 @@ class RocketMQBackend(Backend, QueueBackend):
         except BaseException:
             pass
 
-    def _fence_receive_pump_unlocked(self) -> threading.Thread | None:
-        """Fence pump admission and discard, but never settle, local deliveries."""
+    def _fence_receive_pump_unlocked(
+        self,
+    ) -> tuple[threading.Thread | None, threading.Event | None]:
+        """Fence pump admission and discard, returning its worker and stop event."""
         with self._receive_condition:
             worker = self._receive_worker
-            if self._receive_stop is not None:
-                self._receive_stop.set()
+            stop = self._receive_stop
+            if stop is not None:
+                stop.set()
             self._receive_buffer.clear()
             self._receive_failed = False
             self._receive_control_error = None
@@ -657,7 +738,7 @@ class RocketMQBackend(Backend, QueueBackend):
             self._selected_topic = None
             self._receive_demand = 0
             self._receive_condition.notify_all()
-            return worker
+            return worker, stop
 
     @staticmethod
     def _thread_definitely_unstarted(worker: threading.Thread) -> bool:
@@ -669,7 +750,9 @@ class RocketMQBackend(Backend, QueueBackend):
             return False
 
     def _finish_receive_pump_shutdown(
-        self, worker: threading.Thread | None
+        self,
+        worker: threading.Thread | None,
+        stop: Any = None,
     ) -> tuple[bool, BaseException | None]:
         """Bound the detached-worker join and retain a control failure."""
         join_error: BaseException | None = None
@@ -697,15 +780,19 @@ class RocketMQBackend(Backend, QueueBackend):
                 # Its captured stop event and generation identity fence all late
                 # results; a reconnect may therefore install a fresh pump without
                 # stale publication or the old worker clearing the replacement
-                # reference.
+                # reference. Only the exact fenced stop event may be cleared: a
+                # reconnect may already have installed a replacement pump while
+                # this old worker was still unwinding.
                 if self._receive_worker is worker:
                     self._receive_worker = None
-                    self._receive_stop = None
+                    if self._receive_stop is stop:
+                        self._receive_stop = None
                 elif worker is None and self._receive_worker is None:
                     # No replacement was installed while cleanup ran. Do not
                     # clear a newer generation's stop event by unconditional
                     # mirror assignment.
-                    self._receive_stop = None
+                    if self._receive_stop is stop:
+                        self._receive_stop = None
                 self._receive_condition.notify_all()
         except BaseException as error:
             if join_error is None:
@@ -728,7 +815,7 @@ class RocketMQBackend(Backend, QueueBackend):
         self._last_msg = None
         self._last_delivery = None
         self._connection_snapshot = None
-        worker = self._fence_receive_pump_unlocked()
+        worker, stop = self._fence_receive_pump_unlocked()
         # The helper is called while connection setup owns the lifecycle lock;
         # drain after detaching the mirrors so an admitted operation can finish
         # without re-entering that lock.
@@ -738,7 +825,9 @@ class RocketMQBackend(Backend, QueueBackend):
             (producer, "producer"),
             suppress_control_errors=True,
         )
-        worker_stopped, _pump_control_error = self._finish_receive_pump_shutdown(worker)
+        worker_stopped, _pump_control_error = self._finish_receive_pump_shutdown(
+            worker, stop
+        )
         return cleanup_failed or not worker_stopped
 
     @control_exception_traceback_boundary
@@ -764,11 +853,13 @@ class RocketMQBackend(Backend, QueueBackend):
             producer = (
                 generation_handles.producer
                 if generation_handles is not None
+                and generation_handles.producer is not None
                 else self._producer
             )
             consumer = (
                 generation_handles.consumer
                 if generation_handles is not None
+                and generation_handles.consumer is not None
                 else self._consumer
             )
             self._producer = None
@@ -786,9 +877,9 @@ class RocketMQBackend(Backend, QueueBackend):
                     self._receive_call_thread is threading.current_thread()
                     and self._receive_consumer is consumer
                 )
-                if defer_receive_shutdown:
-                    self._deferred_receive_consumer = consumer
-            worker = self._fence_receive_pump_unlocked()
+                if defer_receive_shutdown and consumer is not None:
+                    self._deferred_receive_consumers[id(consumer)] = consumer
+            worker, stop = self._fence_receive_pump_unlocked()
 
         # Do not hold connection_lock while draining an admitted producer/ack
         # operation. A bounded caller wait never releases this authoritative lease.
@@ -816,7 +907,9 @@ class RocketMQBackend(Backend, QueueBackend):
         generation_control_error = self._generation_gate.drain(
             retired, finalize_clients
         )
-        worker_stopped, pump_control_error = self._finish_receive_pump_shutdown(worker)
+        worker_stopped, pump_control_error = self._finish_receive_pump_shutdown(
+            worker, stop
+        )
         if generation_control_error is not None:
             # The drain wait precedes detached shutdown and pump joining. Preserve
             # that earlier primary control signal over later cleanup signals.
@@ -1071,10 +1164,13 @@ class RocketMQBackend(Backend, QueueBackend):
         try:
             worker.start()
         except BaseException:
-            # ``Thread.start`` may fail before assigning an identity. Roll back
-            # only our candidate so disconnect never tries to join an unstarted
-            # worker and a later operation may retry this still-current generation.
-            if self._receive_worker is worker:
+            # ``Thread.start`` may launch the target and then raise. Retain the
+            # candidate whenever launch is ambiguous so the live pump keeps
+            # ownership and disconnect can still join it; only a definitely
+            # unstarted worker may be rolled back for a later retry.
+            if self._receive_worker is worker and self._thread_definitely_unstarted(
+                worker
+            ):
                 self._receive_worker = None
             self._receive_condition.notify_all()
             raise
@@ -1178,9 +1274,13 @@ class RocketMQBackend(Backend, QueueBackend):
             with self._receive_condition:
                 if self._receive_worker is threading.current_thread():
                     self._receive_worker = None
-                if self._deferred_receive_consumer is consumer:
-                    deferred_consumer = self._deferred_receive_consumer
-                    self._deferred_receive_consumer = None
+                    if self._receive_stop is stop:
+                        self._receive_stop = None
+                deferred_key = id(consumer)
+                if self._deferred_receive_consumers.get(deferred_key) is consumer:
+                    deferred_consumer = self._deferred_receive_consumers.pop(
+                        deferred_key
+                    )
                 self._receive_condition.notify_all()
             if deferred_consumer is not None:
                 try:
@@ -1214,6 +1314,9 @@ class RocketMQBackend(Backend, QueueBackend):
             if consumer is None:
                 error = "RocketMQBackend not connected: consumer is None"
                 raise QueueError(error, queue_name=queue_name, operation="pop")
+            self._attach_injected_consumer_locked(
+                generation_record, consumer, generation
+            )
             with self._receive_condition:
                 if self._selected_topic not in (None, topic_name):
                     raise QueueError(
@@ -1273,7 +1376,9 @@ class RocketMQBackend(Backend, QueueBackend):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return (None, consumer, generation)
-                self._receive_condition.wait(timeout=remaining)
+                self._receive_condition.wait(
+                    timeout=min(remaining, _RECEIVE_WAIT_SLICE_SECONDS)
+                )
 
     def _receive_message(self, queue_name: str, timeout: float) -> Any | None:
         """Take a locally pumped message without acknowledging it."""
@@ -1285,7 +1390,7 @@ class RocketMQBackend(Backend, QueueBackend):
     ) -> bool:
         """Check the delivery's gate identity before publishing compatibility state."""
         current = self._generation_gate.current
-        return bool(
+        return (
             current is not None
             and current.accepting
             and current.value.consumer is consumer
@@ -1401,16 +1506,12 @@ class RocketMQBackend(Backend, QueueBackend):
     def _ack_token(self, token: _RocketMQAckToken) -> None:
         """Ack one token while retaining its admitted consumer generation."""
         with self._lease_generation("ack") as generation:
-            selected_consumer = (
-                generation.value.consumer
-                if generation is not None and generation.value.consumer is not None
-                else self._consumer
-            )
-            expected_generation = (
-                generation.value.consumer_generation
-                if generation is not None
-                else self._consumer_generation
-            )
+            if generation is not None and generation.value.consumer is not None:
+                selected_consumer = generation.value.consumer
+                expected_generation = generation.value.consumer_generation
+            else:
+                selected_consumer = self._consumer
+                expected_generation = self._consumer_generation
             if (
                 token.consumer is not selected_consumer
                 or token.generation != expected_generation
@@ -1508,16 +1609,12 @@ class RocketMQBackend(Backend, QueueBackend):
     def _nack_token(self, token: _RocketMQAckToken) -> None:
         """Nack one token while retaining its admitted consumer generation."""
         with self._lease_generation("nack") as generation:
-            selected_consumer = (
-                generation.value.consumer
-                if generation is not None and generation.value.consumer is not None
-                else self._consumer
-            )
-            expected_generation = (
-                generation.value.consumer_generation
-                if generation is not None
-                else self._consumer_generation
-            )
+            if generation is not None and generation.value.consumer is not None:
+                selected_consumer = generation.value.consumer
+                expected_generation = generation.value.consumer_generation
+            else:
+                selected_consumer = self._consumer
+                expected_generation = self._consumer_generation
             if (
                 token.consumer is not selected_consumer
                 or token.generation != expected_generation

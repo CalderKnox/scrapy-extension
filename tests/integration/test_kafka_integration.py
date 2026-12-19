@@ -56,7 +56,6 @@ import time
 import uuid
 
 import pytest
-from kafka.errors import NotLeaderForPartitionError
 
 from scrapy_extension.exceptions import QueueError
 
@@ -80,8 +79,8 @@ def _drain(backend, queue: str, n: int, deadline_s: float = 15.0) -> list:  # ty
     completes, so a single ``pop`` would spuriously return None.
     """
     received: list[bytes] = []
-    deadline = time.time() + deadline_s
-    while len(received) < n and time.time() < deadline:
+    deadline = time.monotonic() + deadline_s
+    while len(received) < n and time.monotonic() < deadline:
         item = backend.pop(queue, timeout=1.0)  # 1s poll gives the broker time
         if item is not None:
             received.append(item)
@@ -97,6 +96,8 @@ def _push_after_leader_election(backend, queue: str, item: bytes) -> None:  # ty
     non-ambiguous retry signal in that narrow window; any other QueueError still
     fails the test immediately.
     """
+    from kafka.errors import NotLeaderForPartitionError
+
     deadline = time.monotonic() + 10.0
     while True:
         try:
@@ -171,7 +172,14 @@ def test_cold_start_depth_sees_existing_backlog(kafka_backend, unique_prefix):
     for item in sent:
         _push_after_leader_election(kafka_backend, queue, item)
 
-    assert kafka_backend.queue_len(queue) == len(sent)
+    # Newly auto-created topic metadata can lag the consumer probe; poll the
+    # depth snapshot briefly so a metadata miss is not reported as an empty log.
+    deadline = time.monotonic() + 15.0
+    depth = kafka_backend.queue_len(queue)
+    while depth < len(sent) and time.monotonic() < deadline:
+        time.sleep(0.25)
+        depth = kafka_backend.queue_len(queue)
+    assert depth == len(sent)
 
 
 def test_ack_idempotent_when_no_pending(kafka_backend, unique_prefix):

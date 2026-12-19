@@ -43,16 +43,26 @@ legacy remoting port (10911)::
         --allow-hosts=localhost,127.0.0.1,::1
 
 Each test uses a UUID-suffixed topic so concurrent runs and leftover data
-can't interfere. Consumer/producer groups are unique per module run.
+can't interfere. Consumer/producer groups are unique per test.
 
 The client is pure-Python (gRPC + protobuf) — no native ``librocketmq`` is
-needed (the old ctypes wrapper is gone). The suite skips before any import
-when ``SCRAPY_TEST_ROCKETMQ_NAMESRV`` is unset.
+needed (the old ctypes wrapper is gone). Live tests skip without
+``SCRAPY_TEST_ROCKETMQ_NAMESRV``; the module's pure helper tests still run.
+
+Topic pre-creation defaults to ``docker exec`` into the compose broker.
+External brokers can set ``SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE`` to
+``mqadmin`` (run a local binary, optionally ``SCRAPY_TEST_ROCKETMQ_MQADMIN_BIN``)
+or ``none`` (rely on broker auto-creation), together with
+``SCRAPY_TEST_ROCKETMQ_INTERNAL_NAMESRV`` / ``SCRAPY_TEST_ROCKETMQ_BROKER_ADDR``
+when needed. ``mqadmin`` mode defaults to the compose host-published endpoints
+(``localhost:9876`` / ``127.0.0.1:10911``) since the binary runs outside the
+container network; blank environment overrides fall back to these defaults.
 """
 
 from __future__ import annotations
 
 import os
+import shlex
 import socket
 import subprocess
 import time
@@ -63,16 +73,19 @@ import pytest
 
 from scrapy_extension.exceptions import QueueError
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
+_LIVE_BROKER_SKIP_REASON = (
+    "Set SCRAPY_TEST_ROCKETMQ_NAMESRV to the gRPC proxy endpoint "
+    "(e.g. localhost:8081) to run RocketMQ integration tests."
+)
+
+
+def _live_broker_only(test):  # type: ignore[no-untyped-def]
+    """Keep pure helpers runnable while live tests require the broker opt-in."""
+    test = pytest.mark.integration(test)
+    return pytest.mark.skipif(
         not os.environ.get("SCRAPY_TEST_ROCKETMQ_NAMESRV"),
-        reason=(
-            "Set SCRAPY_TEST_ROCKETMQ_NAMESRV to the gRPC proxy endpoint "
-            "(e.g. localhost:8081) to run RocketMQ integration tests."
-        ),
-    ),
-]
+        reason=_LIVE_BROKER_SKIP_REASON,
+    )(test)
 
 
 def _drain(backend, queue: str, n: int, deadline_s: float = 15.0):  # type: ignore[no-untyped-def]
@@ -88,8 +101,8 @@ def _drain(backend, queue: str, n: int, deadline_s: float = 15.0):  # type: igno
     """
     received: list[bytes] = []
     npe_hits = 0
-    deadline = time.time() + deadline_s
-    while len(received) < n and time.time() < deadline:
+    deadline = time.monotonic() + deadline_s
+    while len(received) < n and time.monotonic() < deadline:
         try:
             body, token = _pop_with_ack_preserving_proxy_error(
                 backend,
@@ -115,18 +128,17 @@ def _drain(backend, queue: str, n: int, deadline_s: float = 15.0):  # type: igno
     return received, npe_hits
 
 
-# Container/nameserver constants for the docker-compose fixture
-# (tests/integration/docker-compose.yml). Hardcoded because container_name is
-# pinned in the compose file; override via env for non-standard setups.
-_BROKER_CONTAINER = os.environ.get(
-    "SCRAPY_TEST_ROCKETMQ_BROKER_CONTAINER", "scrapy-ext-rocketmq-broker"
-)
-_BROKER_ADDR = os.environ.get(
-    "SCRAPY_TEST_ROCKETMQ_BROKER_ADDR", "scrapy-ext-rocketmq-broker:10911"
-)
-_NAMESRV_ADDR = os.environ.get(
-    "SCRAPY_TEST_ROCKETMQ_INTERNAL_NAMESRV", "rocketmq-namesrv:9876"
-)
+# Container/nameserver defaults for the docker-compose fixture
+# (tests/integration/docker-compose.yml). Each is overridable via env for
+# non-standard setups, including external brokers that need no local docker
+# container (see ``SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE`` below).
+_DEFAULT_BROKER_CONTAINER = "scrapy-ext-rocketmq-broker"
+_DEFAULT_BROKER_ADDR = "scrapy-ext-rocketmq-broker:10911"
+_DEFAULT_INTERNAL_NAMESRV = "rocketmq-namesrv:9876"
+_DEFAULT_MQADMIN_NAMESRV = "localhost:9876"
+_DEFAULT_MQADMIN_BROKER_ADDR = "127.0.0.1:10911"
+_DEFAULT_TOPIC_PRECREATE_MODE = "docker"
+_TOPIC_PRECREATE_MODES = frozenset({"docker", "mqadmin", "none"})
 _ROCKETMQ_SDK_LOCAL_IP_CACHE_ATTRIBUTE = "_Misc__LOCAL_IP"
 _ROCKETMQ_SDK_LOOPBACK_ADDRESS = "127.0.0.1"
 _ROCKETMQ_PROXY_NPE_SIGNATURE = "NullPointerException"
@@ -181,6 +193,68 @@ def _reconnect_after_proxy_receive_transient(backend, error: QueueError) -> str 
     return transient_state
 
 
+def _env_text(name: str, default: str) -> str:
+    """Return a stripped environment override, or ``default`` when blank/unset."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    stripped = value.strip()
+    return stripped or default
+
+
+def _topic_precreate_mode() -> str:
+    """Return the configured topic pre-creation mode, rejecting typos."""
+    raw = os.environ.get(
+        "SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE", _DEFAULT_TOPIC_PRECREATE_MODE
+    )
+    mode = raw.strip().lower() or _DEFAULT_TOPIC_PRECREATE_MODE
+    if mode not in _TOPIC_PRECREATE_MODES:
+        raise AssertionError(
+            "SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE must be one of "
+            f"{sorted(_TOPIC_PRECREATE_MODES)}, got {raw!r}."
+        )
+    return mode
+
+
+def _mqadmin_update_topic_args(topic: str, *, mode: str) -> list[str]:
+    """Build the mqadmin arguments for one topic update."""
+    if mode == "mqadmin":
+        namesrv_default = _DEFAULT_MQADMIN_NAMESRV
+        broker_default = _DEFAULT_MQADMIN_BROKER_ADDR
+    else:
+        namesrv_default = _DEFAULT_INTERNAL_NAMESRV
+        broker_default = _DEFAULT_BROKER_ADDR
+    namesrv = _env_text("SCRAPY_TEST_ROCKETMQ_INTERNAL_NAMESRV", namesrv_default)
+    broker_addr = _env_text("SCRAPY_TEST_ROCKETMQ_BROKER_ADDR", broker_default)
+    return ["updateTopic", "-n", namesrv, "-b", broker_addr, "-t", topic]
+
+
+def _topic_precreate_command(topic: str) -> list[str] | None:
+    """Build the topic pre-creation command for the configured mode.
+
+    Modes:
+    - ``docker`` (default): ``docker exec`` into the compose broker container.
+    - ``mqadmin``: run a local ``mqadmin`` binary (override with
+      ``SCRAPY_TEST_ROCKETMQ_MQADMIN_BIN``) — no docker container required.
+      Unset nameserver/broker overrides default to the compose host-published
+      endpoints (``localhost:9876`` / ``127.0.0.1:10911``).
+    - ``none``: skip pre-creation and rely on broker/proxy auto-creation, for
+      external brokers without docker or local mqadmin.
+    """
+    mode = _topic_precreate_mode()
+    if mode == "none":
+        return None
+    args = _mqadmin_update_topic_args(topic, mode=mode)
+    if mode == "mqadmin":
+        binary = _env_text("SCRAPY_TEST_ROCKETMQ_MQADMIN_BIN", "mqadmin")
+        return [binary, *args]
+    container = _env_text(
+        "SCRAPY_TEST_ROCKETMQ_BROKER_CONTAINER", _DEFAULT_BROKER_CONTAINER
+    )
+    shell_command = f"cd $ROCKETMQ_HOME/bin && ./mqadmin {shlex.join(args)}"
+    return ["docker", "exec", container, "sh", "-c", shell_command]
+
+
 def _ensure_topic(backend, queue_name: str) -> None:  # type: ignore[no-untyped-def]
     """Pre-create the topic for ``queue_name`` via mqadmin.
 
@@ -190,28 +264,34 @@ def _ensure_topic(backend, queue_name: str) -> None:  # type: ignore[no-untyped-
     even though the broker would auto-create it for a remoting client. The
     proxy-level ``enableAutoTopicCreation`` config field is version-fragile
     across 5.x. Explicit pre-creation via mqadmin is the CI-stable path
-    (validated against apache/rocketmq:5.3.1). Topic = ``{topic_prefix}_{queue}``.
+    (validated against apache/rocketmq 5.3.3). Topic = ``{topic_prefix}_{queue}``.
 
-    Runtime setup failures are test failures. The env-var gate above is the
-    only supported way to omit this integration suite when no broker is
-    configured.
+    External brokers can avoid docker by setting
+    ``SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE=mqadmin`` (with
+    ``SCRAPY_TEST_ROCKETMQ_MQADMIN_BIN`` and the internal namesrv/broker address
+    overrides) or ``none`` when the broker auto-creates topics. Runtime setup
+    failures are test failures. The env-var gate above is the only supported
+    way to omit this integration suite when no broker is configured.
     """
     topic = f"{backend.config.topic_prefix}_{queue_name}"
-    result = subprocess.run(  # noqa: S603,S607 - trusted local fixture container
-        [
-            "docker",
-            "exec",
-            _BROKER_CONTAINER,
-            "sh",
-            "-c",
-            # $ROCKETMQ_HOME is version-independent (e.g. rocketmq-5.3.1 OR 5.3.3).
-            "cd $ROCKETMQ_HOME/bin && ./mqadmin updateTopic "
-            f"-n {_NAMESRV_ADDR} -b {_BROKER_ADDR} -t {topic}",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    command = _topic_precreate_command(topic)
+    if command is None:
+        return
+    try:
+        result = subprocess.run(  # noqa: S603 - trusted local fixture command
+            command,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise AssertionError(
+            f"could not run mqadmin to pre-create topic {topic!r}: "
+            f"executable {command[0]!r} was not found. Set "
+            "SCRAPY_TEST_ROCKETMQ_TOPIC_PRECREATE=mqadmin with "
+            "SCRAPY_TEST_ROCKETMQ_MQADMIN_BIN, or 'none' to rely on broker "
+            "topic auto-creation."
+        ) from exc
     if result.returncode != 0:
         raise AssertionError(
             f"could not pre-create topic {topic!r} via mqadmin (rc={result.returncode}). "
@@ -355,6 +435,7 @@ def test_proxy_transient_reconnects_before_retry() -> None:
     assert events == ["pop", "disconnect", "connect", "pop", "ack"]
 
 
+@_live_broker_only
 def test_push_pop_round_trip(rocketmq_backend, unique_prefix):
     """R7 verification: N in → N out, no loss.
 
@@ -386,6 +467,7 @@ def test_push_pop_round_trip(rocketmq_backend, unique_prefix):
     )
 
 
+@_live_broker_only
 def test_pop_empty_returns_none(rocketmq_backend, unique_prefix):
     """pop on a topic with no messages returns None (receive times out)."""
     queue = f"{unique_prefix}-empty"
@@ -399,8 +481,8 @@ def test_pop_empty_returns_none(rocketmq_backend, unique_prefix):
     # pattern) that tolerates both transients and returns on the first clean
     # None — the honest contract is "pop returns None once the route propagates",
     # not "pop returns None within a fixed retry count".
-    deadline = time.time() + 30.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
         try:
             body, token = _pop_with_ack_preserving_proxy_error(
                 rocketmq_backend,
@@ -437,6 +519,7 @@ def test_push_pop_round_trip_fails_when_no_messages_are_delivered(mocker) -> Non
         test_push_pop_round_trip(backend, "test-queue")
 
 
+@_live_broker_only
 def test_queue_len_reports_unsupported(rocketmq_backend, unique_prefix):
     """Unknown RocketMQ depth must not masquerade as an empty queue."""
     with pytest.raises(NotImplementedError, match="broker-side depth RPC"):

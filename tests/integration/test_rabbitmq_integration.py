@@ -45,7 +45,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import pytest
 
@@ -74,10 +74,13 @@ def _settings_from_url(url: str):  # type: ignore[no-untyped-def]
 
     parsed = urlparse(url)
     tls_enabled = parsed.scheme == "amqps"
-    username = os.environ.get("SCRAPY_TEST_RABBITMQ_USERNAME") or parsed.username
-    password = os.environ.get("SCRAPY_TEST_RABBITMQ_PASSWORD") or parsed.password
-    # amqp://host:port/  → path "/" → vhost "/"; amqp://host:port/vh → "vh"
-    vhost = parsed.path.lstrip("/") or "/"
+    parsed_username = unquote(parsed.username) if parsed.username is not None else None
+    parsed_password = unquote(parsed.password) if parsed.password is not None else None
+    username = os.environ.get("SCRAPY_TEST_RABBITMQ_USERNAME") or parsed_username
+    password = os.environ.get("SCRAPY_TEST_RABBITMQ_PASSWORD") or parsed_password
+    # Joined and then unquoted so both amqp://host:port/%2F (the encoded
+    # default vhost) and percent-encoded custom vhosts decode correctly.
+    vhost = unquote(parsed.path.lstrip("/")) or "/"
     return RabbitMQSettings(
         host=parsed.hostname or "localhost",
         port=parsed.port or (5671 if tls_enabled else 5672),
@@ -124,8 +127,6 @@ def _wait_for_queue_len(
     below. This helper lets the intermediate count check wait for broker
     settle so the test is deterministic without weakening the no-loss claim.
     """
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         n = backend.queue_len(queue)
@@ -164,13 +165,15 @@ def test_priority_ordering(rabbitmq_backend, unique_prefix):
     queue = f"{unique_prefix}:prio"
     rabbitmq_backend.push(queue, b"low", priority=1.0)
     rabbitmq_backend.push(queue, b"high", priority=10.0)
+    assert _wait_for_queue_len(rabbitmq_backend, queue, 2) == 2
 
     first = rabbitmq_backend.pop(queue, timeout=0.0)
     assert first == b"high"
     rabbitmq_backend.ack(queue)
 
     # drain the remaining message so the queue is clean
-    rabbitmq_backend.pop(queue, timeout=0.0)
+    second = rabbitmq_backend.pop(queue, timeout=0.0)
+    assert second == b"low"
     rabbitmq_backend.ack(queue)
 
 
@@ -190,9 +193,13 @@ def test_nack_requeues_for_retry(rabbitmq_backend, unique_prefix):
     # Message is unacked (auto_ack=False). Nack → requeue for another attempt.
     rabbitmq_backend.nack(queue)
 
-    # Requeue is a broker op; allow a brief settle before re-fetching.
-    time.sleep(0.1)
-    second = rabbitmq_backend.pop(queue, timeout=0.0)
+    # Requeue is a broker op; poll briefly instead of assuming a fixed settle.
+    second = None
+    deadline = time.monotonic() + 5.0
+    while second is None and time.monotonic() < deadline:
+        second = rabbitmq_backend.pop(queue, timeout=0.0)
+        if second is None:
+            time.sleep(0.02)
     assert second == payload  # re-delivered — at-least-once
     rabbitmq_backend.ack(queue)  # clean up
 
