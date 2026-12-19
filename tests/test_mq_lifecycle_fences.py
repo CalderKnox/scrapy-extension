@@ -132,7 +132,9 @@ def test_rocketmq_revalidates_topic_prefix_at_connection_snapshot_boundary() -> 
         backend.connect()
 
     assert error.value.setting_name == "topic_prefix"
-    assert str(error.value) == "RocketMQ topic_prefix is invalid."
+    assert str(error.value) == (
+        "RocketMQ topic_prefix must use 1-127 ASCII topic characters."
+    )
 
 
 def test_rocketmq_push_uses_leased_producer_after_mirror_mutation(

@@ -27,7 +27,6 @@ the broker must run with ``--enable-proxy`` (see tests/integration/docker-compos
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import time
 from _thread import start_new_thread
@@ -68,6 +67,7 @@ from scrapy_extension.settings._broker_endpoints import (
 )
 from scrapy_extension.settings.rocketmq import (
     validate_rocketmq_connection,
+    validate_rocketmq_topic_prefix,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,6 @@ _ROCKETMQ_CONFIGURATION_SETTING_NAMES: frozenset[str] = frozenset(
 _ROCKETMQ_SEND_TIMEOUT_ERROR = (
     "RocketMQ send_timeout must be an integer between 0 and 300000 milliseconds."
 )
-_ROCKETMQ_TOPIC_PREFIX_ERROR = "RocketMQ topic_prefix is invalid."
 _ROCKETMQ_CONSUMER_GROUP_ERROR = "RocketMQ consumer_group must be a non-empty string."
 _ROCKETMQ_MAX_MESSAGE_SIZE_SETTING_ERROR = (
     "RocketMQ max_message_size must be a positive integer."
@@ -90,7 +89,7 @@ _ROCKETMQ_SAFE_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
     {
         ROCKETMQ_NAMESRV_ENDPOINTS_ERROR,
         _ROCKETMQ_SEND_TIMEOUT_ERROR,
-        _ROCKETMQ_TOPIC_PREFIX_ERROR,
+        "RocketMQ topic_prefix must use 1-127 ASCII topic characters.",
         _ROCKETMQ_CONSUMER_GROUP_ERROR,
         _ROCKETMQ_MAX_MESSAGE_SIZE_SETTING_ERROR,
         _ROCKETMQ_INVISIBLE_DURATION_ERROR,
@@ -157,7 +156,6 @@ _MIN_INVISIBLE_DURATION = 10
 # its polling floor. Match that server contract so short/non-blocking interface
 # requests remain consumable instead of failing deterministically.
 _MIN_LONG_POLL_DURATION = 5
-_ROCKETMQ_TOPIC_PREFIX_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+\Z")
 
 
 class _RocketMQConnectionAttemptFenced(RuntimeError):
@@ -207,18 +205,8 @@ def _validate_pop_arguments(
 
 
 def _validate_topic_prefix(topic_prefix: object) -> str:
-    """Validate the physical prefix at the connection snapshot boundary."""
-    if (
-        type(topic_prefix) is not str
-        or not topic_prefix
-        or len(topic_prefix.encode("utf-8")) > 127
-        or _ROCKETMQ_TOPIC_PREFIX_PATTERN.fullmatch(topic_prefix) is None
-    ):
-        raise ConfigurationError(
-            _ROCKETMQ_TOPIC_PREFIX_ERROR,
-            setting_name="topic_prefix",
-        )
-    return topic_prefix
+    """Validate the physical prefix through the shared settings predicate."""
+    return validate_rocketmq_topic_prefix(topic_prefix)
 
 
 def _validate_send_timeout(send_timeout: object) -> int:
