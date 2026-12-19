@@ -894,9 +894,12 @@ upgrading.
     (alphabetized `collections.abc` imports), and I001 import ordering are
     applied across `src`, `tests`, `tools`, and `conftest.py`. UP042 (`StrEnum`)
     stays explicitly ignored because changing `str()`/`format()` behavior for
-    public enums needs its own compatibility change. Redundant casts and
-    boolean coercions flagged by pyrefly were removed, leaving only intentional
-    hostile-return safety and untyped third-party import warnings.
+    public enums needs its own compatibility change. Because Python 3.11
+    provides `typing.Self` and `typing.assert_type` natively, the now-unused
+    `typing-extensions` runtime dependency was removed and `uv.lock`
+    refreshed. Redundant casts and boolean coercions flagged by pyrefly were
+    removed, leaving only intentional hostile-return safety and untyped
+    third-party import warnings.
   - **Documentation pyramids were tightened.** The CHANGELOG's historical
     Round 8/8d/9/10 narratives moved to
     [changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md),

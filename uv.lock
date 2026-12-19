@@ -2776,7 +2776,6 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "scrapy" },
-    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -2878,7 +2877,6 @@ requires-dist = [
     { name = "rocketmq-python-client", marker = "extra == 'rocketmq'", specifier = ">=5.1.1,<6" },
     { name = "scrapy", specifier = ">=2.17.0,<3" },
     { name = "scrapy-extension", extras = ["redis", "mongodb", "kafka", "rabbitmq", "elasticsearch", "rocketmq", "pulsar", "memcached", "sqs", "dynamodb"], marker = "extra == 'all'" },
-    { name = "typing-extensions", specifier = ">=4.16.0,<5" },
 ]
 provides-extras = ["redis", "mongodb", "kafka", "rabbitmq", "elasticsearch", "rocketmq", "pulsar", "memcached", "sqs", "dynamodb", "all"]
 
