@@ -27,6 +27,15 @@ from scrapy_extension.backends._cleanup import (
     run_bounded_cleanup as _run_bounded_cleanup,
 )
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._untrusted import (
+    is_mapping_like as _is_mapping_like,
+)
+from scrapy_extension.backends._untrusted import (
+    mapping_get as _mapping_get_impl,
+)
+from scrapy_extension.backends._untrusted import (
+    safe_issubclass as _safe_issubclass,
+)
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -145,38 +154,9 @@ _MISSING = object()
 _MALFORMED = object()
 
 
-def _safe_issubclass(
-    value_type: type[object],
-    expected: type[object] | tuple[type[object], ...],
-) -> bool:
-    """Dispatch ``issubclass`` on an actual type without instance hooks."""
-    try:
-        return issubclass(value_type, expected)
-    except Exception:
-        return False
-
-
-def _is_mapping_like(value: object) -> bool:
-    """Return whether ``value`` is a safe mapping without invoking hooks."""
-    value_type = type(value)
-    return value_type is dict or _safe_issubclass(value_type, dict)
-
-
 def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
-    """Read one key from an untrusted mapping without protocol dispatch.
-
-    Only exact dicts and dict subclasses are accepted.  Reading through the
-    unbound ``dict.get`` descriptor bypasses subclass overrides and the generic
-    ``Mapping`` protocol, so hostile SDK reply objects never run their own
-    lookup hooks.
-    """
-    value_type = type(value)
-    if value_type is dict or _safe_issubclass(value_type, dict):
-        try:
-            return dict.get(value, key, default)  # type: ignore[arg-type]
-        except Exception:
-            return _MALFORMED
-    return _MALFORMED
+    """Read one untrusted mapping key, returning ``default`` when malformed."""
+    return _mapping_get_impl(value, key, default)
 
 
 def _coerce_bytes_like(value: object) -> bytes | None:
