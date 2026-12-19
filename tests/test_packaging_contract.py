@@ -70,7 +70,9 @@ _REQUIRED_EXCLUDES = {
     "**/MANIFEST",
     "**/*.spec",
     "**/*.mo",
-    "**/Thumbs.db",
+    "**/[Ll]ib64/**",
+    "**/[Tt]humbs.db*",
+    "**/[Ee]hthumbs*.db",
     "**/.gstack",
     "docs/08-archive/**",
     "docs/superpowers/**",
@@ -122,6 +124,9 @@ _FORBIDDEN_ARCHIVE_SAMPLES = (
     "scrapy_extension-0.1.0/tests/notes.spec",
     "scrapy_extension-0.1.0/examples/translations.mo",
     "scrapy_extension-0.1.0/examples/Thumbs.db",
+    "scrapy_extension-0.1.0/examples/thumbs.db",
+    "scrapy_extension-0.1.0/examples/Thumbs.db:encryptable",
+    "scrapy_extension-0.1.0/examples/Lib64/libfoo.so",
     "scrapy_extension-0.1.0/.gstack",
 )
 
