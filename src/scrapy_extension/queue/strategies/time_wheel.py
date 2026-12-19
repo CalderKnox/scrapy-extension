@@ -52,6 +52,7 @@ from scrapy_extension.queue.strategies.base import (
     QueueStrategyRestoreError,
     _PreparedQueuePush,
     _safe_type_name,
+    normalize_finite_number,
     normalize_queue_timeout,
 )
 
@@ -66,34 +67,7 @@ DEFAULT_WHEEL_SIZE: int = 60
 DEFAULT_TICKS_PER_SECOND: float = 1.0
 
 
-def _finite_number(value: object, name: str) -> float:
-    """Normalize a numeric input without accepting bool or non-finite values."""
-    try:
-        valid = not isinstance(value, bool) and isinstance(value, (int, float))
-    except Exception:
-        valid = False
-    if not valid:
-        type_name = _safe_type_name(value)
-        value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    typed_value = cast("int | float", value)
-    conversion_failed = False
-    try:
-        normalized = float(typed_value)
-    except Exception:
-        conversion_failed = True
-        normalized = 0.0
-    if conversion_failed:
-        type_name = _safe_type_name(value)
-        value = None
-        typed_value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    if not math.isfinite(normalized):
-        type_name = _safe_type_name(value)
-        value = None
-        typed_value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    return normalized
+_finite_number = normalize_finite_number
 
 
 #: Hard allocation guard: every slot eagerly owns a deque at construction.

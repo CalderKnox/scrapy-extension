@@ -28,6 +28,7 @@ from scrapy_extension.queue.strategies.base import (
     QueueStrategyRestoreError,
     _PreparedQueuePush,
     _safe_type_name,
+    normalize_finite_number,
     normalize_queue_timeout,
 )
 
@@ -51,34 +52,7 @@ if TYPE_CHECKING:
     from scrapy_extension.backends.connectors import ConnectionManager
 
 
-def _require_finite(value: object, name: str) -> float:
-    """Return a finite numeric value or reject it before it enters queue state."""
-    try:
-        valid = not isinstance(value, bool) and isinstance(value, (int, float))
-    except Exception:
-        valid = False
-    if not valid:
-        type_name = _safe_type_name(value)
-        value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    typed_value = cast("int | float", value)
-    conversion_failed = False
-    try:
-        normalized = float(typed_value)
-    except Exception:
-        conversion_failed = True
-        normalized = 0.0
-    if conversion_failed:
-        type_name = _safe_type_name(value)
-        value = None
-        typed_value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    if not math.isfinite(normalized):
-        type_name = _safe_type_name(value)
-        value = None
-        typed_value = None
-        raise ValueError(f"{name} must be finite, got <{type_name}>")
-    return normalized
+_require_finite = normalize_finite_number
 
 
 class DelayQueueStrategy(QueueStrategy):
@@ -451,8 +425,8 @@ class DelayQueueStrategy(QueueStrategy):
         passed to :meth:`push` (R14-F). Pre-fix this dropped priority on drain,
         silently landing every delayed item at priority 0 — a priority inversion
         for any user mixing ``delay`` + ``priority``. Priority is the 4th slot
-        of the heap tuple; the live push uses the keyword form so backend
-        ``push(queue_name, item, priority)`` signatures are honored either way.
+        of the heap tuple; the live push uses the positional form matching the
+        ``QueueBackend.push(queue_name, item, priority)`` parameter order.
 
         Args:
             queue_name: The queue name to drain into.

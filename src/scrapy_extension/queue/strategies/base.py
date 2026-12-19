@@ -14,11 +14,12 @@ __all__ = [
     "normalize_queue_timeout",
 ]
 
+import math
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.core.types import _safe_class_name as _safe_class_name
 from scrapy_extension.core.types import (
@@ -37,6 +38,36 @@ def _safe_value_repr(value: object) -> str:
     if type(value) is str:
         return repr(value)
     return f"<{_safe_type_name(value)}>"
+
+
+def normalize_finite_number(value: object, name: str) -> float:
+    """Return a finite numeric value or reject it before it enters queue state."""
+    try:
+        valid = not isinstance(value, bool) and isinstance(value, (int, float))
+    except Exception:
+        valid = False
+    if not valid:
+        type_name = _safe_type_name(value)
+        value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
+    typed_value = cast("int | float", value)
+    conversion_failed = False
+    try:
+        normalized = float(typed_value)
+    except Exception:
+        conversion_failed = True
+        normalized = 0.0
+    if conversion_failed:
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
+    if not math.isfinite(normalized):
+        type_name = _safe_type_name(value)
+        value = None
+        typed_value = None
+        raise ValueError(f"{name} must be finite, got <{type_name}>")
+    return normalized
 
 
 def normalize_queue_timeout(timeout: float) -> float:
