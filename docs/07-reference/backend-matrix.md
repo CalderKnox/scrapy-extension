@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-19
+- **Last reviewed:** 2026-12-20
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
 ## At a glance
@@ -16,6 +16,8 @@
   declared concurrent-ack support.
 - **Modes:** each backend supports the deployment modes in the table below
   (`standalone`, `cluster`, `sentinel`, `cloud`, and backend-specific modes).
+  Mode-scoped topology inputs (for example Kafka `cluster_brokers` or MongoDB
+  `replica_set_members`) are rejected outside their owning mode.
 - **Limits and errors:** queue-only backends cannot be selected for set or
   storage components; a mismatched capability fails at config time with
   `ConfigurationError`; `clear_queue()` bounds and deferred-ack limitations are

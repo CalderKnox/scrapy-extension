@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-19
+- **Last reviewed:** 2026-12-20
 - **Related:** [migration guide](../06-guides/user-guides/migration-guide.md), [runbook](../05-runbooks/runbook.md), `scrapy_extension.settings`
 
 ## At a glance
@@ -19,6 +19,10 @@
   canonical base-10 numeric text from environment or secret-file sources,
   finite unsigned decimal floats, exact `BackendType` or registered strings for
   `backend_type`, and JSON arrays for list values from the environment.
+- **Mode-scoped topology:** Kafka `cluster_brokers` /
+  `confluent_bootstrap_servers`, MongoDB `replica_set_members` /
+  `mongos_routers`, and Elasticsearch `cloud_id` are rejected outside their
+  owning deployment mode instead of being silently ignored.
 - **Key limits:** Redis namespaces are 1–128 characters matching
   `[a-zA-Z0-9._-]+`; Elasticsearch logical names are capped at 256 UTF-8
   bytes and configured index names are 1–255 ASCII characters starting with a

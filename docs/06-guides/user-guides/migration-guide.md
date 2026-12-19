@@ -21,6 +21,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Change area | Data migration required? | Start with |
 |---|---|---|
 | Scalar grammar, secret mutation, pipeline failure policy, Cuckoo/filter APIs, queue strategy contracts, Pulsar/RocketMQ/Kafka/SQS/DynamoDB behavior | No persisted-state or wire migration for the listed changes; update configuration and deploy with coherent settings | [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Secret Setting Mutation](#secret-setting-mutation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Configuration Changes](#configuration-changes) |
+| Mode-scoped topology inputs (Kafka, MongoDB, Elasticsearch) | No persisted-state migration; remove or move settings ignored by the selected mode | [Mode-Scoped Topology Settings](#mode-scoped-topology-settings) |
 | Redis key layout, connection lifecycle, TLS, or endpoint grammar | Yes for physical key layout (drain or type-preserving copy); connection and policy changes need explicit disconnect/reconnect | [Preflight](#preflight), [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
@@ -113,6 +114,25 @@ retaining or echoing the integer. Queue/set/key names must be exact built-in
 protocol methods, and `max_length` measures the real string length. Identity
 helpers likewise accept only exact built-in strings; a subclass-valued project
 name falls back to `default` and template/field subclasses raise `ValueError`.
+
+## Mode-Scoped Topology Settings
+
+Kafka, MongoDB, and Elasticsearch reject topology inputs that the selected
+deployment mode does not consume instead of accepting and silently ignoring
+them:
+
+| Backend | Setting | Required mode |
+|---|---|---|
+| Kafka | `cluster_brokers` / `SCRAPY_KAFKA_CLUSTER_BROKERS` | `cluster` |
+| Kafka | `confluent_bootstrap_servers` / `SCRAPY_KAFKA_CONFLUENT_BOOTSTRAP_SERVERS` | `confluent` |
+| MongoDB | `replica_set_members` / `SCRAPY_MONGO_REPLICA_SET_MEMBERS` | `replica_set` |
+| MongoDB | `mongos_routers` / `SCRAPY_MONGO_MONGOS_ROUTERS` | `sharded_cluster` |
+| Elasticsearch | `cloud_id` / `SCRAPY_ELASTICSEARCH_CLOUD_ID` | `cloud` |
+
+Remove the unused setting or select the owning mode before upgrading. An empty
+Kafka `confluent_bootstrap_servers` override and empty MongoDB seed lists remain
+valid no-ops. The same rules run during connection-snapshot revalidation, so
+mutating a settings model after construction cannot bypass them.
 
 ## Pipeline failure policy and key isolation
 

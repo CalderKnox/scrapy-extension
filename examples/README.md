@@ -212,20 +212,29 @@ ad-hoc spider attributes:
 SCRAPY_MONGO_MODE = "standalone"
 SCRAPY_MONGO_URI = "mongodb://localhost:27017"
 SCRAPY_MONGO_DATABASE = "scrapy_quotes"
+```
 
-# Replica set
+Replica set:
+
+```python
 SCRAPY_MONGO_MODE = "replica_set"
 SCRAPY_MONGO_URI = "mongodb://rs1:27017,rs2:27017,rs3:27017"
 SCRAPY_MONGO_REPLICA_SET_NAME = "crawler-rs"
 SCRAPY_MONGO_READ_PREFERENCE = "secondary"
 SCRAPY_MONGO_TLS_ENABLED = True
+```
 
-# Sharded cluster
+Sharded cluster:
+
+```python
 SCRAPY_MONGO_MODE = "sharded_cluster"
 SCRAPY_MONGO_MONGOS_ROUTERS = ["mongos1:27017", "mongos2:27017"]
 SCRAPY_MONGO_TLS_ENABLED = True
+```
 
-# Atlas requires an explicit SRV URI
+Atlas requires an explicit SRV URI:
+
+```python
 SCRAPY_MONGO_MODE = "atlas"
 SCRAPY_MONGO_URI = "mongodb+srv://cluster.example.net"
 ```
