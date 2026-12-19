@@ -191,12 +191,25 @@ def _isolated_failure(failure: Any) -> Any:
             return failure
         value = failure.value
         copied = _clone_exception(value) if isinstance(value, BaseException) else None
-        return Failure(
-            copied if copied is not None else value,
-            failure.type,
-            failure.tb,
-        )
+        if copied is None:
+            if isinstance(value, BaseException):
+                # A custom exception could not be cloned; scrub its traceback in
+                # place so the bounded Failure cannot retain worker frame locals.
+                _scrub_exception(value)
+            isolated_value = value
+        else:
+            isolated_value = copied
+        # Never reuse ``failure.tb``: Twisted also adopts ``value.__traceback__``
+        # when an explicit ``tb`` is omitted, so both references must be clear.
+        return Failure(isolated_value, failure.type, None)
     except BaseException:
+        try:
+            if isinstance(failure, Failure):
+                if isinstance(failure.value, BaseException):
+                    _scrub_exception(failure.value)
+                failure.tb = None
+        except BaseException:
+            pass
         return failure
 
 

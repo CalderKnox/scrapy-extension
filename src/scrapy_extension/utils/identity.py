@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from scrapy_extension.utils._config import _clean_error_boundary
+
 DEFAULT_PROJECT_NAME = "default"
 DEFAULT_QUEUE_KEY_TEMPLATE = "scheduler-queue:{project}:{spider}"
 DEFAULT_DUPEFILTER_KEY_TEMPLATE = "dupefilter:{project}:{spider}"
@@ -41,6 +43,7 @@ def project_name_from_spider(spider: Any) -> str:
     return project_name_from_settings(settings)
 
 
+@_clean_error_boundary
 def resolve_identity_template(
     template: str,
     *,

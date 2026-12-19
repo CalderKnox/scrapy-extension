@@ -26,6 +26,7 @@ from scrapy_extension.exceptions.base import (
     _JWT_TOKEN,
     _SCHEMELESS_USERINFO,
     TRANSPORT_DIAGNOSTIC_FRAGMENTS,
+    _fold_prefilter_text,
 )
 
 __all__ = ["_RedactedStr"]
@@ -82,7 +83,7 @@ def _diagnostic_repr(value: Any) -> str:
     # not generalize this into a caller-controlled "already safe" escape hatch.
     if value == "token=None":
         return repr(value)
-    lowered = value.lower()
+    lowered = _fold_prefilter_text(value)
     if any(fragment in lowered for fragment in TRANSPORT_DIAGNOSTIC_FRAGMENTS):
         return "<redacted>"
     if (

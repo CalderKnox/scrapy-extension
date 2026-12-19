@@ -82,9 +82,13 @@ class BackendType(str, Enum):
 
 def _backend_type_value_repr(value: object) -> str:
     """Render a rejected lookup value without invoking hostile ``__repr__``."""
-    if type(value) is str:
+    value_type = type(value)
+    if value_type is str:
         return "<redacted>" if _looks_sensitive_text(value) else repr(value)
-    if type(value) in {bool, int, float, type(None)}:
+    # Use identity checks rather than set membership: ``type(value) in {...}``
+    # hashes and compares the class object, dispatching a hostile metaclass's
+    # ``__hash__`` / ``__eq__`` before this safe renderer can return "<redacted>".
+    if value_type is bool or value_type is int or value_type is float or value is None:
         try:
             return repr(value)
         except Exception:
@@ -195,7 +199,10 @@ def normalize_pop_timeout(timeout: float) -> float:
     otherwise wait one second. Call this before any backend I/O so the
     ``ValueError`` stays outside the queue error boundary.
     """
-    if type(timeout) not in (int, float):
+    # Identity checks avoid dispatching a hostile metaclass' ``__eq__`` via
+    # tuple membership while still rejecting ``bool`` and every subclass.
+    timeout_type = type(timeout)
+    if timeout_type is not int and timeout_type is not float:
         raise ValueError("timeout must be a finite non-negative number")
     try:
         normalized = float(timeout)

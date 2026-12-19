@@ -4,11 +4,60 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, cast
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, ParamSpec, TypeVar, cast
 
 from scrapy_extension.exceptions import ConfigurationError
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 _SAFE_SETTING_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\Z")
+_PUBLIC_EXCEPTION_STATE_DESCRIPTORS = (
+    (BaseException.__dict__["__traceback__"], None),
+    (BaseException.__dict__["__cause__"], None),
+    (BaseException.__dict__["__context__"], None),
+    (BaseException.__dict__["__suppress_context__"], True),
+)
+
+
+def _scrub_public_exception_state(error: BaseException) -> None:
+    """Clear traceback/chain slots through base descriptors without overrides."""
+    for descriptor, value in _PUBLIC_EXCEPTION_STATE_DESCRIPTORS:
+        try:
+            descriptor.__set__(error, value)
+        except BaseException:
+            pass
+
+
+def _clean_error_boundary(function: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Re-raise after protected frames and raw inputs have unwound.
+
+    Configuration helpers and validators receive caller-controlled values
+    (including credential-shaped settings).  An exception that propagates
+    directly out of that implementation frame keeps the frame in its
+    traceback, exposing those values to traceback-local inspection.  Catch the
+    failure only until the implementation frame exits, drop its traceback and
+    exception chain, release the boundary arguments, then raise the same typed
+    exception from a clean terminal frame.
+    """
+
+    @wraps(function)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        caught: BaseException | None = None
+        try:
+            return function(*args, **kwargs)
+        except BaseException as error:
+            caught = error
+        assert caught is not None
+        _scrub_public_exception_state(caught)
+        sanitized = caught
+        del args
+        del kwargs
+        del caught
+        raise sanitized
+
+    return wrapped
 
 
 def _is_ascii_decimal(value: str) -> bool:
@@ -83,6 +132,7 @@ def _validated_float_bound(
     )
 
 
+@_clean_error_boundary
 def parse_int_setting(
     raw: object,
     setting_name: str,
@@ -139,6 +189,7 @@ def parse_int_setting(
     return value
 
 
+@_clean_error_boundary
 def parse_float_setting(
     raw: object,
     setting_name: str,
@@ -208,6 +259,7 @@ def parse_float_setting(
     return value
 
 
+@_clean_error_boundary
 def parse_bool_setting(raw: object, setting_name: str) -> bool:
     """Parse the boolean spellings supported by Scrapy without leaking errors."""
     if type(raw) is bool:
@@ -227,6 +279,7 @@ def parse_bool_setting(raw: object, setting_name: str) -> bool:
     )
 
 
+@_clean_error_boundary
 def get_bool_setting(
     settings: Any,
     setting_name: str,

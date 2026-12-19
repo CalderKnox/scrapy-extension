@@ -6,6 +6,8 @@ This module defines the exception hierarchy used throughout the package.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from collections import deque
 from collections.abc import Iterable
 from typing import cast
 from urllib.parse import urlsplit
@@ -210,7 +212,7 @@ def _register_trusted_static_messages(messages: Iterable[str]) -> None:
 
 def _contains_sensitive_fragment(value: str) -> bool:
     """Match secret aliases across the common underscore/hyphen spellings."""
-    normalized = value.lower().replace("-", "_")
+    normalized = _fold_prefilter_text(value).replace("-", "_")
     return any(
         fragment in normalized for fragment in _EXCEPTION_NAME_FRAGMENTS_NORMALIZED
     )
@@ -257,8 +259,13 @@ def _is_sensitive_name(name: object) -> bool:
 
 def _is_secret_value(value: object) -> bool:
     """Detect SecretStr / SecretBytes from pydantic without importing pydantic."""
+    value_type = type(value)
+    if type(value_type) is not type:
+        # A custom metaclass can override ``__name__`` or attribute access.
+        # Do not dispatch its hooks; classify the value conservatively.
+        return True
     try:
-        type_name = type(value).__name__
+        type_name = type.__dict__["__name__"].__get__(value_type, type)
     except BaseException:
         # Untrusted metadata access must fail closed rather than escape the
         # redaction boundary.
@@ -403,6 +410,78 @@ def _container_end(text: str, start: int) -> int:
     return length
 
 
+def _mapping_has_sensitive_key(text: str, open_index: int, end: int) -> bool:
+    """Whether a balanced mapping has a top-level sensitive assignment key.
+
+    Quoted values are skipped as opaque scalar spans so credential-looking text
+    inside a value (``"password=x"``) cannot suppress whole-container masking
+    for the mapping's real keys.
+    """
+    index = open_index + 1
+    limit = min(end, len(text))
+    expect_key = True
+    while index < limit:
+        character = text[index]
+        if expect_key:
+            if character in " \t\r\n,":
+                index += 1
+                continue
+            if character == "}":
+                return False
+            if character in _QUOTE_CHARS:
+                quoted_end = _quoted_end(text, index)
+                if quoted_end > limit:
+                    quoted_end = limit
+                closed = quoted_end > index + 1 and text[quoted_end - 1] == character
+                key_text = text[index + 1 : quoted_end - 1 if closed else quoted_end]
+                if _is_sensitive_name(key_text):
+                    return True
+                index = quoted_end
+                while index < limit and text[index] in " \t\r\n":
+                    index += 1
+                if index < limit and text[index] in "=:":
+                    index += 1
+                    expect_key = False
+                elif index < limit and text[index] == "}":
+                    return False
+                else:
+                    # Malformed entry: keep scanning without trusting a bare key.
+                    expect_key = False
+                continue
+            key_start = index
+            while index < limit and text[index] not in "=:,}":
+                index += 1
+            key_text = text[key_start:index].strip()
+            if key_text and _is_sensitive_name(key_text):
+                return True
+            if index < limit and text[index] in "=:":
+                index += 1
+                expect_key = False
+            elif index < limit and text[index] == "}":
+                return False
+            else:
+                expect_key = True
+            continue
+        if character in _QUOTE_CHARS:
+            index = _quoted_end(text, index)
+            if index > limit:
+                index = limit
+            continue
+        if character in _CONTAINER_OPENERS:
+            index = _container_end(text, index)
+            if index > limit:
+                index = limit
+            continue
+        if character == ",":
+            expect_key = True
+            index += 1
+            continue
+        if character == "}":
+            return False
+        index += 1
+    return False
+
+
 def _redact_container_assignments(text: str) -> str:
     """Mask balanced container values assigned to sensitive field names."""
     pieces: list[str] = []
@@ -421,10 +500,11 @@ def _redact_container_assignments(text: str) -> str:
         if (
             text[value_start] == "{"
             and _QUOTED_MAPPING_WRAPPER.match(text, value_start) is not None
-            and _SENSITIVE_ASSIGNMENT.search(text, value_start + 1, end) is not None
+            and _mapping_has_sensitive_key(text, value_start, end)
         ):
             # Preserve the historical inner-key redaction shape for wrapper
-            # mappings; the fixed regex pass below masks their sensitive keys.
+            # mappings with a real sensitive key; the fixed regex pass below
+            # masks those keys while leaving safe siblings intact.
             continue
         pieces.append(text[copied_until : match.start()])
         pieces.append(f"{match.group('label')}={_REDACTED}")
@@ -433,6 +513,197 @@ def _redact_container_assignments(text: str) -> str:
         return text
     pieces.append(text[copied_until:])
     return "".join(pieces)
+
+
+_ASCII_WORD_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_SENSITIVE_MATCH_LIMIT_FLOOR = 200_000
+
+
+def _existing_mask_spans(text: str) -> list[tuple[int, int]]:
+    """Return the non-overlapping spans already occupied by the fixed mask."""
+    spans: list[tuple[int, int]] = []
+    position = 0
+    while True:
+        found = text.find(_REDACTED, position)
+        if found < 0:
+            return spans
+        end = found + len(_REDACTED)
+        spans.append((found, end))
+        position = end
+
+
+def _replace_in_segment(segment: str, value: str, boundary: bool) -> str:
+    """Replace one value inside a masked-free segment."""
+    if boundary:
+        return re.sub(
+            rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])",
+            _REDACTED,
+            segment,
+        )
+    return segment.replace(value, _REDACTED)
+
+
+def _replace_single_value(message: str, value: str, boundary: bool) -> str:
+    """Replace one sensitive value without rescanning existing mask text."""
+    mask_spans = _existing_mask_spans(message)
+    if not mask_spans:
+        return _replace_in_segment(message, value, boundary)
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in mask_spans:
+        pieces.append(_replace_in_segment(message[cursor:start], value, boundary))
+        pieces.append(message[start:end])
+        cursor = end
+    pieces.append(_replace_in_segment(message[cursor:], value, boundary))
+    return "".join(pieces)
+
+
+def _replace_many_values(message: str, patterns: list[tuple[str, bool]]) -> str:
+    """Replace all values in one trie pass with longest-value precedence.
+
+    Existing fixed-mask spans are treated as occupied intervals so an inserted
+    or pre-existing mask is never rewritten by a sensitive value that happens
+    to be one of its substrings. Selected matches are non-overlapping and
+    evaluated longest-first, matching the historical sequential ordering while
+    avoiding one full-message scan per distinct value.
+    """
+    lengths = [len(value) for value, _ in patterns]
+    boundaries = [boundary for _, boundary in patterns]
+    children: list[dict[str, int]] = [{}]
+    failure = [0]
+    own: list[int] = [-1]
+    for pattern_index, (value, _boundary) in enumerate(patterns):
+        node = 0
+        for character in value:
+            next_node = children[node].get(character)
+            if next_node is None:
+                next_node = len(children)
+                children[node][character] = next_node
+                children.append({})
+                failure.append(0)
+                own.append(-1)
+            node = next_node
+        own[node] = pattern_index
+
+    terminal_failure = [0] * len(children)
+    queue: deque[int] = deque(children[0].values())
+    while queue:
+        node = queue.popleft()
+        for character, next_node in children[node].items():
+            candidate = failure[node]
+            while candidate and character not in children[candidate]:
+                candidate = failure[candidate]
+            fallback = children[candidate].get(character, 0)
+            if fallback is next_node:
+                fallback = 0
+            failure[next_node] = fallback
+            terminal_failure[next_node] = (
+                fallback if own[fallback] >= 0 else terminal_failure[fallback]
+            )
+            queue.append(next_node)
+
+    match_starts: list[list[int]] = [[] for _ in patterns]
+    total_matches = 0
+    match_limit = max(len(message) * 8, _SENSITIVE_MATCH_LIMIT_FLOOR)
+    message_length = len(message)
+    state = 0
+    aborted = False
+    for index, character in enumerate(message):
+        next_state = children[state].get(character)
+        if next_state is None:
+            while state and character not in children[state]:
+                state = failure[state]
+            next_state = children[state].get(character, 0)
+        state = next_state
+        node = state if own[state] >= 0 else terminal_failure[state]
+        while node:
+            pattern_index = own[node]
+            if pattern_index >= 0:
+                start = index - lengths[pattern_index] + 1
+                match_starts[pattern_index].append(start)
+                total_matches += 1
+                if total_matches > match_limit:
+                    # Pathological nested-value graphs fall back to the
+                    # ordered segmented pass instead of retaining an
+                    # unbounded intermediate occurrence table.
+                    aborted = True
+                    break
+            node = terminal_failure[node]
+        if aborted:
+            break
+    if aborted:
+        current = message
+        for value, boundary in patterns:
+            current = _replace_single_value(current, value, boundary)
+        return current
+    if total_matches == 0:
+        return message
+
+    intervals = _existing_mask_spans(message)
+    for pattern_index, starts in enumerate(match_starts):
+        if not starts:
+            continue
+        pattern_length = lengths[pattern_index]
+        boundary = boundaries[pattern_index]
+        for start in starts:
+            end = start + pattern_length
+            position = bisect_left(intervals, (start, -1))
+            if position > 0 and intervals[position - 1][1] > start:
+                continue
+            if position < len(intervals) and intervals[position][0] < end:
+                continue
+            if boundary:
+                # A one-character word value stays masked only when it is
+                # standalone in the message after higher-priority replacements
+                # have become masks. A word neighbour already covered by an
+                # accepted interval becomes ``*`` in the output, so it no
+                # longer glues the character into a larger word.
+                if start > 0 and message[start - 1] in _ASCII_WORD_CHARS:
+                    if not (position > 0 and intervals[position - 1][1] == start):
+                        continue
+                if end < message_length and message[end] in _ASCII_WORD_CHARS:
+                    if not (
+                        position < len(intervals) and intervals[position][0] == end
+                    ):
+                        continue
+            if position == len(intervals):
+                intervals.append((start, end))
+            else:
+                intervals.insert(position, (start, end))
+
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in intervals:
+        if start > cursor:
+            pieces.append(message[cursor:start])
+        pieces.append(_REDACTED)
+        cursor = end
+    if cursor < message_length:
+        pieces.append(message[cursor:])
+    return "".join(pieces)
+
+
+def _replace_sensitive_values(message: str, sensitive_values: set[str]) -> str:
+    """Mask every collected sensitive value with deterministic precedence."""
+    patterns: list[tuple[str, bool]] = []
+    for value in sensitive_values:
+        if not value or value.isspace():
+            # An empty needle would interleave the mask between every character
+            # of the message, and a whitespace-only needle (for example a
+            # single space secret) would swap every space for the mask.
+            # Whitespace carries no secret material, so skip it instead.
+            continue
+        boundary = len(value) == 1 and (value.isalnum() or value == "_")
+        patterns.append((value, boundary))
+    if not patterns:
+        return message
+    patterns.sort(key=lambda item: (-len(item[0]), item[0]))
+    if len(patterns) == 1:
+        value, boundary = patterns[0]
+        return _replace_single_value(message, value, boundary)
+    return _replace_many_values(message, patterns)
 
 
 def _redact_message(
@@ -454,7 +725,21 @@ def _redact_message(
         return "Invalid configuration."
     safe_message = message
     sensitive_values: set[str] = set()
+    checked_texts: set[str] = set()
     inspection_failed = False
+
+    def record_text(text: str, force: bool) -> None:
+        # Repeated identical leaves are classified at most once; a later
+        # forced encounter still promotes a previously benign leaf.
+        if force:
+            sensitive_values.add(text)
+            return
+        if text in sensitive_values or text in checked_texts:
+            return
+        if _looks_sensitive_text(text):
+            sensitive_values.add(text)
+        else:
+            checked_texts.add(text)
 
     def collect(
         value: object,
@@ -492,9 +777,7 @@ def _redact_message(
         # consults, and a property that raises would escape this redaction
         # boundary instead of failing closed.
         if value_type is str:
-            exact_text = cast(str, value)
-            if force or _looks_sensitive_text(exact_text):
-                sensitive_values.add(exact_text)
+            record_text(cast(str, value), force)
             return
         if value_type is bytes:
             try:
@@ -504,8 +787,7 @@ def _redact_message(
                 # retaining the original would expose opaque binary material.
                 inspection_failed = True
                 return
-            if force or _looks_sensitive_text(text):
-                sensitive_values.add(text)
+            record_text(text, force)
             return
         if issubclass(value_type, str):
             try:
@@ -519,6 +801,27 @@ def _redact_message(
         if issubclass(value_type, bytes):
             try:
                 text = bytes.decode(cast(bytes, value), "utf-8")
+            except BaseException:
+                inspection_failed = True
+                return
+            if text:
+                sensitive_values.add(text)
+            return
+        if value_type is bytearray:
+            try:
+                text = bytes(cast(bytearray, value)).decode("utf-8")
+            except UnicodeDecodeError:
+                inspection_failed = True
+                return
+            record_text(text, force)
+            return
+        if issubclass(value_type, bytearray):
+            try:
+                segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
+                if type(segment) is not bytearray:
+                    inspection_failed = True
+                    return
+                text = bytes(segment).decode("utf-8")
             except BaseException:
                 inspection_failed = True
                 return
@@ -548,7 +851,9 @@ def _redact_message(
                 # (for example, ``bad`` would become ``b***d``). Non-field keys
                 # remain untrusted and are inspected as values.
                 if not (
-                    type(key) is str and _SAFE_SETTING_NAME.fullmatch(key) is not None
+                    type(key) is str
+                    and _SAFE_SETTING_NAME.fullmatch(key) is not None
+                    and not _is_credential_shaped_key(key)
                 ):
                     collect(key, None, seen, depth + 1, force)
                 collect(item, key, seen, depth + 1, force)
@@ -621,25 +926,9 @@ def _redact_message(
         # caller-supplied diagnostic.  The copied public setting value is also
         # bounded/redacted by ``_redact_setting_value``.
         return "Invalid configuration."
-    for value in sorted(sensitive_values, key=len, reverse=True):
-        if not value or value.isspace():
-            # An empty needle would interleave the mask between every character
-            # of the message, and a whitespace-only needle (for example a
-            # single space secret) would swap every space for the mask.
-            # Whitespace carries no secret material, so skip it instead.
-            continue
-        if len(value) == 1 and (value.isalnum() or value == "_"):
-            # A one-character queue/key name must not rewrite ordinary words
-            # that merely contain that character (for example ``"q"`` in
-            # ``"queue"``).  Keep standalone occurrences redacted while
-            # preserving the static diagnostic text around them.
-            safe_message = re.sub(
-                rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])",
-                _REDACTED,
-                safe_message,
-            )
-        else:
-            safe_message = safe_message.replace(value, _REDACTED)
+    # Combine all collected values into one pass; this avoids a per-value
+    # safe_message.replace scan over the full message.
+    safe_message = _replace_sensitive_values(message, sensitive_values)
 
     folded = _fold_prefilter_text(safe_message)
     has_assignment_fragment = _has_sensitive_fragment_hint(folded)
@@ -734,10 +1023,31 @@ def _safe_setting_name(name: object) -> str | None:
     return name
 
 
+def _is_credential_shaped_key(value: str) -> bool:
+    """Detect mapping keys that are credential material rather than labels."""
+    if (
+        _AWS_ACCESS_KEY_ID.search(value) is not None
+        or _JWT_TOKEN.search(value) is not None
+        or _URI_PREFIX.search(value) is not None
+        or _SCHEMELESS_USERINFO.search(value) is not None
+    ):
+        return True
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return True
+    return parsed.username is not None or parsed.password is not None
+
+
 def _safe_mapping_key(key: object) -> object:
     """Retain only ordinary configuration labels as nested mapping keys."""
     if type(key) is str:
-        return key if _SAFE_SETTING_NAME.fullmatch(key) else _REDACTED
+        return (
+            key
+            if _SAFE_SETTING_NAME.fullmatch(key) is not None
+            and not _is_credential_shaped_key(key)
+            else _REDACTED
+        )
     key_type = type(key)
     if (
         key_type is bool

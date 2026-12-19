@@ -2,26 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from functools import wraps
 from logging import Logger
-from typing import ParamSpec, TypeVar, cast
+from typing import Any, ParamSpec, TypeVar, cast
 
 from scrapy_extension.exceptions.base import (
     BackendConnectionError,
     BackendError,
+    BackendOperationTimeout,
     ConfigurationError,
     QueueError,
     QueueOutcomeIndeterminateError,
     SerializationError,
     SetOutcomeIndeterminateError,
+    StorageBackpressureError,
     StorageError,
     StorageOutcomeIndeterminateError,
 )
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-
+_TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
+_TYPE_NAMESPACE_DESCRIPTOR = type.__dict__["__dict__"]
+_TYPE_NAMESPACE_TYPE = type(type.__dict__)
 _EXCEPTION_STATE_DESCRIPTORS: tuple[tuple[object, object], ...] = (
     (BaseException.__dict__["__traceback__"], None),
     (BaseException.__dict__["__cause__"], None),
@@ -57,6 +61,35 @@ def _is_static_member(value: object, collection: Collection[str]) -> bool:
     return False
 
 
+def _type_mro(candidate: object) -> tuple[object, ...] | None:
+    """Return a class MRO without dispatching hostile metaclass hooks."""
+    try:
+        mro = _TYPE_MRO_DESCRIPTOR.__get__(candidate, type)
+    except BaseException:
+        return None
+    return mro if type(mro) is tuple else None
+
+
+def _type_namespace(candidate: object) -> Mapping[str, object] | None:
+    """Return a class namespace without dispatching metaclass hooks."""
+    try:
+        namespace = _TYPE_NAMESPACE_DESCRIPTOR.__get__(candidate, type)
+    except BaseException:
+        return None
+    if type(namespace) is not _TYPE_NAMESPACE_TYPE:
+        return None
+    return cast(Mapping[str, object], namespace)
+
+
+def _instance_state(error: BaseException) -> dict[object, object] | None:
+    """Read an exact instance dict through the base descriptor."""
+    try:
+        state = BaseException.__dict__["__dict__"].__get__(error, BaseException)
+    except BaseException:
+        return None
+    return state if type(state) is dict else None
+
+
 def _matches_exception_types(
     error_type: type[BaseException],
     collection: Collection[type[Exception]],
@@ -66,18 +99,20 @@ def _matches_exception_types(
     """Match one exception type against a static allowed type collection."""
     if not _is_static_container(collection):
         return False
-    for candidate in collection:
-        try:
-            if not issubclass(type(candidate), type):
+    if subclasses:
+        error_mro = _type_mro(error_type)
+        if error_mro is None:
+            return False
+        for candidate in collection:
+            if _type_mro(candidate) is None:
                 continue
-            matched = (
-                issubclass(error_type, candidate)
-                if subclasses
-                else error_type is candidate
-            )
-        except BaseException:  # noqa: S112 - hostile type protocols fail closed
+            if any(base is candidate for base in error_mro):
+                return True
+        return False
+    for candidate in collection:
+        if _type_mro(candidate) is None:
             continue
-        if matched:
+        if error_type is candidate:
             return True
     return False
 
@@ -100,19 +135,14 @@ def _clear_instance_attributes(error: BaseException) -> None:
             state.clear()
     except BaseException:
         pass
-    try:
-        error_type = type(error)
-        mro = type.__getattribute__(error_type, "__mro__")
-    except BaseException:
-        return
-    if type(mro) is not tuple:
+    mro = _type_mro(type(error))
+    if mro is None:
         return
     for base in mro:
         if base is BaseException:
             break
-        try:
-            namespace = type.__getattribute__(base, "__dict__")
-        except BaseException:  # noqa: S112 - hostile metaclass metadata
+        namespace = _type_namespace(base)
+        if namespace is None:  # noqa: S112 - hostile metaclass metadata
             continue
         slots = namespace.get("__slots__")
         if type(slots) is str:
@@ -128,7 +158,7 @@ def _clear_instance_attributes(error: BaseException) -> None:
             if slot_descriptor is None:
                 continue
             try:
-                slot_descriptor.__delete__(error)
+                cast(Any, slot_descriptor).__delete__(error)
             except BaseException:  # noqa: S112 - slot may be unset/hostile
                 continue
 
@@ -155,7 +185,8 @@ def sanitize_backend_error(
     error_type = type(error)
     if error_type is QueueError or error_type is QueueOutcomeIndeterminateError:
         queue_error = cast(QueueError, error)
-        operation = queue_error.operation
+        state = _instance_state(queue_error)
+        operation = state.get("operation") if state is not None else None
         if type(operation) is str and _is_static_member(
             operation, safe_queue_operations
         ):
@@ -169,7 +200,8 @@ def sanitize_backend_error(
         return QueueError(message, operation=safe_operation)
     if error_type is StorageError or error_type is StorageOutcomeIndeterminateError:
         storage_error = cast(StorageError, error)
-        operation = storage_error.operation
+        state = _instance_state(storage_error)
+        operation = state.get("operation") if state is not None else None
         if type(operation) is str and _is_static_member(
             operation, safe_storage_operations
         ):
@@ -181,6 +213,33 @@ def sanitize_backend_error(
         if error_type is StorageOutcomeIndeterminateError:
             return StorageOutcomeIndeterminateError(message, operation=safe_operation)
         return StorageError(message, operation=safe_operation)
+    if error_type is StorageBackpressureError:
+        state = _instance_state(error)
+        operation = state.get("operation") if state is not None else None
+        if type(operation) is str and _is_static_member(
+            operation, safe_storage_operations
+        ):
+            safe_operation = operation
+        elif _is_static_member(fallback_storage_operation, safe_storage_operations):
+            safe_operation = fallback_storage_operation
+        else:
+            safe_operation = None
+        return StorageBackpressureError(operation=safe_operation)
+    if error_type is BackendOperationTimeout:
+        state = _instance_state(error)
+        raw_operation = state.get("operation") if state is not None else None
+        raw_timeout = state.get("timeout") if state is not None else None
+        operation_text = (
+            cast(str, raw_operation)
+            if type(raw_operation) is str
+            else "backend-operation"
+        )
+        timeout_value = (
+            cast(float, raw_timeout)
+            if type(raw_timeout) is int or type(raw_timeout) is float
+            else cast(float, None)
+        )
+        return BackendOperationTimeout(operation_text, timeout_value)
     if (
         error_type is BackendConnectionError
         or error_type is SetOutcomeIndeterminateError
@@ -200,8 +259,18 @@ def sanitize_backend_error(
     # attributes.  ``BaseException.__init__`` gives it a single static arg; an
     # exotic allocator that cannot support this safely falls back to the base.
     try:
-        new_method = type.__getattribute__(error_type, "__new__")
-        replacement = new_method(error_type)
+        mro = _type_mro(error_type)
+        if mro is None:
+            return BackendError(message)
+        new_method: object = None
+        for base in mro:
+            namespace = _type_namespace(base)
+            if namespace is not None and "__new__" in namespace:
+                new_method = namespace.get("__new__")
+                break
+        if new_method is None or not callable(new_method):
+            return BackendError(message)
+        replacement = new_method(error_type)  # type: ignore[operator]
         if type(replacement) is not error_type:
             return BackendError(message)
         BaseException.__init__(replacement, message)
@@ -212,7 +281,8 @@ def sanitize_backend_error(
         # Allocation failure must collapse to the static base error rather than
         # publish that control-flow object or its traceback graph.
         return BackendError(message)
-    if issubclass(error_type, BackendError):
+    mro = _type_mro(error_type)
+    if mro is not None and any(base is BackendError for base in mro):
         return replacement
     return BackendError(message)
 
@@ -234,14 +304,20 @@ def queue_operation_error_boundary(
     backend whose known driver failures have already been normalized to package
     exceptions; unlisted exceptions then retain their established behavior.
     The replacement has a fixed operation, no logical queue identifier, and no
-    exception chain.  ``BaseException`` control flow remains untouched.
+    exception chain.  ``BaseException`` control flow preserves its identity
+    after its protected traceback and chain are scrubbed.
     """
 
     def decorate(function: Callable[_P, _T]) -> Callable[_P, _T]:
         @wraps(function)
         def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
             if validator is not None:
-                validator(*args, **kwargs)
+                try:
+                    validator(*args, **kwargs)
+                except BaseException:
+                    del args
+                    del kwargs
+                    raise
             caught_error: Exception | None = None
             try:
                 return function(*args, **kwargs)
@@ -253,9 +329,11 @@ def queue_operation_error_boundary(
                     del kwargs
                     raise
                 caught_error = error
-            except BaseException:
+            except BaseException as error:
+                _scrub_exception_state(error)
                 del args
                 del kwargs
+                del error
                 raise
 
             replacement_message = message
@@ -317,7 +395,12 @@ def set_operation_error_boundary(
         @wraps(function)
         def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
             if validator is not None:
-                validator(*args, **kwargs)
+                try:
+                    validator(*args, **kwargs)
+                except BaseException:
+                    del args
+                    del kwargs
+                    raise
             caught_connection_error: BackendConnectionError | None = None
             try:
                 return function(*args, **kwargs)
@@ -331,9 +414,15 @@ def set_operation_error_boundary(
                     del kwargs
                     raise
                 caught_connection_error = error
-            except BaseException:
+            except Exception:
                 del args
                 del kwargs
+                raise
+            except BaseException as error:
+                _scrub_exception_state(error)
+                del args
+                del kwargs
+                del error
                 raise
 
             assert caught_connection_error is not None
@@ -387,7 +476,8 @@ def serialization_error_boundary(
     existing operation-specific event timing is preserved.
 
     Only the exact built-in ``SerializationError`` is rebuilt. Subclasses and all
-    ``BaseException`` control flow preserve their existing public contracts.
+    ``BaseException`` control flow preserve their identity/contracts; protected
+    traceback graphs are scrubbed before propagation.
     """
 
     def decorate(function: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -402,9 +492,15 @@ def serialization_error_boundary(
                     del kwargs
                     raise
                 caught_error = error
-            except BaseException:
+            except Exception:
                 del args
                 del kwargs
+                raise
+            except BaseException as error:
+                _scrub_exception_state(error)
+                del args
+                del kwargs
+                del error
                 raise
 
             assert caught_error is not None
@@ -477,7 +573,12 @@ def storage_operation_error_boundary(
         @wraps(function)
         def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
             if validator is not None:
-                validator(*args, **kwargs)
+                try:
+                    validator(*args, **kwargs)
+                except BaseException:
+                    del args
+                    del kwargs
+                    raise
             caught_storage_error: StorageError | None = None
             caught_connection_error: BackendConnectionError | None = None
             try:
@@ -498,9 +599,15 @@ def storage_operation_error_boundary(
                     del kwargs
                     raise
                 caught_connection_error = error
-            except BaseException:
+            except Exception:
                 del args
                 del kwargs
+                raise
+            except BaseException as error:
+                _scrub_exception_state(error)
+                del args
+                del kwargs
+                del error
                 raise
 
             replacement_message = message
@@ -593,7 +700,12 @@ def not_implemented_error_boundary(
         @wraps(function)
         def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
             if validator is not None:
-                validator(*args, **kwargs)
+                try:
+                    validator(*args, **kwargs)
+                except BaseException:
+                    del args
+                    del kwargs
+                    raise
             caught_error: NotImplementedError | None = None
             try:
                 return function(*args, **kwargs)
@@ -603,9 +715,15 @@ def not_implemented_error_boundary(
                     del kwargs
                     raise
                 caught_error = error
-            except BaseException:
+            except Exception:
                 del args
                 del kwargs
+                raise
+            except BaseException as error:
+                _scrub_exception_state(error)
+                del args
+                del kwargs
+                del error
                 raise
 
             assert caught_error is not None
@@ -634,9 +752,13 @@ def sanitize_configuration_error(
     so public boundaries must never re-raise it.  Exact built-in strings are
     the only names safe to retain; every other value collapses to ``fallback``.
     """
-    candidate = error.setting_name if type(error) is ConfigurationError else None
+    candidate: object = None
+    if type(error) is ConfigurationError:
+        state = _instance_state(error)
+        if state is not None:
+            candidate = state.get("setting_name")
     setting_name = (
-        candidate
+        cast(str, candidate)
         if type(candidate) is str
         and _is_static_member(candidate, allowed_setting_names)
         else fallback_setting_name
@@ -709,9 +831,11 @@ def configuration_error_boundary(
                     raise
                 else:
                     unexpected_failure = True
-            except BaseException:
+            except BaseException as error:
+                _scrub_exception_state(error)
                 del args
                 del kwargs
+                del error
                 raise
             if pass_through_error is not None:
                 escaped_error = pass_through_error
@@ -821,9 +945,15 @@ def import_error_traceback_boundary(
             return function(*args, **kwargs)
         except ImportError as error:
             caught_error = error
-        except BaseException:
+        except Exception:
             del args
             del kwargs
+            raise
+        except BaseException as error:
+            _scrub_exception_state(error)
+            del args
+            del kwargs
+            del error
             raise
         assert caught_error is not None
         _scrub_exception_state(caught_error)
@@ -862,9 +992,15 @@ def backend_connection_error_boundary(
                 return function(*args, **kwargs)
             except BackendConnectionError as error:
                 caught_error = error
-            except BaseException:
+            except Exception:
                 del args
                 del kwargs
+                raise
+            except BaseException as error:
+                _scrub_exception_state(error)
+                del args
+                del kwargs
+                del error
                 raise
             connection_message = message
             raw_args: object = None
