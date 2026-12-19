@@ -807,12 +807,17 @@ def test_codec_ignores_hostile_enums_uuids_paths_and_datetime_zones() -> None:
             raise RuntimeError(marker)
 
     hostile_path = object.__new__(_HostilePath)
+    pure_path_dict = pathlib.PurePath.__dict__
+    if "_parts" in pure_path_dict:
+        tail_name, tail_value = "_parts", ["/", "tmp", "x"]
+    else:
+        tail_name, tail_value = "_tail_cached", ["tmp", "x"]
     for name, item in (
         ("_drv", ""),
         ("_root", "/"),
-        ("_parts", ["/", "tmp", "x"]),
+        (tail_name, tail_value),
     ):
-        pathlib.PurePath.__dict__[name].__set__(hostile_path, item)
+        pure_path_dict[name].__set__(hostile_path, item)
     assert serializer.serialize(hostile_path) == b'"/tmp/x"'
     assert property_calls == []
 

@@ -49,6 +49,10 @@ _TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
 _TYPE_DICT_DESCRIPTOR = type.__dict__["__dict__"]
 _TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
 _GETSET_DESCRIPTOR_TYPE = type(_TYPE_NAME_DESCRIPTOR)
+#: Explicit nesting ceiling so serialization/deserialization behavior does not
+#: depend on the interpreter's C-stack or Python recursion limits (CPython
+#: 3.12+ removed the effective limit from the C JSON scanner).
+_MAX_JSON_NESTING_DEPTH = 900
 _MISSING = object()
 
 
@@ -226,17 +230,19 @@ def _path_text(value: object) -> str | None:
             text_value = None
         if type(text_value) is str:
             return text_value
+    pure_path_dict = PurePath.__dict__
+    tail_name = "_parts" if "_parts" in pure_path_dict else "_tail_cached"
     try:
-        drv = PurePath.__dict__["_drv"].__get__(value, PurePath)
-        root = PurePath.__dict__["_root"].__get__(value, PurePath)
-        parts = PurePath.__dict__["_parts"].__get__(value, PurePath)
+        drv = pure_path_dict["_drv"].__get__(value, PurePath)
+        root = pure_path_dict["_root"].__get__(value, PurePath)
+        tail = pure_path_dict[tail_name].__get__(value, PurePath)
     except BaseException:
-        drv = root = parts = None
+        drv = root = tail = None
     if (
         type(drv) is str
         and type(root) is str
-        and type(parts) is list
-        and all(type(part) is str for part in parts)
+        and type(tail) is list
+        and all(type(part) is str for part in tail)
     ):
         try:
             is_windows = issubclass(obj_type, PureWindowsPath)
@@ -245,7 +251,7 @@ def _path_text(value: object) -> str | None:
         base_type = PureWindowsPath if is_windows else PurePosixPath
         try:
             formatter = getattr(base_type, "_format_parsed_parts")
-            computed = formatter(drv, root, parts)
+            computed = formatter(drv, root, tail)
         except BaseException:
             computed = None
         if type(computed) is str:
@@ -798,6 +804,37 @@ def _decode_marker_dict(obj: dict[str, object]) -> object:
     return obj
 
 
+def _reject_excessive_json_nesting(text: str) -> None:
+    """Reject payloads deeper than the fixed nesting ceiling in linear time.
+
+    CPython 3.11's C JSON scanner hit ``RecursionError`` near the interpreter
+    recursion limit, while 3.12+ allows far deeper structures before failing.
+    A version-independent scan keeps the ``"nesting is too deep"`` contract
+    deterministic and avoids consuming C stack before ``json.loads`` runs.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "[" or character == "{":
+            depth += 1
+            if depth > _MAX_JSON_NESTING_DEPTH:
+                raise ValueError("JSON payload nesting is too deep")
+        elif character == "]" or character == "}":
+            if depth:
+                depth -= 1
+
+
 def _reject_non_finite_json_constant(value: str) -> object:
     """Reject Python's non-standard NaN/Infinity JSON extensions."""
     del value
@@ -993,6 +1030,7 @@ class JSONSerializer:
         try:
             raw_bytes = _raw_bytes(data)
             text = bytes.decode(raw_bytes, "utf-8")
+            _reject_excessive_json_nesting(text)
             result = json.loads(
                 text,
                 parse_constant=_reject_non_finite_json_constant,
