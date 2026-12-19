@@ -23,7 +23,11 @@ from scrapy_extension.storage.strategies.batched import (
 from scrapy_extension.storage.strategies.passthrough import (
     PassthroughStorageStrategy,
 )
-from scrapy_extension.utils._config import parse_float_setting, parse_int_setting
+from scrapy_extension.utils._config import (
+    _clean_error_boundary,
+    parse_float_setting,
+    parse_int_setting,
+)
 
 
 def _safe_storage_strategy_value_repr(value: object) -> str:
@@ -82,6 +86,7 @@ def _safe_storage_strategy_type_new(cls: Any, value: object) -> StorageStrategyT
 StorageStrategyType.__new__ = _safe_storage_strategy_type_new  # type: ignore[method-assign]
 
 
+@_clean_error_boundary
 def create_storage_strategy(name: str, **opts: Any) -> StorageStrategy:
     """Build the storage strategy for ``name``.
 

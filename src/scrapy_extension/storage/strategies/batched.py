@@ -72,6 +72,13 @@ _CLOSE_DRAIN_DEADLINE_S: float = 30.0
 #: the configured cap plus one wakeup epsilon.
 _AGE_WAIT_FLOOR_S: float = 0.01
 
+#: Platform ceiling (seconds) for a single event wait. ``threading.Event.wait``
+#: raises ``OverflowError`` for timeouts above ``threading.TIMEOUT_MAX`` (a
+#: large finite ``max_buffer_age_s`` such as ``1e10`` therefore killed the
+#: flusher thread immediately and silently disabled age flushing). Mirrors
+#: ``utils/_drain.py``'s ``min(remaining, TIMEOUT_MAX)`` bound.
+_MAX_AGE_WAIT_S: float = float(threading.TIMEOUT_MAX)
+
 _BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE = "Batched storage flush failed."
 
 logger = logging.getLogger(__name__)
@@ -136,40 +143,35 @@ class BatchedStorageStrategy(StorageStrategy):
         # bool and int subclasses out, and avoid float conversion of unbounded
         # integers (``math.isfinite(10**400)`` raises OverflowError).
         if type(threshold) is not int:
-            msg = f"threshold must be a finite int >= 1, got {threshold!r}"
-            raise ValueError(msg)
+            threshold = 0
+            raise ValueError("threshold must be a finite int >= 1")
         if threshold < 1:
-            msg = f"threshold must be >= 1, got {threshold}"
-            raise ValueError(msg)
+            threshold = 0
+            raise ValueError("threshold must be >= 1")
         if max_pending is None:
             max_pending = 2 * threshold
         if type(max_pending) is not int:
-            msg = f"max_pending must be an int >= threshold, got {max_pending!r}"
-            raise ValueError(msg)
+            max_pending = 0
+            raise ValueError("max_pending must be an int >= threshold")
         if max_pending < threshold:
-            msg = f"max_pending must be >= threshold ({threshold}), got {max_pending}"
-            raise ValueError(msg)
+            max_pending = 0
+            raise ValueError("max_pending must be >= threshold")
         if max_buffer_age_s is not None:
             if type(max_buffer_age_s) not in (int, float):
-                msg = (
-                    "max_buffer_age_s must be > 0 (and finite), "
-                    f"got {max_buffer_age_s!r}"
-                )
-                raise ValueError(msg)
+                max_buffer_age_s = None
+                raise ValueError("max_buffer_age_s must be > 0 (and finite)")
+            conversion_failed = False
             try:
                 normalized_age = float(max_buffer_age_s)
             except (OverflowError, ValueError):
-                msg = (
-                    "max_buffer_age_s must be > 0 (and finite), "
-                    f"got {max_buffer_age_s!r}"
-                )
-                raise ValueError(msg) from None
+                conversion_failed = True
+                normalized_age = 0.0
+            if conversion_failed:
+                max_buffer_age_s = None
+                raise ValueError("max_buffer_age_s must be > 0 (and finite)")
             if not math.isfinite(normalized_age) or normalized_age <= 0:
-                msg = (
-                    "max_buffer_age_s must be > 0 (and finite), "
-                    f"got {max_buffer_age_s!r}"
-                )
-                raise ValueError(msg)
+                max_buffer_age_s = normalized_age = 0.0
+                raise ValueError("max_buffer_age_s must be > 0 (and finite)")
             max_buffer_age_s = normalized_age
         self.threshold = threshold
         self.max_buffer_age_s = max_buffer_age_s
@@ -189,6 +191,11 @@ class BatchedStorageStrategy(StorageStrategy):
         # lock alone cannot make close wait for a threshold flush after that flush
         # has detached its batch and started writing outside _lock.
         self._flush_lock = threading.Lock()
+        # Thread currently executing ``_flush_serialized`` (which owns
+        # ``_flush_lock``). Lets re-entrant callbacks from the same thread fail
+        # fast instead of waiting on a lock they already hold, and lets close()
+        # avoid joining/failing on an age worker that is closing itself.
+        self._flush_owner_thread: int | None = None
         self._closed = False
         self._owner: object | None = None
         self._monitor: Monitor = monitor if monitor is not None else NullMonitor()
@@ -384,6 +391,14 @@ class BatchedStorageStrategy(StorageStrategy):
         drain. Close records the first such exception, completes its bounded drain
         attempt, then re-raises that original control exception.
         """
+        current_thread = threading.current_thread()
+        if self._flush_owner_thread == threading.get_ident():
+            # Re-entering close from a monitor callback running inside the
+            # flush transaction would otherwise wait on the flush lock this
+            # same thread already holds (or join itself). Fail before touching
+            # lifecycle state so the outer flush can finish and a later caller
+            # can close normally.
+            raise RuntimeError("batched storage close cannot re-enter an active flush")
         primary_error: BaseException | None = None
         with self._lock:
             if not self._closed:
@@ -404,9 +419,16 @@ class BatchedStorageStrategy(StorageStrategy):
             # A control failure while signalling shutdown must not skip the
             # bounded drain below; close still reports the original error.
             primary_error = error
+            # Event.set can be interrupted before publishing its flag/notify.
+            # Retry once so a real age worker still exits promptly; the first
+            # control error remains the one close re-raises.
+            try:
+                self._stop.set()
+            except BaseException:
+                pass
         deadline = time.monotonic() + _CLOSE_DRAIN_DEADLINE_S
         flusher = self._flusher
-        if flusher is not None and flusher.is_alive():
+        if flusher is not None and flusher is not current_thread and flusher.is_alive():
             # The join lets the daemon exit promptly after its active store returns.
             # The direct lock acquisition below is still required: threshold/manual
             # callers can hold _flush_lock without an age flusher.
@@ -418,8 +440,10 @@ class BatchedStorageStrategy(StorageStrategy):
                 except BaseException as error:
                     # Do not let KeyboardInterrupt/SystemExit skip the final drain. The
                     # lock phase below waits through the same shared deadline and drains
-                    # if the current flush holder releases.
-                    primary_error = error
+                    # if the current flush holder releases. Preserve the first error
+                    # already recorded (for example from _stop.set()).
+                    if primary_error is None:
+                        primary_error = error
                     break
             if flusher.is_alive():
                 try:
@@ -436,7 +460,9 @@ class BatchedStorageStrategy(StorageStrategy):
         # durability obligation: wait through the remaining shutdown deadline for
         # *any* holder, then serialize the final snapshot/write/requeue operation.
         # Retry an interrupted acquire until the deadline, retaining the first
-        # control exception for re-signal only after the drain attempt.
+        # control exception for re-signal only after the drain attempt. An
+        # ordinary lock failure is not retried: it breaks immediately instead of
+        # spinning for the full deadline.
         acquired = False
         while not acquired:
             remaining = deadline - time.monotonic()
@@ -453,6 +479,10 @@ class BatchedStorageStrategy(StorageStrategy):
             try:
                 acquired = self._flush_lock.acquire(timeout=remaining)
             except BaseException as error:
+                if issubclass(type(error), Exception):
+                    if primary_error is None:
+                        primary_error = error
+                    break
                 if primary_error is None:
                     primary_error = error
 
@@ -473,9 +503,12 @@ class BatchedStorageStrategy(StorageStrategy):
                 )
         else:
             try:
+                drain_error: Exception | None = None
                 try:
                     self._flush_serialized()
-                except Exception as first_error:
+                except Exception as error:
+                    drain_error = error
+                if drain_error is not None:
                     # At-least-once at the final drain: _flush_serialized has
                     # already re-enqueued the un-written tail into _buffer. Retry
                     # the drain once so a transient store exception does not strand
@@ -483,9 +516,14 @@ class BatchedStorageStrategy(StorageStrategy):
                     # the backend right after close() returns/raises. Only ordinary
                     # Exceptions retry -- control BaseExceptions bypass this
                     # handler and propagate to the outer block (no retry, matching
-                    # the pre-fix control-signal contract).
+                    # the pre-fix control-signal contract). Run the retry outside
+                    # the exception suite and drop the first-error reference so
+                    # monitor callbacks and traceback locals cannot inspect it.
                     if not self._buffer:
-                        raise first_error
+                        error_to_raise = drain_error
+                        drain_error = None
+                        raise error_to_raise
+                    drain_error = None
                     self._flush_serialized()
             except BaseException as error:
                 if primary_error is None:
@@ -497,7 +535,9 @@ class BatchedStorageStrategy(StorageStrategy):
         # ``_closed`` and ``_stop`` asserted after failure to reject new admissions,
         # while a later close() retries the unchanged tail and worker termination.
         flusher = self._flusher
-        flusher_alive = flusher is not None and flusher.is_alive()
+        flusher_alive = (
+            flusher is not None and flusher is not current_thread and flusher.is_alive()
+        )
         if primary_error is None and (self.pending != 0 or flusher_alive):
             primary_error = StorageError(
                 _BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE,
@@ -539,6 +579,17 @@ class BatchedStorageStrategy(StorageStrategy):
         tail left by a slow-but-healthy transaction before releasing backend
         resources; it serializes that final drain directly.
         """
+        if self._flush_owner_thread == threading.get_ident():
+            # Same-thread re-entry from a monitor callback during an active
+            # flush cannot acquire the non-reentrant drain lock; fail/return
+            # immediately instead of waiting out the timeout on ourselves.
+            if raise_on_lock_timeout:
+                raise StorageError(
+                    _BATCHED_STORAGE_FLUSH_FAILURE_MESSAGE,
+                    operation="store",
+                    key=None,
+                )
+            return
         acquired = self._flush_lock.acquire(timeout=_FLUSH_LOCK_TIMEOUT_S)
         if not acquired:
             # Logging is diagnostic only: a handler failure cannot replace the fixed,
@@ -564,7 +615,25 @@ class BatchedStorageStrategy(StorageStrategy):
             self._flush_lock.release()
 
     def _flush_serialized(self) -> None:
-        """Run one flush while the caller owns ``_flush_lock``."""
+        """Run one flush while the caller owns ``_flush_lock``.
+
+        Records the owning thread for the duration of the transaction so a
+        same-thread monitor callback cannot deadlock re-entering ``flush``/
+        ``close``, without releasing the serialization lock or reordering
+        durable writes.
+        """
+        previous_owner: int | None = None
+        try:
+            previous_owner = self._flush_owner_thread
+            self._flush_owner_thread = threading.get_ident()
+            self._flush_serialized_locked()
+        finally:
+            try:
+                self._flush_owner_thread = previous_owner
+            except BaseException:
+                pass
+
+    def _flush_serialized_locked(self) -> None:
         with self._lock:
             previous_buffer = self._buffer
             previous_oldest = self._oldest_ts
@@ -580,14 +649,20 @@ class BatchedStorageStrategy(StorageStrategy):
                 )
                 raise
         for i, (storage_backend, key, value, ttl) in enumerate(batch):
+            store_failure: BaseException | None = None
             try:
                 storage_backend.store(key, value, ttl=ttl)
-            except BaseException:
+            except BaseException as error:
+                store_failure = error
+            if store_failure is not None:
                 # Re-enqueue the un-written tail (this item + remaining) so the next
                 # flush retries them. This must include BaseException: after a
                 # KeyboardInterrupt/SystemExit the caller still receives the control
                 # signal, but the unattempted tail must not have been silently lost.
-                # At-least-once: no silent loss.
+                # At-least-once: no silent loss. Recovery, diagnostics, and monitor
+                # publication run after the backend exception suite has unwound so a
+                # handler/monitor cannot inspect the raw backend graph through
+                # ``sys.exc_info()``; the original exception object is re-raised.
                 self._recover_snapshot_tail(batch[i:])
                 try:
                     logger.warning(
@@ -603,26 +678,30 @@ class BatchedStorageStrategy(StorageStrategy):
                 try:
                     self._publish_pending_depth()
                 except BaseException:
-                    # This telemetry follows safe requeue while the backend failure is
-                    # active; neither monitor nor diagnostic code may replace it.
+                    # This telemetry follows safe requeue; neither monitor nor
+                    # diagnostic code may replace the causal backend failure.
                     pass
-                raise
+                raise store_failure
             # This entry is known durable before observability runs. Release exactly
             # one admission slot under the same lock that protects the buffer so a
             # concurrent caller can use it without violating the total cap.
+            entry_failure: BaseException | None = None
+            store_monitor_failed = False
             try:
                 self._release_persisted_entry()
-                store_monitor_failed = False
                 try:
                     self._monitor.on_store(key)
                 except Exception:  # noqa: BLE001 - persistence already succeeded
                     store_monitor_failed = True
-            except BaseException:
+            except BaseException as error:
+                entry_failure = error
+            if entry_failure is not None:
                 # This item is already durable, but its remaining snapshot tail has
                 # not yet been attempted. Preserve precisely that tail before honoring
                 # a control exception (or an interrupted release) from this point.
                 # Do not requeue the current item: retrying it would convert a
-                # successful write into an avoidable duplicate.
+                # successful write into an avoidable duplicate. Recovery and
+                # telemetry run outside the active exception suite.
                 self._recover_snapshot_tail(batch[i + 1 :])
                 try:
                     # Publish the post-recovery backlog before the exception unwinds;
@@ -631,7 +710,7 @@ class BatchedStorageStrategy(StorageStrategy):
                     self._publish_pending_depth()
                 except BaseException:
                     pass
-                raise
+                raise entry_failure
             if store_monitor_failed:
                 # The ordinary monitor failure has unwound before diagnostics run;
                 # logging handlers therefore cannot recover it through
@@ -770,24 +849,30 @@ class BatchedStorageStrategy(StorageStrategy):
         docstring) cannot each observe ``_flusher is None`` and each spawn a daemon
         flusher. The pre-fix guard checked ``_flusher is not None`` outside the lock
         (a TOCTOU); the first racer now holds the lock through Thread construction
-        + assignment + start, and the rest see ``_flusher`` non-None on entry and
-        return without constructing. ``max_buffer_age_s is None`` is checked outside
+        + assignment + start, and the rest see ``_flusher`` alive on entry and
+        return without constructing. A worker that has died unexpectedly is
+        replaced on the next store. ``max_buffer_age_s is None`` is checked outside
         the lock (immutable after ``__init__`` — never changes, so it's a safe
         fast-path that avoids acquiring the lock when the flusher is disabled).
         """
         if self.max_buffer_age_s is None:
             return
         with self._lock:
-            if self._closed or self._flusher is not None:
+            existing = self._flusher
+            if self._closed:
+                return
+            if existing is not None and existing.is_alive():
                 return
             flusher = threading.Thread(
                 target=self._age_flush_loop,
                 name="batched-storage-age-flush",
                 daemon=True,
             )
-            # Assign + start inside the lock so the guard (``_flusher is not None``)
-            # check above is atomic with the assignment — concurrent stores can't
-            # each pass the guard and each start a flusher.
+            # Assign + start inside the lock so the guard check above is atomic
+            # with the assignment — concurrent stores can't each pass the guard
+            # and each start a flusher. Replacing a dead worker (for example one
+            # terminated by a backend/monitor control exception) restores the
+            # documented age-flush bound on the next store.
             try:
                 self._flusher = flusher
                 flusher.start()
@@ -811,9 +896,11 @@ class BatchedStorageStrategy(StorageStrategy):
         ``2 * age`` in volatile memory — twice what ``max_buffer_age_s`` is
         documented to bound. This computes each wait from the oldest item's own
         deadline instead: an empty buffer (or a missing timestamp) waits a full
-        ``age``; a live oldest item waits exactly its remaining budget, clamped
-        to ``_AGE_WAIT_FLOOR_S`` so a nearly-due item cannot busy-loop the
-        daemon.
+        ``age``; a live oldest item waits exactly its remaining budget. Both
+        branches clamp to at least ``_AGE_WAIT_FLOOR_S`` (so neither a nearly-due
+        item nor a tiny empty-buffer age can busy-loop the daemon) and at most
+        ``_MAX_AGE_WAIT_S`` (the platform event-wait ceiling, so a huge finite
+        age cannot raise ``OverflowError`` in the worker thread).
 
         Acquires ``self._lock`` to read a consistent
         (``_buffer``, ``_oldest_ts``) pair and reads the clock under it so the
@@ -829,8 +916,9 @@ class BatchedStorageStrategy(StorageStrategy):
         with self._lock:
             oldest_ts = self._oldest_ts
             if not self._buffer or oldest_ts is None:
-                return age
-            return max(age - (time.monotonic() - oldest_ts), _AGE_WAIT_FLOOR_S)
+                return min(max(age, _AGE_WAIT_FLOOR_S), _MAX_AGE_WAIT_S)
+            remaining = max(age - (time.monotonic() - oldest_ts), _AGE_WAIT_FLOOR_S)
+            return min(remaining, _MAX_AGE_WAIT_S)
 
     def _age_flush_loop(self) -> None:
         """Flush when the oldest buffered item reaches the age cap (deadline-driven).
