@@ -214,15 +214,18 @@ class RingBufferQueueStrategy(QueueStrategy):
                         # staged-copy path below (kept for deque subclasses).
                         previous_dropped = self._dropped
                         old_item = self._buffer.popleft()
-                        appended = False
                         try:
                             self._buffer.append(item)
-                            appended = True
                             self._buffer = self._buffer
                             self._dropped = previous_dropped + 1
                         except BaseException:
                             try:
-                                if appended:
+                                # Roll back from the observed length, not an
+                                # interrupted flag: an async exception can land
+                                # after append() succeeded but before any flag
+                                # assignment and would otherwise leave an extra
+                                # resident item.
+                                if len(self._buffer) >= self._capacity:
                                     self._buffer.pop()
                                 self._buffer.appendleft(old_item)
                             except BaseException:
