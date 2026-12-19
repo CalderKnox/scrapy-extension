@@ -26,6 +26,7 @@ from scrapy_extension.monitor.base import (
     DEFAULT_POP_RATE_WINDOW_S,
     Monitor,
 )
+from scrapy_extension.utils._config import _clean_error_boundary
 
 if TYPE_CHECKING:
     from scrapy.statscollectors import StatsCollector
@@ -45,6 +46,11 @@ _SHARED_LOCK_GUARD = threading.RLock()
 _SHARED_STATS_LOCKS: dict[
     int, tuple[weakref.ReferenceType[object], threading.RLock]
 ] = {}
+#: Per-thread in-flight depth/backpressure pair owners keyed by monitor lock
+#: identity, so a collector callback that re-enters this hook on the same thread
+#: (through any monitor sharing the collector lock) defers its sample instead of
+#: interleaving two gauges mid-pair.
+_DEPTH_HOOK_LOCAL = threading.local()
 
 
 def _stats_lock_for(stats: object) -> threading.RLock:
@@ -157,11 +163,13 @@ def _stats_safe(hook: Callable[_P, None]) -> Callable[_P, None]:
     grows non-trivial logic, move ONLY the ``self._stats.*`` call under the
     safe path -- don't let a buggy hook body hide behind this decorator.
 
-    Hook invocations are serialized through a per-monitor reentrant lock so
-    multi-stat updates (for example ``queue/depth`` + ``queue/backpressure`` or
-    the two pop counters) cannot interleave across threads and a collector
-    without its own locking cannot lose read-modify-write increments. An RLock
-    keeps same-thread collector reentry from deadlocking.
+    Hook invocations are serialized through a reentrant lock shared by every
+    monitor wrapping the same StatsCollector so multi-stat updates (for example
+    ``queue/depth`` + ``queue/backpressure`` or the two pop counters) cannot
+    interleave across threads or across separate components sharing one
+    collector, and a collector without its own locking cannot lose
+    read-modify-write increments. An RLock keeps same-thread collector reentry
+    from deadlocking.
     """
 
     @functools.wraps(hook)
@@ -243,6 +251,7 @@ class ScrapyStatsMonitor(Monitor):
         pop_rate_window_s: Configured trailing window for the pop-rate gauge.
     """
 
+    @_clean_error_boundary
     def __init__(
         self,
         stats: StatsCollector,
@@ -284,8 +293,6 @@ class ScrapyStatsMonitor(Monitor):
         )
         self.pop_rate_window_s = validated_window
         self._lock = _stats_lock_for(stats)
-        self._depth_pair_active = False
-        self._pending_depth_samples: list[tuple[int, int]] = []
 
     @property
     def backpressure_threshold(self) -> int:
@@ -347,28 +354,37 @@ class ScrapyStatsMonitor(Monitor):
         drops back to or below the threshold it's reset to ``0`` so the alert
         clears cleanly for operators. Observability only — no throttling
         action is taken here (a later tier may consume this stat to apply
-        backpressure).
+        backpressure). A same-thread collector callback that re-enters this
+        hook has its sample deferred until the in-flight pair completes, so
+        each pair remains contiguous.
         """
         validated_depth = _exact_non_negative_int(depth)
         _, validated_threshold = self._threshold_state
         if validated_depth is None or validated_threshold is None:
             return
-        if self._depth_pair_active:
-            # A same-thread collector callback re-entered this hook while the
-            # outer depth/backpressure pair is mid-update (the monitor's RLock
-            # permits reentry). Defer the nested sample so each complete pair is
-            # written contiguously and the final gauges match one another.
-            self._pending_depth_samples.append((validated_depth, validated_threshold))
-            return
-        self._depth_pair_active = True
+        active_states = getattr(_DEPTH_HOOK_LOCAL, "active", None)
+        lock_key = id(self._lock)
+        if active_states is not None:
+            pending = active_states.get(lock_key)
+            if pending is not None:
+                # A same-thread collector callback re-entered this hook while
+                # the outer depth/backpressure pair is mid-update (the monitor's
+                # RLock permits reentry). Defer the nested sample so every pair
+                # is written contiguously and final gauges match each other.
+                pending.append((self, validated_depth, validated_threshold))
+                return
+        else:
+            active_states = {}
+            _DEPTH_HOOK_LOCAL.active = active_states
+        pending: list[tuple[ScrapyStatsMonitor, int, int]] = []
+        active_states[lock_key] = pending
         try:
             self._write_depth_pair(validated_depth, validated_threshold)
-            while self._pending_depth_samples:
-                pending_depth, pending_threshold = self._pending_depth_samples.pop(0)
-                self._write_depth_pair(pending_depth, pending_threshold)
+            while pending:
+                owner, pending_depth, pending_threshold = pending.pop(0)
+                owner._write_depth_pair(pending_depth, pending_threshold)
         finally:
-            self._depth_pair_active = False
-            self._pending_depth_samples.clear()
+            active_states.pop(lock_key, None)
 
     def _write_depth_pair(self, depth: int, threshold: int) -> None:
         """Write one contiguous ``queue/depth`` + ``queue/backpressure`` pair."""

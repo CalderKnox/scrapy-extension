@@ -357,6 +357,39 @@ def test_reentrant_depth_hook_keeps_complete_pairs_contiguous() -> None:
     ]
 
 
+def test_shared_lock_reentrant_depth_defers_across_shared_monitors() -> None:
+    class _CrossMonitorDepthStats:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, object]] = []
+            self.second: ScrapyStatsMonitor | None = None
+            self.triggered = False
+
+        def set_value(self, key: str, value: object, **kwargs: object) -> None:
+            del kwargs
+            self.calls.append((key, value))
+            if key == "queue/depth" and value == 2_000 and not self.triggered:
+                self.triggered = True
+                assert self.second is not None
+                self.second.on_queue_depth("q", 7)
+
+        def inc_value(self, key: str, **kwargs: object) -> None:
+            del key, kwargs
+            raise AssertionError("unused")
+
+    stats = _CrossMonitorDepthStats()
+    first = ScrapyStatsMonitor(stats, backpressure_threshold=1_000)
+    second = ScrapyStatsMonitor(stats, backpressure_threshold=1_000)
+    stats.second = second
+    assert first._lock is second._lock
+    first.on_queue_depth("q", 2_000)
+    assert stats.calls == [
+        ("queue/depth", 2_000),
+        ("queue/backpressure", 2_000),
+        ("queue/depth", 7),
+        ("queue/backpressure", 0),
+    ]
+
+
 @pytest.mark.parametrize(
     ("left", "right"),
     [
