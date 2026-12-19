@@ -903,7 +903,7 @@ upgrading.
     third-party import warnings.
   - **Documentation pyramids were tightened.** The CHANGELOG's historical
     Round 8/8d/9/10 narratives moved to
-    [changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md),
+    [changelog-round-notes.md](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/changelog-round-notes.md),
     redundant Summary/Reference layers were removed from reference documents,
     and stale type-checker, Python-matrix, release-evidence, security-guard,
     and Elasticsearch/batched-storage claims were aligned with runtime.
@@ -1392,4 +1392,4 @@ upgrading.
   - 29 unused test dependencies (see Changed: test group trimmed).
 
 Historical pre-1.0 round narratives (Rounds 8, 8d, 9, and 10) live in
-[changelog-round-notes.md](../docs/08-archive/changelog-round-notes.md).
+[changelog-round-notes.md](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/changelog-round-notes.md).
