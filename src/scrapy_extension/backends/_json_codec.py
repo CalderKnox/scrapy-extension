@@ -702,7 +702,7 @@ def _encode_json_value_slow(obj: object, _active: set[int]) -> object:
                 if normalized_key in encoded:
                     del encoded, encoded_value
                     raise ValueError("Duplicate JSON object key")
-                encoded[cast(str, normalized_key)] = encoded_value
+                encoded[normalized_key] = encoded_value
             if _looks_like_codec_marker(encoded):
                 return {
                     _CODEC_TAG: _CODEC_DICT,

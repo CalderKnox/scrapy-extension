@@ -230,9 +230,7 @@ def sanitize_backend_error(
         raw_operation = state.get("operation") if state is not None else None
         raw_timeout = state.get("timeout") if state is not None else None
         operation_text = (
-            cast(str, raw_operation)
-            if type(raw_operation) is str
-            else "backend-operation"
+            raw_operation if type(raw_operation) is str else "backend-operation"
         )
         timeout_value = (
             cast(float, raw_timeout)
@@ -758,7 +756,7 @@ def sanitize_configuration_error(
         if state is not None:
             candidate = state.get("setting_name")
     setting_name = (
-        cast(str, candidate)
+        candidate
         if type(candidate) is str
         and _is_static_member(candidate, allowed_setting_names)
         else fallback_setting_name

@@ -422,7 +422,7 @@ class SnapshotRepository:
                 and type(view) is _BUILTIN_MEMORYVIEW
                 and type(value) is bytes
             ):
-                exact_bytes = cast(bytes, value)
+                exact_bytes = value
             value = None
             if view_failed or view is None:
                 return None, _BUFFER_CONVERSION_FAILED

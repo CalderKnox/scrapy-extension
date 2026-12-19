@@ -343,7 +343,7 @@ def _is_valid_queue_result(result: object, queue_name: str) -> bool:
         return math.isfinite(priority)
     if priority_type is Decimal128:
         try:
-            return bool(Decimal128.to_decimal(priority).is_finite())
+            return Decimal128.to_decimal(priority).is_finite()
         except Exception:
             return False
     if _safe_issubclass(priority_type, int):
@@ -1490,7 +1490,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 return False
         if result_type in (int, float):
             try:
-                return bool(math.isfinite(cast(float, result)) and result != 0)
+                return math.isfinite(cast(float, result)) and result != 0
             except Exception:
                 return False
         # Unrecognized driver/test-double responses remain successful after the
@@ -1934,7 +1934,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key=key,
             )
 
-        expire_at = cast(datetime, raw_expiry)
+        expire_at = raw_expiry
         try:
             # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
             # the client opts into tz-aware decoding.
