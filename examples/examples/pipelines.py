@@ -9,7 +9,8 @@
 #     }
 #
 # BackendPipeline automatically stores each item in the configured backend
-# (Redis, MongoDB, etc.) with unique keys: items:{spider_name}:{timestamp}:{uuid}
+# (Redis, MongoDB, etc.) with unique keys:
+# items:{spider_name}:{ISO-8601-timestamp}:{uuid8}
 #
 # Settings:
 #   SCRAPY_PIPELINE_KEY_PREFIX = "items"    # Key prefix (default: "items")

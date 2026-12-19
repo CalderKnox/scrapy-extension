@@ -1,8 +1,8 @@
 # Scrapy settings for examples project
 #
 # This configuration demonstrates scrapy-extension with Redis as the default
-# backend. Uncomment alternative backend blocks to switch to MongoDB, Kafka,
-# or RabbitMQ.
+# backend. Uncomment alternative backend blocks to switch to MongoDB,
+# ElasticSearch, or a queue-only backend configured per component.
 #
 #     https://docs.scrapy.org/en/latest/topics/settings.html
 #     https://docs.scrapy.org/en/latest/topics/downloader-middleware.html
@@ -44,7 +44,7 @@ DUPEFILTER_CLASS = "scrapy_extension.dupefilter.dupefilter.BackendDupeFilter"
 
 # --- Item Pipeline (stores items in backend storage) ---
 ITEM_PIPELINES = {
-  "scrapy_extension.pipeline.pipeline.BackendPipeline": 300,
+    "scrapy_extension.pipeline.pipeline.BackendPipeline": 300,
 }
 
 # --- Pipeline options ---
@@ -52,7 +52,8 @@ SCRAPY_PIPELINE_KEY_PREFIX = "items"
 # SCRAPY_PIPELINE_TTL = 3600  # Optional: items expire after 1 hour (seconds)
 
 # =============================================================================
-# Backend Selection (redis | mongodb | kafka | rabbitmq | elasticsearch | rocketmq)
+# Backend Selection (redis | mongodb | kafka | rabbitmq | elasticsearch |
+#                   rocketmq | pulsar | sqs | memcached | dynamodb)
 # =============================================================================
 
 SCRAPY_BACKEND_TYPE = "redis"
@@ -72,17 +73,22 @@ SCRAPY_REDIS_DB = 0
 # discovery/failover; replica-read configuration is intentionally unsupported.
 
 # --- Redis Sentinel Mode (High Availability) ---
+# Authenticated non-standalone connections require verified TLS.
 # SCRAPY_REDIS_MODE = "sentinel"
 # SCRAPY_REDIS_SENTINELS = ["sentinel1:26379", "sentinel2:26379", "sentinel3:26379"]
 # SCRAPY_REDIS_SENTINEL_MASTER_NAME = "mymaster"
 # SCRAPY_REDIS_SENTINEL_PASSWORD = "sentinel_secret"
 # SCRAPY_REDIS_PASSWORD = "redis_secret"
+# SCRAPY_REDIS_SSL_ENABLED = True
+# SCRAPY_REDIS_SSL_CAFILE = "/path/to/redis-ca.pem"
 
 # --- Redis Cluster Mode ---
 # SCRAPY_REDIS_MODE = "cluster"
 # SCRAPY_REDIS_CLUSTER_STARTUP_NODES = ["node1:7000", "node2:7000", "node3:7000"]
 # SCRAPY_REDIS_DB = 0  # Cluster supports DB0 only; use namespace for isolation
 # SCRAPY_REDIS_CLUSTER_MAX_REDIRECTS = 5
+# SCRAPY_REDIS_SSL_ENABLED = True
+# SCRAPY_REDIS_SSL_CAFILE = "/path/to/redis-ca.pem"
 
 # =============================================================================
 # MongoDB Configuration (Uncomment to use)
@@ -99,6 +105,11 @@ SCRAPY_REDIS_DB = 0
 # SCRAPY_MONGO_REPLICA_SET_MEMBERS = ["host1:27017", "host2:27017", "host3:27017"]
 # SCRAPY_MONGO_TLS_ENABLED = True
 
+# --- MongoDB Sharded Cluster ---
+# SCRAPY_MONGO_MODE = "sharded_cluster"
+# SCRAPY_MONGO_MONGOS_ROUTERS = ["mongos1:27017", "mongos2:27017"]
+# SCRAPY_MONGO_TLS_ENABLED = True
+
 # --- MongoDB Atlas (Cloud) ---
 # SCRAPY_MONGO_MODE = "atlas"
 # SCRAPY_MONGO_URI = "mongodb+srv://cluster0.xxxxx.mongodb.net"
@@ -109,15 +120,18 @@ SCRAPY_REDIS_DB = 0
 # =============================================================================
 # Kafka Configuration (Uncomment to use)
 # =============================================================================
-# Note: Kafka only supports Queue operations (no Set/Storage for dedup/storage)
+# Note: Kafka only supports Queue operations (no Set/Storage for dedup/storage).
+# Keep Redis for the set and storage components in a hybrid deployment.
 
-# SCRAPY_BACKEND_TYPE = "kafka"
+# SCRAPY_QUEUE_BACKEND_TYPE = "kafka"
+# SCRAPY_SET_BACKEND_TYPE = "redis"
+# SCRAPY_STORAGE_BACKEND_TYPE = "redis"
 # SCRAPY_KAFKA_BOOTSTRAP_SERVERS = "localhost:9092"
 # SCRAPY_KAFKA_GROUP_ID = "scrapy-spiders"
 
 # --- Kafka Cluster ---
 # SCRAPY_KAFKA_MODE = "cluster"
-# SCRAPY_KAFKA_CLUSTER_BROKERS = ["broker1:9092", "broker2:9092", "broker3:9092"]
+# SCRAPY_KAFKA_CLUSTER_BROKERS = ["localhost:9092", "localhost:9093", "localhost:9094"]
 # SCRAPY_KAFKA_REPLICATION_FACTOR = 3
 
 # --- Confluent Cloud ---
@@ -129,18 +143,24 @@ SCRAPY_REDIS_DB = 0
 # =============================================================================
 # RabbitMQ Configuration (Uncomment to use)
 # =============================================================================
-# Note: RabbitMQ only supports Queue operations (no Set/Storage for dedup/storage)
+# Note: RabbitMQ only supports Queue operations (no Set/Storage for dedup/storage).
+# Keep Redis for the set and storage components in a hybrid deployment.
 
-# SCRAPY_BACKEND_TYPE = "rabbitmq"
-# SCRAPY_RABBITMQ_HOST = "localhost"
-# SCRAPY_RABBITMQ_PORT = 5672
+# SCRAPY_QUEUE_BACKEND_TYPE = "rabbitmq"
+# SCRAPY_SET_BACKEND_TYPE = "redis"
+# SCRAPY_STORAGE_BACKEND_TYPE = "redis"
+# SCRAPY_RABBITMQ_URL = "amqp://localhost:5672/"
 # SCRAPY_RABBITMQ_USERNAME = "guest"
 # SCRAPY_RABBITMQ_PASSWORD = "guest"
-# SCRAPY_RABBITMQ_VIRTUAL_HOST = "/"
 
 # --- RabbitMQ Cluster ---
+# Remote brokers require TLS and a non-guest account.
 # SCRAPY_RABBITMQ_MODE = "cluster"
-# SCRAPY_RABBITMQ_CLUSTER_NODES = ["node2:5672", "node3:5672"]
+# SCRAPY_RABBITMQ_URL = "amqps://rabbit1:5671/"
+# SCRAPY_RABBITMQ_USERNAME = "crawler"
+# SCRAPY_RABBITMQ_PASSWORD = "secret"
+# SCRAPY_RABBITMQ_CLUSTER_NODES = ["rabbit2:5671", "rabbit3:5671"]
+# SCRAPY_RABBITMQ_SSL_CAFILE = "/path/to/ca.pem"
 
 # --- RabbitMQ Mirrored Queues (HA) ---
 # SCRAPY_RABBITMQ_MODE = "mirrored_queues"
@@ -163,10 +183,14 @@ SCRAPY_REDIS_DB = 0
 # SCRAPY_ELASTICSEARCH_HOSTS = ["http://localhost:9200"]
 
 # --- ElasticSearch with Auth ---
+# Credentialed standalone connections require https://.
+# SCRAPY_ELASTICSEARCH_HOSTS = ["https://localhost:9200"]
 # SCRAPY_ELASTICSEARCH_USERNAME = "elastic"
-# SCRAPY_ELASTICSEARCH_PASSWORD = "changeme"
+# SCRAPY_ELASTICSEARCH_PASSWORD = "set-via-secret-manager"
 
 # --- ElasticSearch with API Key ---
+# API-key connections over standalone hosts also require https://.
+# SCRAPY_ELASTICSEARCH_HOSTS = ["https://localhost:9200"]
 # SCRAPY_ELASTICSEARCH_API_KEY = "your-api-key"
 
 # --- Elastic Cloud ---
@@ -182,20 +206,25 @@ SCRAPY_REDIS_DB = 0
 # =============================================================================
 # RocketMQ Configuration (Uncomment to use)
 # =============================================================================
-# Note: RocketMQ only supports Queue operations (no Set/Storage for dedup/storage)
+# Note: RocketMQ only supports Queue operations (no Set/Storage for dedup/storage).
+# Keep Redis for the set and storage components in a hybrid deployment.
 
-# SCRAPY_BACKEND_TYPE = "rocketmq"
+# SCRAPY_QUEUE_BACKEND_TYPE = "rocketmq"
+# SCRAPY_SET_BACKEND_TYPE = "redis"
+# SCRAPY_STORAGE_BACKEND_TYPE = "redis"
 # SCRAPY_ROCKETMQ_NAMESRV_ADDRESS = "localhost:8081"
 
 # --- RocketMQ Cluster ---
 # SCRAPY_ROCKETMQ_MODE = "cluster"
 # SCRAPY_ROCKETMQ_NAMESRV_ADDRESS = "10.0.0.11:8081;10.0.0.12:8081"
+# SCRAPY_ROCKETMQ_TLS_ENABLED = True
 
 # --- Alibaba Cloud RocketMQ ---
 # SCRAPY_ROCKETMQ_MODE = "cloud"
 # SCRAPY_ROCKETMQ_NAMESRV_ADDRESS = "your-namesrv.addr.aliyun.com:8080"
 # SCRAPY_ROCKETMQ_ACCESS_KEY = "your_access_key"
 # SCRAPY_ROCKETMQ_SECRET_KEY = "your_secret_key"
+# SCRAPY_ROCKETMQ_TLS_ENABLED = True
 
 # --- RocketMQ Consumer/Producer Settings ---
 # SCRAPY_ROCKETMQ_CONSUMER_GROUP = "scrapy-extension-consumer"

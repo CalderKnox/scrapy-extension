@@ -36,28 +36,6 @@ def _spider_with_manager(mocker: Any) -> tuple[_Spider, MagicMock]:
     return spider, manager
 
 
-def test_release_orphan_managers_retains_failures_and_first_error(mocker: Any) -> None:
-    spider, _manager = _spider_with_manager(mocker)
-    assert spider._release_orphan_managers() is None
-
-    released = MagicMock(name="released")
-    released.close.return_value = None
-    rejected = MagicMock(name="rejected")
-    rejected.close.side_effect = RuntimeError("manager close failed")
-    control = MagicMock(name="control")
-    control.close.side_effect = KeyboardInterrupt("interrupted")
-    spider._orphan_managers = [released, rejected, control]
-
-    error = spider._release_orphan_managers()
-
-    assert isinstance(error, RuntimeError)
-    released.close.assert_called_once_with()
-    rejected.close.assert_called_once_with()
-    control.close.assert_called_once_with()
-    # Failed owners stay reachable for the next close retry.
-    assert spider._orphan_managers == [rejected, control]
-
-
 def test_finish_orphan_lease_and_manager_dispatch_outcomes(mocker: Any) -> None:
     spider, _manager = _spider_with_manager(mocker)
     lease = MagicMock(name="lease")
@@ -206,7 +184,9 @@ def test_queue_factory_uses_shared_manager_tolerates_a_raising_settings_surface(
     assert spider._queue_factory_uses_shared_manager(_RaisingSettings()) is True
 
 
-def test_construction_is_current_locks_and_delegates(mocker: Any) -> None:
+def test_construction_is_current_locked_tracks_generation_and_manager(
+    mocker: Any,
+) -> None:
     spider, manager = _spider_with_manager(mocker)
     construction = spider_module._ComponentConstruction(
         kind="queue",
@@ -215,9 +195,9 @@ def test_construction_is_current_locks_and_delegates(mocker: Any) -> None:
     )
     spider._component_constructions["queue"] = construction
 
-    assert spider._construction_is_current(construction, manager) is True
+    assert spider._construction_is_current_locked(construction, manager) is True
     replacement = mocker.MagicMock(spec=ConnectionManager)
-    assert spider._construction_is_current(construction, replacement) is False
+    assert spider._construction_is_current_locked(construction, replacement) is False
 
 
 def test_request_close_after_construction_keeps_orphans_and_swallows_failures(

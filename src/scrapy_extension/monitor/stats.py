@@ -13,9 +13,14 @@ __all__ = ["ScrapyStatsMonitor"]
 
 import functools
 import logging
+import math
+import re
+import threading
+import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ParamSpec
+from typing import TYPE_CHECKING, ParamSpec, cast
 
+from scrapy_extension.exceptions.base import _looks_sensitive_text
 from scrapy_extension.monitor.base import (
     DEFAULT_BACKPRESSURE_THRESHOLD,
     DEFAULT_POP_RATE_WINDOW_S,
@@ -28,6 +33,108 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _P = ParamSpec("_P")
+_SAFE_OPERATION_TAG = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
+_SAFE_BREAKER_STATES: frozenset[str] = frozenset({"closed", "half_open", "open"})
+
+#: Reentrant locks keyed by wrapped collector identity. Separate monitors (for
+#: example the queue, dupefilter, and pipeline factories all wrap the same
+#: ``crawler.stats`` object) must serialize against the SAME lock, otherwise
+#: their per-monitor locks do not protect a non-atomic collector from lost
+#: increments and interleaved depth/backpressure pairs.
+_SHARED_LOCK_GUARD = threading.RLock()
+_SHARED_STATS_LOCKS: dict[
+    int, tuple[weakref.ReferenceType[object], threading.RLock]
+] = {}
+
+
+def _stats_lock_for(stats: object) -> threading.RLock:
+    """Return one reentrant lock shared by monitors wrapping *stats*.
+
+    Identity is tracked through a weakref in an ``id``-keyed table so the
+    lookup never invokes a collector's ``__hash__``/``__eq__`` protocols and
+    does not keep a stale collector alive. Collectors that cannot be weakly
+    referenced fall back to a monitor-local reentrant lock (fail-safe: telemetry
+    isolation is never weakened into a crash or unbounded registry leak).
+    """
+    key = id(stats)
+
+    def discard(dead_ref: weakref.ReferenceType[object]) -> None:
+        try:
+            with _SHARED_LOCK_GUARD:
+                current = _SHARED_STATS_LOCKS.get(key)
+                if current is not None and current[0] is dead_ref:
+                    del _SHARED_STATS_LOCKS[key]
+        except BaseException:
+            # A weakref callback may run during arbitrary interpreter teardown;
+            # losing one optional registry cleanup must not raise from GC.
+            pass
+
+    with _SHARED_LOCK_GUARD:
+        current = _SHARED_STATS_LOCKS.get(key)
+        if current is not None:
+            if current[0]() is stats:
+                return current[1]
+            del _SHARED_STATS_LOCKS[key]
+    try:
+        stats_ref: weakref.ReferenceType[object] = weakref.ref(stats, discard)
+    except Exception:  # noqa: BLE001 - non-weakrefable collector fallback
+        return threading.RLock()
+    candidate = threading.RLock()
+    with _SHARED_LOCK_GUARD:
+        current = _SHARED_STATS_LOCKS.get(key)
+        if current is not None and current[0]() is stats:
+            return current[1]
+        _SHARED_STATS_LOCKS[key] = (stats_ref, candidate)
+    return candidate
+
+
+def _exact_non_negative_int(value: object) -> int | None:
+    """Return *value* only when it is a real non-negative ``int``."""
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _exact_finite_number(value: object) -> int | float | None:
+    """Return *value* only when it is a finite, non-bool ``int``/``float``."""
+    if type(value) is int:
+        try:
+            float(value)
+        except OverflowError:
+            return None
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
+
+
+def _pop_rate_window_tag(window: int | float) -> str:
+    """Return a precise, collision-resistant stat tag for a validated window.
+
+    The default 60s window keeps the historical ``1m`` key. Other windows use
+    the shortest round-trip representation (with a redundant ``.0`` removed) so
+    distinct configured windows cannot collapse onto one ``%g`` tag (for
+    example 59.9999999 or 60.0000001 must not become ``60s`` alongside ``1m``).
+
+    Equal numeric windows spelled as ``int`` or ``float`` produce the same tag
+    (including large exactly-representable values such as ``10**16`` and
+    ``1e16``). Non-exactly-representable ints keep their exact decimal text so
+    converting through ``float`` can never merge two distinct windows.
+    """
+    if window == DEFAULT_POP_RATE_WINDOW_S:
+        return "1m"
+    if type(window) is float:
+        text = repr(window)
+    else:
+        try:
+            as_float = float(window)
+        except OverflowError:
+            text = str(window)
+        else:
+            text = repr(as_float) if as_float == window else str(window)
+    if text.endswith(".0"):
+        text = text[:-2]
+    return f"{text}s"
 
 
 def _stats_safe(hook: Callable[_P, None]) -> Callable[_P, None]:
@@ -43,20 +150,27 @@ def _stats_safe(hook: Callable[_P, None]) -> Callable[_P, None]:
     decorated hook bodies are trivial -- the only callable that can raise is
     ``self._stats.inc_value`` / ``set_value`` (the rest is a string key), so a
     caught exception is in practice a StatsCollector failure, not a hidden
-    programmer error. The wrapper also preserves the wrapped hook's return
-    value on the success path (returns ``None`` only in the except branch), so
-    future hooks that return meaningful values are not silently dropped.
+    programmer error. Decorated hooks are void: the wrapper returns ``None`` on
+    both the success and the swallowed-failure paths.
 
     Directive: keep decorated hook bodies trivial (one stats call). If a hook
     grows non-trivial logic, move ONLY the ``self._stats.*`` call under the
     safe path -- don't let a buggy hook body hide behind this decorator.
+
+    Hook invocations are serialized through a per-monitor reentrant lock so
+    multi-stat updates (for example ``queue/depth`` + ``queue/backpressure`` or
+    the two pop counters) cannot interleave across threads and a collector
+    without its own locking cannot lose read-modify-write increments. An RLock
+    keeps same-thread collector reentry from deadlocking.
     """
 
     @functools.wraps(hook)
     def _wrapper(*args: _P.args, **kwargs: _P.kwargs) -> None:
         hook_failed = False
         try:
-            hook(*args, **kwargs)
+            monitor = cast("ScrapyStatsMonitor", args[0])
+            with monitor._lock:
+                hook(*args, **kwargs)
         except Exception:
             hook_failed = True
         if hook_failed:
@@ -126,6 +240,7 @@ class ScrapyStatsMonitor(Monitor):
         _stats: The wrapped Scrapy StatsCollector.
         backpressure_threshold: Depth above which ``queue/backpressure``
             flips on. ``DEFAULT_BACKPRESSURE_THRESHOLD`` by default.
+        pop_rate_window_s: Configured trailing window for the pop-rate gauge.
     """
 
     def __init__(
@@ -146,10 +261,43 @@ class ScrapyStatsMonitor(Monitor):
                 Round-14 R14-C: threaded via ``BackendScheduler.from_settings``
                 so operators can tune the window without code changes (round-12
                 U2 left it stuck at the constructor default).
+
+        Raises:
+            ValueError: If ``backpressure_threshold`` is not an exact
+                non-negative ``int`` or ``pop_rate_window_s`` is not an exact
+                positive finite number (booleans are rejected).
         """
+        validated_threshold = _exact_non_negative_int(backpressure_threshold)
+        if validated_threshold is None:
+            raise ValueError("backpressure_threshold must be a non-negative int")
+        validated_window = _exact_finite_number(pop_rate_window_s)
+        if validated_window is None or validated_window <= 0:
+            raise ValueError("pop_rate_window_s must be a positive finite number")
         self._stats = stats
-        self.backpressure_threshold = backpressure_threshold
-        self.pop_rate_window_s = pop_rate_window_s
+        # Kept as an atomic ``(published_value, validated_threshold)`` tuple:
+        # the public attribute remains mutable for existing callers, reads never
+        # observe a torn pair, and the hot path validates the depth once instead
+        # of re-validating an unchanged immutable threshold on every sample.
+        self._threshold_state: tuple[int, int | None] = (
+            validated_threshold,
+            validated_threshold,
+        )
+        self.pop_rate_window_s = validated_window
+        self._lock = _stats_lock_for(stats)
+        self._depth_pair_active = False
+        self._pending_depth_samples: list[tuple[int, int]] = []
+
+    @property
+    def backpressure_threshold(self) -> int:
+        """Depth above which ``queue/backpressure`` flips on."""
+        return self._threshold_state[0]
+
+    @backpressure_threshold.setter
+    def backpressure_threshold(self, value: int) -> None:
+        # Re-validate on mutation so a hostile/out-of-contract assignment cannot
+        # reach a numeric comparison protocol in ``on_queue_depth``.
+        validated = _exact_non_negative_int(value)
+        self._threshold_state = (value, validated)
 
     @_stats_safe
     def on_push(self, queue_name: str, priority: float) -> None:
@@ -201,8 +349,31 @@ class ScrapyStatsMonitor(Monitor):
         action is taken here (a later tier may consume this stat to apply
         backpressure).
         """
+        validated_depth = _exact_non_negative_int(depth)
+        _, validated_threshold = self._threshold_state
+        if validated_depth is None or validated_threshold is None:
+            return
+        if self._depth_pair_active:
+            # A same-thread collector callback re-entered this hook while the
+            # outer depth/backpressure pair is mid-update (the monitor's RLock
+            # permits reentry). Defer the nested sample so each complete pair is
+            # written contiguously and the final gauges match one another.
+            self._pending_depth_samples.append((validated_depth, validated_threshold))
+            return
+        self._depth_pair_active = True
+        try:
+            self._write_depth_pair(validated_depth, validated_threshold)
+            while self._pending_depth_samples:
+                pending_depth, pending_threshold = self._pending_depth_samples.pop(0)
+                self._write_depth_pair(pending_depth, pending_threshold)
+        finally:
+            self._depth_pair_active = False
+            self._pending_depth_samples.clear()
+
+    def _write_depth_pair(self, depth: int, threshold: int) -> None:
+        """Write one contiguous ``queue/depth`` + ``queue/backpressure`` pair."""
         self._stats.set_value("queue/depth", depth)
-        if depth > self.backpressure_threshold:
+        if depth > threshold:
             self._stats.set_value("queue/backpressure", depth)
         else:
             self._stats.set_value("queue/backpressure", 0)
@@ -245,13 +416,25 @@ class ScrapyStatsMonitor(Monitor):
                 Recorded in the stat key (``1m`` for the default 60s).
             rate: Pops per second over ``window_s``.
         """
-        tag = "1m" if window_s == DEFAULT_POP_RATE_WINDOW_S else f"{window_s:g}s"
-        self._stats.set_value(f"queue/pop_rate_{tag}", rate)
+        validated_window = _exact_finite_number(window_s)
+        validated_rate = _exact_finite_number(rate)
+        if (
+            validated_window is None
+            or validated_window <= 0
+            or validated_rate is None
+            or validated_rate < 0
+        ):
+            return
+        tag = _pop_rate_window_tag(validated_window)
+        self._stats.set_value(f"queue/pop_rate_{tag}", validated_rate)
 
     @_stats_safe
     def on_last_pop_epoch(self, epoch: float) -> None:
         """Set ``queue/last_pop_epoch`` to the latest pop-attempt wall time."""
-        self._stats.set_value("queue/last_pop_epoch", epoch)
+        validated_epoch = _exact_finite_number(epoch)
+        if validated_epoch is None:
+            return
+        self._stats.set_value("queue/last_pop_epoch", validated_epoch)
 
     @_stats_safe
     def on_filter_saturation(self, used: int, capacity: int | None) -> None:
@@ -269,10 +452,23 @@ class ScrapyStatsMonitor(Monitor):
             used: Items currently recorded in the filter.
             capacity: Filter capacity in items, or ``None`` if unbounded.
         """
-        if capacity is None or capacity <= 0:
+        validated_used = _exact_non_negative_int(used)
+        if validated_used is None:
+            return
+        if capacity is None:
             ratio = 0.0
         else:
-            ratio = min(1.0, max(0.0, used / capacity))
+            validated_capacity = _exact_non_negative_int(capacity)
+            if validated_capacity is None:
+                return
+            if validated_capacity <= 0:
+                ratio = 0.0
+            elif validated_used >= validated_capacity:
+                ratio = 1.0
+            else:
+                # ``used < capacity`` keeps the quotient <= 1, avoiding the
+                # float-overflow error ``large_int / small_int`` can raise.
+                ratio = validated_used / validated_capacity
         self._stats.set_value("dupefilter/filter_saturation", ratio)
 
     @_stats_safe
@@ -284,7 +480,15 @@ class ScrapyStatsMonitor(Monitor):
             error: The exception (recorded by count; the message is not
                 emitted to stats — log it separately if needed).
         """
-        self._stats.inc_value(f"errors/{operation}")
+        if (
+            type(operation) is str
+            and _SAFE_OPERATION_TAG.fullmatch(operation) is not None
+            and not _looks_sensitive_text(operation)
+        ):
+            tag = operation
+        else:
+            tag = "redacted"
+        self._stats.inc_value(f"errors/{tag}")
 
     @_stats_safe
     def on_breaker_state(self, name: str, state: str) -> None:
@@ -297,7 +501,12 @@ class ScrapyStatsMonitor(Monitor):
             state: The new state value (``"open"``, ``"half_open"``,
                 ``"closed"``).
         """
-        self._stats.inc_value(f"breaker/{state}")
+        tag = (
+            state
+            if type(state) is str and state in _SAFE_BREAKER_STATES
+            else "redacted"
+        )
+        self._stats.inc_value(f"breaker/{tag}")
 
     @_stats_safe
     def on_connect(self, backend_type: str) -> None:
@@ -327,6 +536,8 @@ class ScrapyStatsMonitor(Monitor):
             succeeded: Whether ``backend.disconnect()`` returned successfully.
         """
         del backend_type
+        if type(succeeded) is not bool:
+            return
         stat_key = (
             "backend/disconnect_success_count"
             if succeeded
@@ -355,7 +566,10 @@ class ScrapyStatsMonitor(Monitor):
         Args:
             depth: Number of accepted-but-not-yet-persisted items.
         """
-        self._stats.set_value("pipeline/buffer_depth", depth)
+        validated_depth = _exact_non_negative_int(depth)
+        if validated_depth is None:
+            return
+        self._stats.set_value("pipeline/buffer_depth", validated_depth)
 
     @_stats_safe
     def on_delay_depth(self, depth: int) -> None:
@@ -367,4 +581,7 @@ class ScrapyStatsMonitor(Monitor):
         Args:
             depth: Number of items currently held in the delay heap.
         """
-        self._stats.set_value("queue/delay_depth", depth)
+        validated_depth = _exact_non_negative_int(depth)
+        if validated_depth is None:
+            return
+        self._stats.set_value("queue/delay_depth", validated_depth)

@@ -25,6 +25,7 @@ from __future__ import annotations
 # public name the components use is re-exported here so no consumer needs
 # to reach into the private base/stats module paths.
 __all__ = [
+    "DEFAULT_BACKPRESSURE_THRESHOLD",
     "DEFAULT_POP_RATE_WINDOW_S",
     "Monitor",
     "NullMonitor",
@@ -33,6 +34,7 @@ __all__ = [
 
 
 from scrapy_extension.monitor.base import (
+    DEFAULT_BACKPRESSURE_THRESHOLD,
     DEFAULT_POP_RATE_WINDOW_S,
     Monitor,
     NullMonitor,

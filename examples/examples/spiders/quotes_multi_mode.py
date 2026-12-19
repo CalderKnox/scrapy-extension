@@ -1,9 +1,20 @@
+# ruff: noqa: RUF012 - Scrapy class attributes are mutable by framework convention.
 import os
 
 import scrapy
 
 from examples.items import QuotesParsingMixin
 from scrapy_extension import BackendSpiderMixin, BackendType
+
+
+def _env_endpoint_list(name: str, default: str) -> list[str]:
+    """Parse a comma-separated endpoint list, stripping blanks safely."""
+    raw = os.environ.get(name, default)
+    endpoints = [part.strip() for part in raw.split(",") if part.strip()]
+    if endpoints:
+        return endpoints
+    return [part.strip() for part in default.split(",") if part.strip()]
+
 
 ALLOW_REMOTE_PLAINTEXT = os.environ.get(
     "SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT", ""
@@ -14,9 +25,9 @@ SENTINEL_CONFIG = {
     # Loopback defaults keep the example valid with the local development
     # Sentinel setup.  Set the corresponding environment variables for a
     # remote deployment and enable TLS when credentials are used.
-    "sentinels": os.environ.get(
+    "sentinels": _env_endpoint_list(
         "SCRAPY_EXAMPLE_REDIS_SENTINELS", "127.0.0.1:26379"
-    ).split(","),
+    ),
     "sentinel_master_name": os.environ.get(
         "SCRAPY_EXAMPLE_REDIS_SENTINEL_MASTER", "mymaster"
     ),
@@ -28,9 +39,9 @@ SENTINEL_CONFIG = {
 
 CLUSTER_CONFIG = {
     "mode": "cluster",
-    "cluster_startup_nodes": os.environ.get(
+    "cluster_startup_nodes": _env_endpoint_list(
         "SCRAPY_EXAMPLE_REDIS_CLUSTER_NODES", "127.0.0.1:7000"
-    ).split(","),
+    ),
     "password": os.environ.get("REDIS_PASSWORD") or None,
     "allow_remote_plaintext": ALLOW_REMOTE_PLAINTEXT,
     "db": 0,
@@ -38,9 +49,9 @@ CLUSTER_CONFIG = {
 }
 
 SELECTED_CONFIG = (
-  CLUSTER_CONFIG
-  if os.environ.get("SCRAPY_EXAMPLE_REDIS_MODE", "sentinel").lower() == "cluster"
-  else SENTINEL_CONFIG
+    CLUSTER_CONFIG
+    if os.environ.get("SCRAPY_EXAMPLE_REDIS_MODE", "sentinel").lower() == "cluster"
+    else SENTINEL_CONFIG
 )
 
 
@@ -50,8 +61,8 @@ class QuotesMultiModeSpider(QuotesParsingMixin, BackendSpiderMixin, scrapy.Spide
     start_urls = ["https://quotes.toscrape.com"]
 
     backend_type = BackendType.REDIS
-    backend_settings = SELECTED_CONFIG
+    backend_settings = dict(SELECTED_CONFIG)
     custom_settings = {
         "SCRAPY_BACKEND_TYPE": "redis",
-        "SCRAPY_BACKEND_SETTINGS": SELECTED_CONFIG,
+        "SCRAPY_BACKEND_SETTINGS": dict(SELECTED_CONFIG),
     }

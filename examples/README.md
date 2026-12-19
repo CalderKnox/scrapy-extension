@@ -77,7 +77,7 @@ clear is disabled unless `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
 Queue-only backends should normally be deployed as a hybrid:
 
 ```python
-SCRAPY_QUEUE_BACKEND_TYPE = "kafka"       # or rabbitmq/pulsar/sqs/rocketmq
+SCRAPY_QUEUE_BACKEND_TYPE = "kafka"  # or rabbitmq/pulsar/sqs/rocketmq
 SCRAPY_SET_BACKEND_TYPE = "redis"
 SCRAPY_STORAGE_BACKEND_TYPE = "redis"
 ```
@@ -126,33 +126,50 @@ upgrading; see the
 
 Deployment modes:
 
+Standalone (one static primary; the old `master_slave` spelling is a
+deprecated primary-only alias and does not support replica reads):
+
 ```python
-# One static primary (the old master_slave spelling is a deprecated
-# primary-only alias and does not support replica reads)
 SCRAPY_REDIS_MODE = "standalone"
 SCRAPY_REDIS_HOST = "primary.redis.internal"
-
-# Sentinel
-SCRAPY_REDIS_MODE = "sentinel"
-SCRAPY_REDIS_SENTINELS = ["sentinel1:26379", "sentinel2:26379"]
-SCRAPY_REDIS_SENTINEL_MASTER_NAME = "mymaster"
-
-# Cluster
-SCRAPY_REDIS_MODE = "cluster"
-SCRAPY_REDIS_CLUSTER_STARTUP_NODES = ["node1:7000", "node2:7000"]
-SCRAPY_REDIS_DB = 0  # Redis Cluster supports DB0 only
-SCRAPY_REDIS_CLUSTER_MAX_REDIRECTS = 5
-
-# TLS fields use these exact names
 SCRAPY_REDIS_SSL_ENABLED = True
 SCRAPY_REDIS_SSL_CAFILE = "/etc/ssl/redis-ca.pem"
 SCRAPY_REDIS_SSL_CHECK_HOSTNAME = True
 ```
 
-Redis addresses must be bare scalar hosts or `host:port` / `[IPv6]:port` list
+Sentinel:
+
+```python
+SCRAPY_REDIS_MODE = "sentinel"
+SCRAPY_REDIS_SENTINELS = ["sentinel1:26379", "sentinel2:26379"]
+SCRAPY_REDIS_SENTINEL_MASTER_NAME = "mymaster"
+SCRAPY_REDIS_SSL_ENABLED = True
+SCRAPY_REDIS_SSL_CAFILE = "/etc/ssl/redis-ca.pem"
+SCRAPY_REDIS_SSL_CHECK_HOSTNAME = True
+```
+
+Cluster (Redis Cluster supports DB0 only):
+
+```python
+SCRAPY_REDIS_MODE = "cluster"
+SCRAPY_REDIS_CLUSTER_STARTUP_NODES = ["node1:7000", "node2:7000"]
+SCRAPY_REDIS_DB = 0
+SCRAPY_REDIS_CLUSTER_MAX_REDIRECTS = 5
+SCRAPY_REDIS_SSL_ENABLED = True
+SCRAPY_REDIS_SSL_CAFILE = "/etc/ssl/redis-ca.pem"
+SCRAPY_REDIS_SSL_CHECK_HOSTNAME = True
+```
+
+TLS fields use these exact names: `SCRAPY_REDIS_SSL_ENABLED`,
+`SCRAPY_REDIS_SSL_CAFILE`, and `SCRAPY_REDIS_SSL_CHECK_HOSTNAME`. Redis
+addresses must be bare scalar hosts or `host:port` / `[IPv6]:port` list
 entries; put credentials in their dedicated fields. TLS certificate material
-requires `SSL_ENABLED=True`. Sentinel control credentials are independent from
-the discovered Redis master's credentials, so configure both when necessary.
+requires `SSL_ENABLED=True`. Remote authenticated connections require verified
+TLS; unauthenticated connections to non-loopback addresses are rejected unless
+`SCRAPY_REDIS_SSL_ENABLED=True` with a CA file or
+`SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` on a trusted private network.
+Sentinel control credentials are independent from the discovered Redis master's
+credentials, so configure both when necessary.
 
 The mixin spider needs only the backend declaration:
 
@@ -183,10 +200,12 @@ SCRAPY_MONGO_MODE = "replica_set"
 SCRAPY_MONGO_URI = "mongodb://rs1:27017,rs2:27017,rs3:27017"
 SCRAPY_MONGO_REPLICA_SET_NAME = "crawler-rs"
 SCRAPY_MONGO_READ_PREFERENCE = "secondary"
+SCRAPY_MONGO_TLS_ENABLED = True
 
 # Sharded cluster
 SCRAPY_MONGO_MODE = "sharded_cluster"
 SCRAPY_MONGO_MONGOS_ROUTERS = ["mongos1:27017", "mongos2:27017"]
+SCRAPY_MONGO_TLS_ENABLED = True
 
 # Atlas requires an explicit SRV URI
 SCRAPY_MONGO_MODE = "atlas"
@@ -194,7 +213,9 @@ SCRAPY_MONGO_URI = "mongodb+srv://cluster.example.net"
 ```
 
 Prefer `SCRAPY_MONGO_USERNAME` and `SCRAPY_MONGO_PASSWORD` over embedding
-credentials in the plain-string URI, and never log the full URI.
+credentials in the plain-string URI, and never log the full URI. Unauthenticated
+connections to non-loopback endpoints require TLS (`tls_enabled=True`, or Atlas)
+or `SCRAPY_MONGO_ALLOW_REMOTE_PLAINTEXT=True` on a trusted private network.
 
 ## Kafka (`quotes_kafka`)
 
@@ -254,7 +275,11 @@ Mirrored queue settings use real Scrapy keys:
 
 ```python
 SCRAPY_RABBITMQ_MODE = "mirrored_queues"
-SCRAPY_RABBITMQ_CLUSTER_NODES = ["rabbit2:5672", "rabbit3:5672"]
+SCRAPY_RABBITMQ_URL = "amqps://rabbit1:5671/"
+SCRAPY_RABBITMQ_USERNAME = "crawler"
+SCRAPY_RABBITMQ_PASSWORD = "secret"
+SCRAPY_RABBITMQ_CLUSTER_NODES = ["rabbit2:5671", "rabbit3:5671"]
+SCRAPY_RABBITMQ_SSL_CAFILE = "/etc/ssl/rabbit-ca.pem"
 SCRAPY_RABBITMQ_HA_MODE = "all"
 ```
 
@@ -287,7 +312,7 @@ Kafka.
 docker run -d --name scrapy-elastic -p 127.0.0.1:9200:9200 \
   -e discovery.type=single-node \
   -e xpack.security.enabled=false \
-  docker.elastic.co/elasticsearch/elasticsearch:9.4.1
+  docker.elastic.co/elasticsearch/elasticsearch:9.6.0
 uv run --no-sync scrapy crawl quotes_elasticsearch
 ```
 

@@ -1,8 +1,8 @@
 # Local/CI broker fixtures for scrapy-extension integration tests.
 #
-# Brings up the three live brokers the multi-backend e2e test
-# (tests/integration/test_multi_backend_e2e.py) needs, plus Kafka + RabbitMQ
-# for the per-backend integration suites. Every service exposes its canonical
+# Default services bring up Redis, MongoDB, ElasticSearch, Kafka, RabbitMQ,
+# and RocketMQ (NameServer + broker/proxy) for the multi-backend e2e test and
+# the per-backend integration suites. Every service exposes its canonical
 # port; services with a reliable in-image readiness probe ship a healthcheck,
 # so `docker compose up --wait` blocks for those probes rather than only a
 # TCP-open port. Published host ports bind to loopback only: these fixtures
@@ -15,15 +15,27 @@
 #   export SCRAPY_TEST_REDIS_URL=redis://localhost:6379/0
 #   export SCRAPY_TEST_MONGODB_URI=mongodb://localhost:27017
 #   export SCRAPY_TEST_ES_HOSTS=http://localhost:9200
+#   export SCRAPY_TEST_ES_OUTCOME_SAFETY=1
+#   export SCRAPY_TEST_KAFKA_BOOTSTRAP=localhost:9092
+#   export SCRAPY_TEST_RABBITMQ_URL=amqp://localhost:5672/
+#   export SCRAPY_TEST_ROCKETMQ_NAMESRV=localhost:8081
 #   uv run --no-sync pytest tests/integration -q \
 #     --allow-hosts=localhost,127.0.0.1,::1
 #
 #   docker compose -f tests/integration/docker-compose.yml down -v
 #
-# The CI-only fixtures below are opt-in so the default command keeps its
-# existing, lighter broker set. Start every local integration fixture with:
+# The optional CI-parity fixtures below are opt-in so the default command keeps
+# its existing, lighter broker set. Start every local integration fixture with:
 #
 #   docker compose --profile optional -f tests/integration/docker-compose.yml up -d --wait
+#
+# The optional services use these additional environment variables:
+#
+#   export SCRAPY_TEST_PULSAR_URL=pulsar://localhost:6650
+#   export SCRAPY_TEST_MEMCACHED_HOST=127.0.0.1
+#   export SCRAPY_TEST_SQS_ENDPOINT=http://localhost:4566
+#   export SCRAPY_TEST_DYNAMODB_ENDPOINT=http://localhost:4566
+#   export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
 
 services:
   redis:
@@ -86,7 +98,7 @@ services:
       retries: 12
       start_period: 30s
 
-  # Future integration tests: Kafka queue backend.
+  # Kafka queue backend.
   kafka:
     image: confluentinc/cp-kafka:7.6.1
     container_name: scrapy-ext-kafka
@@ -118,7 +130,7 @@ services:
       retries: 12
       start_period: 30s
 
-  # Future integration tests: RabbitMQ queue backend.
+  # RabbitMQ queue backend.
   rabbitmq:
     image: rabbitmq:3.13-management
     container_name: scrapy-ext-rabbitmq

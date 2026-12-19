@@ -917,7 +917,9 @@ def test_index_setup_rejects_unproven_create_acknowledgement(
     with pytest.raises(_ElasticSearchResponseError):
         backend._ensure_indices(client=client)
 
-    client.indices.create.assert_called_once_with(index="scrapy_queue")
+    client.indices.create.assert_called_once()
+    assert client.indices.create.call_args.kwargs["index"] == "scrapy_queue"
+    assert "mappings" in client.indices.create.call_args.kwargs
 
 
 # === New focused tests for ES Semantics fix ===

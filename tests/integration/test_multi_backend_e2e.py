@@ -38,6 +38,7 @@ unlocks every integration test in this directory.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import uuid
 from types import MethodType
@@ -82,7 +83,7 @@ def _e2e_callback(*args: object, **kwargs: object) -> None:
 
 def _redis_settings():  # type: ignore[no-untyped-def]
     """Build RedisSettings from SCRAPY_TEST_REDIS_URL (dependency-free urlparse)."""
-    from urllib.parse import urlparse
+    from urllib.parse import unquote, urlparse
 
     from pydantic import SecretStr
 
@@ -95,8 +96,8 @@ def _redis_settings():  # type: ignore[no-untyped-def]
         host=parsed.hostname or "localhost",
         port=parsed.port or 6379,
         db=int(db_raw),
-        username=parsed.username or None,
-        password=SecretStr(parsed.password) if parsed.password else None,
+        username=unquote(parsed.username) if parsed.username else None,
+        password=(SecretStr(unquote(parsed.password)) if parsed.password else None),
         socket_timeout=5.0,
         socket_connect_timeout=5.0,
     )
@@ -139,9 +140,12 @@ def _build_settings(prefix: str) -> Settings:
     """
     from scrapy.settings import Settings
 
-    redis_cfg = _redis_settings().model_dump(mode="json")
-    mongo_cfg = _mongodb_settings().model_dump(mode="json")
-    es_cfg = _es_settings().model_dump(mode="json")
+    # Python-mode dumps keep SecretStr values intact: JSON mode redacts secret
+    # fields (e.g. a Redis URL password) to ``**********``, which would break
+    # authenticated test brokers when the dict is re-validated below.
+    redis_cfg = _redis_settings().model_dump(mode="python")
+    mongo_cfg = _mongodb_settings().model_dump(mode="python")
+    es_cfg = _es_settings().model_dump(mode="python")
 
     return Settings(
         {
@@ -220,7 +224,6 @@ def test_three_backends_coexist_one_request_flow(unique_prefix):
     from scrapy import Spider
     from scrapy.http import Request
 
-    from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
     from scrapy_extension.pipeline.pipeline import BackendPipeline
     from scrapy_extension.schedule.scheduler import BackendScheduler
 
@@ -235,69 +238,79 @@ def test_three_backends_coexist_one_request_flow(unique_prefix):
     spider.crawler = crawler  # type: ignore[attr-defined]
 
     scheduler = BackendScheduler.from_crawler(crawler)
-    dupefilter = BackendDupeFilter.from_crawler(crawler)
+    dupefilter = scheduler.dupefilter
+    assert dupefilter is not None
     pipeline = BackendPipeline.from_crawler(crawler)
-    scheduler.dupefilter = dupefilter
 
     scheduler.open(spider)
-    dupefilter.open(spider)
-    pipeline.open_spider(spider)
+    es_backend = None
+    sentinel_key = f"{unique_prefix}:items:sentinel"
+    pipeline_opened = False
     try:
-        # 1. Three distinct connection managers — one per backend.
-        assert scheduler.connection_manager.backend_type != (
-            dupefilter.connection_manager.backend_type
-        )
-        assert scheduler.connection_manager.backend_type != (
-            pipeline.connection_manager.backend_type
-        )
-        assert dupefilter.connection_manager.backend_type != (
-            pipeline.connection_manager.backend_type
-        )
+        pipeline.open_spider(spider)
+        pipeline_opened = True
+        try:
+            # 1. Three distinct connection managers — one per backend.
+            assert scheduler.connection_manager.backend_type != (
+                dupefilter.connection_manager.backend_type
+            )
+            assert scheduler.connection_manager.backend_type != (
+                pipeline.connection_manager.backend_type
+            )
+            assert dupefilter.connection_manager.backend_type != (
+                pipeline.connection_manager.backend_type
+            )
 
-        # 2. Enqueue N distinct Requests → Redis push + Mongo dedup-set add.
-        n = 5
-        urls = [f"https://example.com/e2e/{unique_prefix}/{i}" for i in range(n)]
-        for url in urls:
-            req = Request(url=url, priority=0, callback=spider._e2e_callback)
-            assert scheduler.enqueue_request(req) is True
+            # 2. Enqueue N distinct Requests → Redis push + Mongo dedup-set add.
+            n = 5
+            urls = [f"https://example.com/e2e/{unique_prefix}/{i}" for i in range(n)]
+            for url in urls:
+                req = Request(url=url, priority=0, callback=spider._e2e_callback)
+                assert scheduler.enqueue_request(req) is True
 
-        # 3. Drain via next_request → FIFO within priority preserved.
-        popped_urls: list[str] = []
-        while True:
-            req = scheduler.next_request()
-            if req is None:
-                break
-            popped_urls.append(req.url)
-        assert popped_urls == urls  # same order, no loss, no dup
+            # 3. Drain via next_request → FIFO within priority preserved.
+            popped_urls: list[str] = []
+            while True:
+                req = scheduler.next_request()
+                if req is None:
+                    break
+                popped_urls.append(req.url)
+            assert popped_urls == urls  # same order, no loss, no dup
 
-        # 4. Pipeline stored an item in ES — verify with a direct store/retrieve
-        # round-trip on the same storage backend the pipeline uses. The pipeline
-        # generates a uuid-suffixed key per item (not enumerable via any public
-        # API), so we pin the storage contract by writing a sentinel under a
-        # known key with the pipeline's backend + TTL scheme and reading it back.
-        # This proves the ES backend the pipeline resolved is live and accepts
-        # the exact store→retrieve round-trip process_item relies on.
-        item = {"url": urls[0], "name": "multi-backend e2e", "i": 0}
-        pipeline.process_item(item, spider)  # must not raise (best-effort store)
+            # 4. Pipeline stored an item in ES — verify with a direct store/retrieve
+            # round-trip on the same storage backend the pipeline uses. The pipeline
+            # generates a uuid-suffixed key per item (not enumerable via any public
+            # API), so we pin the storage contract by writing a sentinel under a
+            # known key with the pipeline's backend + TTL scheme and reading it back.
+            # This proves the ES backend the pipeline resolved is live and accepts
+            # the exact store→retrieve round-trip process_item relies on.
+            item = {"url": urls[0], "name": "multi-backend e2e", "i": 0}
+            pipeline.process_item(item, spider)  # must not raise (best-effort store)
 
-        es_backend = pipeline.connection_manager.get_storage_backend()
-        sentinel_key = f"{unique_prefix}:items:sentinel"
-        sentinel_payload = b'{"sentinel":"multi-backend e2e"}'
-        es_backend.store(sentinel_key, sentinel_payload, ttl=300)
+            es_backend = pipeline.connection_manager.get_storage_backend()
+            sentinel_payload = b'{"sentinel":"multi-backend e2e"}'
+            es_backend.store(sentinel_key, sentinel_payload, ttl=300)
 
-        # ElasticSearch is near-real-time: a just-indexed doc is invisible to
-        # get/search until the next refresh (default 1s interval). Mirror
-        # ``tests/integration/test_elasticsearch_integration.py``'s refresh
-        # fixture: reach the underlying client's index-refresh API directly,
-        # using the backend's configured storage-index name (``config.storage_index``).
-        es_backend.client.indices.refresh(index=es_backend.config.storage_index)
+            # ElasticSearch is near-real-time: a just-indexed doc is invisible to
+            # get/search until the next refresh (default 1s interval). Mirror
+            # ``tests/integration/test_elasticsearch_integration.py``'s refresh
+            # fixture: reach the underlying client's index-refresh API directly,
+            # using the backend's configured storage-index name
+            # (``config.storage_index``).
+            es_backend.client.indices.refresh(index=es_backend.config.storage_index)
 
-        assert es_backend.exists(sentinel_key) is True
-        assert es_backend.retrieve(sentinel_key) == sentinel_payload
+            assert es_backend.exists(sentinel_key) is True
+            assert es_backend.retrieve(sentinel_key) == sentinel_payload
+        finally:
+            if es_backend is not None:
+                with contextlib.suppress(Exception):
+                    es_backend.delete(sentinel_key)
     finally:
-        scheduler.close("test-complete")
-        dupefilter.close("test-complete")
-        pipeline.close_spider(spider)
+        try:
+            if pipeline_opened:
+                pipeline.close_spider(spider)
+        finally:
+            scheduler.close("test-complete")
 
 
 def test_dedup_hits_on_second_run(fresh_prefix):
@@ -328,11 +341,10 @@ def test_dedup_hits_on_second_run(fresh_prefix):
     spider.crawler = crawler  # type: ignore[attr-defined]
 
     # First instance: enqueue one request → fingerprint lands in MongoDB.
+    # BackendScheduler.from_crawler builds and owns the configured dupefilter.
     scheduler_a = BackendScheduler.from_crawler(crawler)
-    dupefilter_a = BackendDupeFilter.from_crawler(crawler)
-    scheduler_a.dupefilter = dupefilter_a
+    assert scheduler_a.dupefilter is not None
     scheduler_a.open(spider)
-    dupefilter_a.open(spider)
     try:
         req = Request(
             url=f"https://example.com/dedup/{fresh_prefix}",
@@ -346,7 +358,6 @@ def test_dedup_hits_on_second_run(fresh_prefix):
         assert scheduler_a.next_request() is None
     finally:
         scheduler_a.close("first-run-done")
-        dupefilter_a.close("first-run-done")
 
     # Second instance, same settings/key: the fingerprint is already in Mongo.
     # Build a fresh crawler so the dupefilter doesn't inherit cached state.
