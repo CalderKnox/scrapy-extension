@@ -23,7 +23,7 @@ backends through a working Scrapy project.
 ## Prerequisites
 
 - Python 3.11+
-- [uv](https://docs.astral.sh/uv/) or pip
+- [uv](https://docs.astral.sh/uv/) (the commands below are uv-only)
 - Redis for the default scheduler, distributed deduplication, and item storage
 - The backend named by the spider you run
 

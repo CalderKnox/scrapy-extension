@@ -35,8 +35,8 @@ upgrading.
   - **Python 3.10 is no longer supported.** `requires-python` is now `>=3.11`.
     Python 3.10 reached upstream end-of-life on 2026-10-01, and the fixed
     dnspython 2.9.x / filelock 4.2.x releases required by the dependency audit
-    do not support it. The CI and local `poe` matrices now cover 3.11–3.14
-    (plus 3.14t).
+    do not support it. The CI matrix covers 3.11–3.14, and the local `poe`
+    matrix adds 3.14t.
   - **`JSONSerializer` now rejects Pydantic `SecretStr` and `SecretBytes`.**
     These wrappers previously became recoverable queue/storage payload values.
     Explicitly encrypt a value before serialization, or intentionally unwrap it

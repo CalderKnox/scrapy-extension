@@ -39,7 +39,7 @@ uv run pytest tests/test_backends.py            # one file
 uv run pytest tests/test_backends.py::TestRedisBackend::test_connect_success -v  # one test
 ```
 
-The unit suite is mock-based (no live backends needed). Pytest runs with `--disable-socket` by default so unit tests cannot accidentally open real network connections. Integration runs must keep that boundary and explicitly allow only the loopback brokers with `--allow-hosts=localhost,127.0.0.1,::1`, as shown below.
+The unit suite is mock-based (no live backends needed). Pytest runs with `--disable-socket` by default so unit tests cannot accidentally open real network connections; the few loopback-only probes (the Scrapy engine subprocess and Memcached timeout check) explicitly opt in to loopback sockets. Integration runs must keep that boundary and explicitly allow only the loopback brokers with `--allow-hosts=localhost,127.0.0.1,::1`, as shown below.
 
 CI sets `SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP=1`. In that mode, unmarked unit
 skips and integration runtime/setup skips fail the run. Only benchmark opt-in
@@ -171,8 +171,9 @@ uv build                 # sdist + wheel → dist/
 
 ### CI pipeline
 
-`.github/workflows/ci.yml` runs the unit suite across Python 3.11–3.14 on every
-push/PR. Every lane syncs the locked environment against its declared Python
+`.github/workflows/ci.yml` runs the unit suite across Python 3.11–3.14 on
+pushes to `main` and every pull request (plus `workflow_dispatch` and the
+nightly schedule). Every lane syncs the locked environment against its declared Python
 minor and asserts that interpreter before testing. The minimum supported lane
 also runs strict pyrefly, Bandit, branch coverage, and an sdist/wheel installation
 smoke test. A separate Python 3.12 integration job starts Redis, MongoDB,
