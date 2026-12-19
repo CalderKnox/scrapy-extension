@@ -617,7 +617,7 @@ def _validate_delete_by_query_response(response: object) -> None:
         if (
             type(rate) is bool
             or type(rate) not in (int, float)
-            or not math.isfinite(rate)
+            or (type(rate) is float and not math.isfinite(rate))
             or (rate != -1 and rate <= 0)
         ):
             raise _ElasticSearchResponseError

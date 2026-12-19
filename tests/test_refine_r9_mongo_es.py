@@ -1160,6 +1160,10 @@ def test_es_delete_by_query_validator_rejects_malformed_documented_counters() ->
         with pytest.raises(_ElasticSearchResponseError):
             _validate_delete_by_query_response({**base, **update})
 
+    # Huge JSON integers are valid finite numbers; validating them must not
+    # convert to float and leak a raw OverflowError past the response boundary.
+    _validate_delete_by_query_response({**base, "requests_per_second": 10**400})
+
 
 def test_es_mapping_drift_fields_reports_missing_priority_and_created_at() -> None:
     expected = es_module._ELASTICSEARCH_QUEUE_INDEX_MAPPING["properties"]
