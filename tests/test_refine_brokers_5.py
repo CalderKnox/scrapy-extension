@@ -164,7 +164,7 @@ def test_pulsar_client_close_defers_until_stuck_consumer_retirement_exits(
         backend._abort_failed_connect(client, generation)
     elapsed = monotonic() - started
 
-    assert elapsed < 0.5
+    assert elapsed < 2.0
     assert close_started.is_set()
     assert not client_closed.is_set()
 

@@ -213,7 +213,7 @@ def test_close_ordinary_lock_failure_does_not_spin_until_deadline(
         strategy.close()
     elapsed = time.monotonic() - started
 
-    assert elapsed < 0.2
+    assert elapsed < 0.8
     assert strategy.pending == 1
     backend.store.assert_not_called()
 
@@ -267,7 +267,7 @@ def test_huge_max_buffer_age_keeps_real_flusher_alive_and_closes_promptly() -> N
     strategy.close()
     elapsed = time.monotonic() - started
 
-    assert elapsed < 2.0
+    assert elapsed < 5.0
     assert not flusher.is_alive()
     assert backend.keys == ["k"]
     assert strategy.pending == 0

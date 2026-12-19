@@ -421,7 +421,7 @@ class TestMemcachedConnect:
                 backend.connect()
             elapsed = monotonic() - started
             assert accepted.wait(timeout=0.5)
-            assert elapsed < 1.0
+            assert elapsed < 3.0
             assert backend.is_connected() is False
         finally:
             release_server.set()

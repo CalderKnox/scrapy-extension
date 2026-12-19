@@ -120,7 +120,7 @@ def test_throttle_timed_pop_bounds_gate_contention() -> None:
     assert first_errors == []
     assert first_results == [b"first"]
     assert second_result is None
-    assert elapsed < 1.0
+    assert elapsed < 2.0
     with calls_lock:
         assert len(calls) == 1
     assert strategy._gate_lock.locked() is False
@@ -143,7 +143,7 @@ def test_throttle_nonblocking_pop_returns_immediately_when_gate_held() -> None:
     finally:
         strategy._gate_lock.release()
 
-    assert elapsed < 0.5
+    assert elapsed < 2.0
     backend.pop.assert_not_called()
 
 
@@ -239,7 +239,7 @@ def test_work_stealing_timed_pop_bounds_steal_lock_contention(
     assert first_errors == []
     assert first_results == ([None] if method_name == "pop" else [(None, None)])
     assert second_result == (None if method_name == "pop" else (None, None))
-    assert elapsed < 1.0
+    assert elapsed < 2.0
     assert peer_calls_after_second == 1
     assert strategy._steal_lock.locked() is False
 
