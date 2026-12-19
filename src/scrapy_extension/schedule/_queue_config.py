@@ -24,6 +24,7 @@ from scrapy_extension.queue.strategies._names import (
     LEGACY_FANOUT_NAME_GENERATION,
 )
 from scrapy_extension.utils._config import (
+    _clean_error_boundary,
     get_bool_setting,
     parse_float_setting,
     parse_int_setting,
@@ -85,6 +86,7 @@ class _QueueComponentConfig:
     name_generation: str = CURRENT_FANOUT_NAME_GENERATION
 
     @classmethod
+    @_clean_error_boundary
     def from_early_settings(
         cls,
         settings: Settings,
@@ -130,6 +132,7 @@ class _QueueComponentConfig:
             ring_buffer_full_policy=ring_buffer_full_policy,
         )
 
+    @_clean_error_boundary
     def with_queue_key(
         self,
         settings: Settings,
@@ -156,14 +159,17 @@ class _QueueComponentConfig:
                 setting_value=queue_key,
             )
         if spider_name is not None:
+            spider_error: str | None = None
             try:
                 _validate_key_name(spider_name, "spider.name")
             except ValueError as exc:
+                spider_error = str(exc)
+            if spider_error is not None:
                 raise ConfigurationError(
-                    str(exc),
+                    spider_error,
                     setting_name="spider.name",
                     setting_value=spider_name,
-                ) from exc
+                )
         if project_name is not None and type(project_name) is not str:
             raise ConfigurationError(
                 "project_name must be a string.",
@@ -171,6 +177,8 @@ class _QueueComponentConfig:
                 setting_value=project_name,
             )
         resolved_project_name = project_name or project_name_from_settings(settings)
+        resolved_queue_key: str | None = None
+        identity_error: str | None = None
         try:
             resolved_queue_key = resolve_identity_template(
                 queue_key,
@@ -178,13 +186,17 @@ class _QueueComponentConfig:
                 project_name=resolved_project_name,
             )
         except ValueError as exc:
+            identity_error = str(exc)
+        if identity_error is not None:
             # A field value carrying ':' composes keys that collide across
             # (project, spider) pairs; reject it at the factory checkpoint.
             raise ConfigurationError(
-                str(exc),
+                identity_error,
                 setting_name="SCRAPY_QUEUE_KEY",
                 setting_value=queue_key,
-            ) from exc
+            )
+        assert resolved_queue_key is not None
+        key_validation_error: str | None = None
         try:
             _validate_key_name(
                 resolved_queue_key.replace("{spider}", "spider").replace(
@@ -193,11 +205,13 @@ class _QueueComponentConfig:
                 "SCRAPY_QUEUE_KEY",
             )
         except ValueError as exc:
+            key_validation_error = str(exc)
+        if key_validation_error is not None:
             raise ConfigurationError(
-                str(exc),
+                key_validation_error,
                 setting_name="SCRAPY_QUEUE_KEY",
                 setting_value=queue_key,
-            ) from exc
+            )
         return replace(
             self,
             queue_key_template=queue_key,
@@ -209,6 +223,7 @@ class _QueueComponentConfig:
             ),
         )
 
+    @_clean_error_boundary
     def with_strategy_settings(self, settings: Settings) -> _QueueComponentConfig:
         """Parse strategy construction settings after the ack-concurrency gate."""
         from scrapy_extension.queue.strategies.factory import QueueStrategyType
@@ -350,6 +365,7 @@ class _QueueComponentConfig:
             name_generation=name_generation,
         )
 
+    @_clean_error_boundary
     def with_runtime_settings(self, settings: Settings) -> _QueueComponentConfig:
         """Parse queue and monitor settings after strategy diagnostics."""
         pause_raw = settings.get("SCRAPY_BACKPRESSURE_PAUSE_AT")
@@ -439,7 +455,7 @@ class _QueueComponentConfig:
         snapshot_owner_raw = settings.get("SCRAPY_QUEUE_SNAPSHOT_OWNER")
         if snapshot_owner_raw is None:
             queue_snapshot_owner = self.worker_id
-        elif type(snapshot_owner_raw) is not str:
+        elif type(snapshot_owner_raw) is not str or snapshot_owner_raw == "":
             raise ConfigurationError(
                 "SCRAPY_QUEUE_SNAPSHOT_OWNER must be a non-empty string or unset.",
                 setting_name="SCRAPY_QUEUE_SNAPSHOT_OWNER",
@@ -458,14 +474,17 @@ class _QueueComponentConfig:
                 if snapshot_owner_raw is not None
                 else "SCRAPY_QUEUE_WORKER_ID"
             )
+            owner_error: str | None = None
             try:
                 _validate_key_name(queue_snapshot_owner, owner_setting)
             except ValueError as exc:
+                owner_error = str(exc)
+            if owner_error is not None:
                 raise ConfigurationError(
-                    str(exc),
+                    owner_error,
                     setting_name=owner_setting,
                     setting_value=queue_snapshot_owner,
-                ) from exc
+                )
         return replace(
             self,
             backpressure_pause_at=pause_at,

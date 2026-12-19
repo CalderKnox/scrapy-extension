@@ -72,6 +72,7 @@ def _chain_lifecycle_result(
     self-chain when that opening Deferred is also the lifecycle source.
     """
     chained: Deferred[Any] = Deferred()
+    flatten_done = False
 
     def settle_success(value: Any) -> Any:
         if not chained.called:
@@ -84,6 +85,12 @@ def _chain_lifecycle_result(
         return None
 
     def flatten(value: Any) -> None:
+        nonlocal flatten_done
+        if flatten_done:
+            # An effect-then-raise ``addBoth`` retry registers the observer a
+            # second time. Run teardown exactly once for the completion event.
+            return None
+        flatten_done = True
         source_failure = value if isinstance(value, TwistedFailure) else None
         try:
             if callable(preserve_failure):
@@ -113,7 +120,13 @@ def _chain_lifecycle_result(
                 settle_success(result)
             return None
 
+        operation_done = False
+
         def operation_success(result_value: Any) -> Any:
+            nonlocal operation_done
+            if operation_done:
+                return result_value
+            operation_done = True
             if isinstance(result_value, TwistedFailure):
                 settle_failure(failure if failure is not None else result_value)
             elif failure is not None:
@@ -122,7 +135,11 @@ def _chain_lifecycle_result(
                 settle_success(result_value)
             return result_value
 
-        def operation_failure(operation_failure_value: Any) -> None:
+        def operation_failure(operation_failure_value: Any) -> Any:
+            nonlocal operation_done
+            if operation_done:
+                return operation_failure_value
+            operation_done = True
             settle_failure(failure if failure is not None else operation_failure_value)
             # The destination observed the operation's failure; consume this
             # branch so a public timeout cannot leave a second unhandled Failure.

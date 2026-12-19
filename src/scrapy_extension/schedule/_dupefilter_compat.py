@@ -61,7 +61,26 @@ def _call_dupefilter_open(dupefilter: object, spider: Spider) -> Any:
     """
     open_hook = getattr(dupefilter, "open")
     if _backend_dupefilter_lifecycle(dupefilter) is not None:
-        return open_hook(spider)
+        try:
+            parameters = tuple(signature(open_hook).parameters.values())
+        except (TypeError, ValueError):
+            return open_hook(spider)
+        # The bundled base hook is spider-aware, and subclasses that keep a
+        # positional parameter retain that contract. A subclass that restores
+        # Scrapy's standard zero-argument ``open(self)`` contract must not
+        # receive a positional spider it cannot accept.
+        accepts_positional = any(
+            parameter.kind
+            in (
+                parameter.POSITIONAL_ONLY,
+                parameter.POSITIONAL_OR_KEYWORD,
+                parameter.VAR_POSITIONAL,
+            )
+            for parameter in parameters
+        )
+        if accepts_positional:
+            return open_hook(spider)
+        return open_hook()
     try:
         parameters = tuple(signature(open_hook).parameters.values())
     except (TypeError, ValueError):
