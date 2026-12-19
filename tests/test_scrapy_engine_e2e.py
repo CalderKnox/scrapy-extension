@@ -49,6 +49,8 @@ def engine_probe() -> dict[str, Any]:
             f"stdout:\n{completed.stdout}\n"
             f"stderr:\n{completed.stderr}"
         )
+    if "LOOPBACK_PROBE_UNAVAILABLE=1" in completed.stdout:
+        pytest.skip("loopback bind unavailable: local HTTP server cannot bind")
     prefix = "ENGINE_PROBE_RESULT="
     result_line = next(
         (line for line in completed.stdout.splitlines() if line.startswith(prefix)),

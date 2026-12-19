@@ -22,6 +22,7 @@ def test_downstream_pyrefly_understands_lazy_public_exports() -> None:
         cwd=repo_root,
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
     output = "\n".join(part for part in (result.stdout, result.stderr) if part)

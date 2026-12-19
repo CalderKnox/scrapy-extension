@@ -387,8 +387,12 @@ class TestMemcachedConnect:
         del socket_enabled
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("127.0.0.1", 0))
-        server.listen(1)
+        try:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+        except PermissionError:
+            server.close()
+            pytest.skip("loopback bind unavailable: local TCP bind is restricted")
         _host, port = server.getsockname()
         accepted = Event()
         release_server = Event()

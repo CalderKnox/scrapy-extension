@@ -41,6 +41,7 @@ def run_trace_probe_in_subprocess(request: pytest.FixtureRequest) -> bool:
         ):
             environment.pop(name, None)
     environment[_TRACE_CHILD_ENV] = "1"
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
 
     completed = subprocess.run(  # noqa: S603 - fixed interpreter/module/nodeid
         [
@@ -48,6 +49,8 @@ def run_trace_probe_in_subprocess(request: pytest.FixtureRequest) -> bool:
             "-m",
             "pytest",
             "-q",
+            "-p",
+            "no:cacheprovider",
             request.node.nodeid,
             "--no-cov",
             "--randomly-seed=1125147632",

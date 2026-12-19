@@ -386,7 +386,11 @@ class EngineProbeSpider(Spider):
 
 
 def main() -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+    except PermissionError:
+        print("LOOPBACK_PROBE_UNAVAILABLE=1", flush=True)
+        return
     server.daemon_threads = True
     server_thread = threading.Thread(
         target=server.serve_forever,

@@ -69,6 +69,7 @@ def _skip_is_allowed(
             "Skipped: pytest-benchmark not installed",
             "benchmark opt-in:",
             "pytest-benchmark not installed",
+            "Skipped: loopback bind unavailable:",
         )
     )
 
