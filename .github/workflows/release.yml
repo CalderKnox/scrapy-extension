@@ -297,9 +297,9 @@ jobs:
         # must also carry a commit whose post-merge CI actually passed, so
         # require at least one completed successful CI run for this exact SHA
         # from a `push` event (CI only pushes on main) and no completed
-        # non-successful one, and record every run it used. A pull_request or
-        # merge-ref run is not release evidence for the commit: the tag could
-        # name an unmerged branch commit that only ever saw PR CI.
+        # non-successful run from any event, and record every run it used. A
+        # pull_request or merge-ref run is not release evidence for the commit:
+        # the tag could name an unmerged branch commit that only ever saw PR CI.
         run: |
           set -euo pipefail
           runs=$(gh run list \
@@ -313,7 +313,7 @@ jobs:
           green=$(printf '%s' "$completed" | jq -r \
             '[.[] | select(.event == "push" and .conclusion == "success")] | length')
           red=$(printf '%s' "$completed" | jq -r \
-            '[.[] | select(.event == "push" and .conclusion != "success")] | length')
+            '[.[] | select(.conclusion != "success")] | length')
           {
             printf '### CI evidence for %s\n\n' "$GITHUB_SHA"
             printf '%s' "$completed" | jq -r \

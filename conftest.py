@@ -37,7 +37,7 @@ def _env_flag_enabled(name: str) -> bool:
     return os.environ.get(name) == "1"
 
 
-def _skip_reason(report: pytest.TestReport) -> str:
+def _skip_reason(report: pytest.TestReport | pytest.CollectReport) -> str:
     """Return a stable reason string from pytest's skip report shape."""
     longrepr = report.longrepr
     if isinstance(longrepr, tuple) and len(longrepr) == 3:
@@ -45,7 +45,9 @@ def _skip_reason(report: pytest.TestReport) -> str:
     return str(longrepr)
 
 
-def _skip_is_allowed(report: pytest.TestReport, reason: str) -> bool:
+def _skip_is_allowed(
+    report: pytest.TestReport | pytest.CollectReport, reason: str
+) -> bool:
     """Keep deliberate benchmark and backend-optional skips out of the gate."""
     nodeid = report.nodeid.replace("\\", "/")
     if "/tests/integration/" in f"/{nodeid}" or nodeid.startswith("tests/integration/"):
@@ -125,6 +127,22 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     # skipped report carrying ``wasxfail``. It is an explicit test expectation,
     # not a silently hidden skip; strict XPASS remains an ordinary failure.
     if getattr(report, "wasxfail", None) is not None:
+        return
+    reason = _skip_reason(report)
+    if not _skip_is_allowed(report, reason):
+        _UNEXPECTED_SKIPS.append((report.nodeid, reason))
+
+
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    """Apply the strict skip contract to collection-time skips too.
+
+    ``pytest.importorskip`` and ``pytest.skip(..., allow_module_level=True)``
+    emit a skipped collection report instead of a test report, so a whole unit
+    module could otherwise disappear from a CI run without tripping the gate.
+    """
+    if not _env_flag_enabled("SCRAPY_TEST_FAIL_ON_UNEXPECTED_SKIP"):
+        return
+    if not report.skipped:
         return
     reason = _skip_reason(report)
     if not _skip_is_allowed(report, reason):

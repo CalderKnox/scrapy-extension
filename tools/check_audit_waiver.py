@@ -82,11 +82,17 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
         if not isinstance(advisory, str) or not advisory.strip():
             raise WaiverPolicyError("waiver advisory must be non-empty")
         advisory = advisory.strip()
+        if any(character.isspace() for character in advisory):
+            raise WaiverPolicyError(
+                f"{advisory!r} advisory must not contain whitespace"
+            )
         if advisory in approved:
             raise WaiverPolicyError(f"duplicate waiver for {advisory}")
         if not isinstance(package, str) or not package.strip():
             raise WaiverPolicyError(f"{advisory} package must be a non-empty string")
         package = package.strip().lower()
+        if any(character.isspace() for character in package):
+            raise WaiverPolicyError(f"{advisory} package must not contain whitespace")
         if (
             not isinstance(owner, str)
             or not owner.startswith("@")
@@ -122,11 +128,26 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
                 f"({', '.join(sorted(locked_candidates))})"
             )
         locked = next(iter(locked_candidates))
-        locked_version = Version(locked)
-        affected = SpecifierSet(waiver["affected-range"])
+        try:
+            locked_version = Version(locked)
+        except ValueError as error:
+            raise WaiverPolicyError(
+                f"{package} locked version {locked!r} is not a valid PEP 440 version"
+            ) from error
+        try:
+            affected = SpecifierSet(waiver["affected-range"])
+        except ValueError as error:
+            raise WaiverPolicyError(
+                f"{advisory} affected-range is not a valid version specifier"
+            ) from error
         if not affected:
             raise WaiverPolicyError(f"{advisory} affected-range must not be empty")
-        waived_lock = SpecifierSet(waiver["waived-lock-range"])
+        try:
+            waived_lock = SpecifierSet(waiver["waived-lock-range"])
+        except ValueError as error:
+            raise WaiverPolicyError(
+                f"{advisory} waived-lock-range is not a valid version specifier"
+            ) from error
         if not waived_lock:
             raise WaiverPolicyError(f"{advisory} waived-lock-range must not be empty")
         if locked_version in affected:
@@ -143,7 +164,12 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
             raise WaiverPolicyError(
                 f"{advisory} evidence-fixture must stay inside .github/audit-fixtures"
             )
-        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        try:
+            fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            raise WaiverPolicyError(
+                f"{advisory} locked fixture is unreadable or invalid JSON: {error}"
+            ) from error
         if not isinstance(fixture, dict):
             raise WaiverPolicyError(f"{advisory} locked fixture must be a JSON object")
         expected = {
