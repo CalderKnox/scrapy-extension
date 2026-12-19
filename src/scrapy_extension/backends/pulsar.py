@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from threading import Condition, Event, Lock, Thread, current_thread
+from threading import Condition, Event, Lock, RLock, Thread, current_thread
 from time import monotonic
 from typing import Any, cast
 
@@ -149,6 +149,7 @@ class _PulsarAckToken:
     """
 
     __slots__ = (
+        "_owner",
         "_settlement_lock",
         "_settlement_state",
         "consumer",
@@ -163,6 +164,8 @@ class _PulsarAckToken:
         topic: str,
         consumer: Any = None,
         generation: int | None = None,
+        *,
+        owner: object | None = None,
     ) -> None:
         """Initialize the token.
 
@@ -171,12 +174,16 @@ class _PulsarAckToken:
             topic: The topic the message was consumed from.
             consumer: The consumer that delivered the message. ``None`` keeps
                 compatibility with tokens constructed by older callers/tests.
+            generation: Lifecycle generation that delivered the message.
+            owner: Backend instance that issued this delivery. A token from
+                another backend is ignored without mutating its state.
         """
         self.message_id = message_id
         self.topic = topic
         self.consumer = consumer
         self.generation = generation
-        self._settlement_lock = Lock()
+        self._owner = owner
+        self._settlement_lock = RLock()
         self._settlement_state = "pending"
 
     def _settle(self, terminal_state: str, operation: Callable[[], None]) -> bool:
@@ -723,6 +730,10 @@ class PulsarBackend(Backend, QueueBackend):
                 if self._client is not None:
                     return
                 client = pulsar.Client(snapshot.service_url, **kwargs)
+                if client is None:
+                    raise BackendConnectionError(
+                        "Failed to connect to Pulsar.", backend_type="pulsar"
+                    )
                 self._lifecycle_generation += 1
                 published_generation = self._lifecycle_generation
                 self._client = client
@@ -1272,7 +1283,15 @@ class PulsarBackend(Backend, QueueBackend):
         if not handles:
             return [], 0
 
-        tasks = [_PulsarCloseTask(handle) for handle in handles]
+        unique_handles: list[Any] = []
+        seen: set[int] = set()
+        for handle in handles:
+            handle_id = id(handle)
+            if handle_id in seen:
+                continue
+            seen.add(handle_id)
+            unique_handles.append(handle)
+        tasks = [_PulsarCloseTask(handle) for handle in unique_handles]
         management_errors: list[BaseException] = []
         started: list[_PulsarCloseTask] = []
         for task in tasks:
@@ -1418,6 +1437,12 @@ class PulsarBackend(Backend, QueueBackend):
                     queue_name=topic,
                     operation="push",
                 ) from e
+            if producer is None:
+                raise QueueError(
+                    "Failed to create Pulsar producer: client returned None",
+                    queue_name=topic,
+                    operation="push",
+                )
             published = False
             try:
                 with self._lifecycle_lock:
@@ -1519,18 +1544,18 @@ class PulsarBackend(Backend, QueueBackend):
             ValueError: If queue_name contains invalid characters.
         """
 
-        def publish_legacy(record: _BufferedPulsarRecord) -> _BufferedPulsarRecord:
+        def publish_legacy(record: _BufferedPulsarRecord) -> bytes:
             # Called while the lifecycle fence still proves this pump belongs to
             # the live client generation. Disconnect therefore linearizes either
             # before extraction (no delivery) or after this state is published.
+            # Extract the body first: a hostile message object must not arm the
+            # legacy settlement slot for a delivery the caller never received.
+            body = _message_bytes(record.message)
             self._last_msg = record.message
             self._last_delivery = (record.consumer, record.message)
-            return record
+            return body
 
-        record = self._receive(queue_name, timeout, publish_legacy)
-        if record is None:
-            return None
-        return _message_bytes(record.message)
+        return self._receive(queue_name, timeout, publish_legacy)
 
     @queue_operation_error_boundary(
         "pop",
@@ -1567,23 +1592,26 @@ class PulsarBackend(Backend, QueueBackend):
 
         def publish_token(
             record: _BufferedPulsarRecord,
-        ) -> tuple[_BufferedPulsarRecord, _PulsarAckToken]:
+        ) -> tuple[bytes, _PulsarAckToken]:
             # Token creation and diagnostic publication share the lifecycle fence
-            # with generation validation and deque extraction.
+            # with generation validation and deque extraction. Extract the body
+            # before creating/tracking the settlement token so a hostile payload
+            # cannot leave an unreturned token in the diagnostic in-flight set.
+            body = _message_bytes(record.message)
             token = _PulsarAckToken(
                 message_id=record.message_id,
                 topic=topic,
                 consumer=record.consumer,
                 generation=self._lifecycle_generation,
+                owner=self,
             )
             self._track_in_flight(token)
-            return (record, token)
+            return (body, token)
 
         delivery = self._receive(queue_name, timeout, publish_token)
         if delivery is None:
             return (None, None)
-        record, token = delivery
-        return (_message_bytes(record.message), token)
+        return cast("tuple[bytes | None, Any | None]", delivery)
 
     def _track_in_flight(self, token: _PulsarAckToken) -> None:
         """Add ``token`` to the diagnostic in-flight set, bounded.
@@ -1681,15 +1709,18 @@ class PulsarBackend(Backend, QueueBackend):
                     # legacy/token state.
                     if pump.records:
                         record = pump.records.popleft()
-                        if (
-                            pump.consumer is None
-                            or self._consumers.get(topic) is not pump.consumer
-                            or record.consumer is not pump.consumer
-                        ):
-                            return None
-                        result = publish(record)
-                        pump.condition.notify_all()
-                        return result
+                        try:
+                            if (
+                                pump.consumer is None
+                                or self._consumers.get(topic) is not pump.consumer
+                                or record.consumer is not pump.consumer
+                            ):
+                                return None
+                            return publish(record)
+                        finally:
+                            # A publisher (or hostile payload extraction) may fail
+                            # after freeing a capacity slot; always wake the pump.
+                            pump.condition.notify_all()
                     if pump.control_error is not None:
                         terminal_error = pump.control_error
                     elif pump.failed:
@@ -2080,12 +2111,24 @@ class PulsarBackend(Backend, QueueBackend):
         """Bootstrap and receive off-reactor, publishing only while generation-live."""
         candidate: Any = None
         try:
-            bootstrap_failed = False
             bootstrap_control_error: BaseException | None = None
             try:
-                candidate = self._subscribe_pump_consumer(pump)
+                # Subscribe is a blocking SDK operation too. Mark the active
+                # call thread so a same-thread callback that re-enters
+                # disconnect defers this client's close until subscribe exits.
+                with pump.condition:
+                    pump.receive_thread = current_thread()
+                try:
+                    candidate = self._subscribe_pump_consumer(pump)
+                finally:
+                    with pump.condition:
+                        if pump.receive_thread is current_thread():
+                            pump.receive_thread = None
+                        pump.condition.notify_all()
             except Exception:
-                bootstrap_failed = True
+                # A failed subscription (including an SDK returning None) is
+                # terminal for this pump; a later poll retires it and retries.
+                candidate = None
             except BaseException as error:
                 bootstrap_control_error = error
 
@@ -2101,7 +2144,7 @@ class PulsarBackend(Backend, QueueBackend):
                         with pump.condition:
                             if bootstrap_control_error is not None:
                                 pump.control_error = bootstrap_control_error
-                            elif bootstrap_failed:
+                            else:
                                 pump.failed = True
                             pump.condition.notify_all()
                 return
@@ -2333,6 +2376,8 @@ class PulsarBackend(Backend, QueueBackend):
         terminal broker action, while a client exception restores the token to
         its retryable pending state.
         """
+        if token._owner is not None and token._owner is not self:
+            return
         with self._lease_generation("ack") as generation:
             handles = generation.value if generation is not None else None
             consumer = self._consumer_for_token(
@@ -2342,7 +2387,8 @@ class PulsarBackend(Backend, QueueBackend):
             )
             if consumer is None:
                 token._settle("stale", lambda: None)
-                self._discard_in_flight(token)
+                if token._settlement_state != "settling":
+                    self._discard_in_flight(token)
                 return
 
             def acknowledge() -> None:
@@ -2353,8 +2399,9 @@ class PulsarBackend(Backend, QueueBackend):
                         f"Failed to ack Pulsar message: {e}", operation="ack"
                     ) from e
 
-            token._settle("acked", acknowledge)
-            self._discard_in_flight(token)
+            settled = token._settle("acked", acknowledge)
+            if settled or token._settlement_state != "settling":
+                self._discard_in_flight(token)
 
     @queue_operation_error_boundary(
         "nack",
@@ -2429,6 +2476,8 @@ class PulsarBackend(Backend, QueueBackend):
 
     def _nack_token(self, token: _PulsarAckToken) -> None:
         """Nack one token exactly once, retaining it after client failure."""
+        if token._owner is not None and token._owner is not self:
+            return
         with self._lease_generation("nack") as generation:
             handles = generation.value if generation is not None else None
             consumer = self._consumer_for_token(
@@ -2438,7 +2487,8 @@ class PulsarBackend(Backend, QueueBackend):
             )
             if consumer is None:
                 token._settle("stale", lambda: None)
-                self._discard_in_flight(token)
+                if token._settlement_state != "settling":
+                    self._discard_in_flight(token)
                 return
 
             def negative_acknowledge() -> None:
@@ -2455,8 +2505,9 @@ class PulsarBackend(Backend, QueueBackend):
                         f"Failed to nack Pulsar message: {e}", operation="nack"
                     ) from e
 
-            token._settle("nacked", negative_acknowledge)
-            self._discard_in_flight(token)
+            settled = token._settle("nacked", negative_acknowledge)
+            if settled or token._settlement_state != "settling":
+                self._discard_in_flight(token)
 
     def _discard_in_flight(self, token: _PulsarAckToken) -> None:
         """Remove a terminal token from the bounded diagnostic set."""
@@ -2574,6 +2625,12 @@ class PulsarBackend(Backend, QueueBackend):
                     queue_name=topic,
                     operation="pop",
                 ) from e
+            if consumer is None:
+                raise QueueError(
+                    "Failed to subscribe to Pulsar topic: client returned None",
+                    queue_name=topic,
+                    operation="pop",
+                )
             published = False
             try:
                 with self._lifecycle_lock:

@@ -173,10 +173,21 @@ def _sqs_connect_reentry_boundary(function: Callable[..., Any]) -> Callable[...,
 def _is_queue_missing(exc: BaseException) -> bool:
     """Return whether an SQS client error specifically means queue missing."""
     response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
+    if type(response) is not dict:
         return False
     error = response.get("Error")
-    return isinstance(error, dict) and error.get("Code") in _QUEUE_MISSING_CODES
+    return type(error) is dict and error.get("Code") in _QUEUE_MISSING_CODES
+
+
+def _parse_sqs_depth_count(value: object) -> int:
+    """Parse one non-negative SQS approximate queue-depth count."""
+    if type(value) is int:
+        if value < 0:
+            raise ValueError("SQS queue depth count cannot be negative")
+        return value
+    if type(value) is str and value.isascii() and value.isdigit():
+        return int(value)
+    raise ValueError("SQS queue depth count is malformed")
 
 
 def _length_prefixed_digest(
@@ -276,24 +287,41 @@ def _validate_pop_arguments(
 class _SqsQueueLifecycle:
     """Shared-operation/exclusive-clear barrier for one physical queue."""
 
-    __slots__ = ("_active_operations", "_clearing", "_condition", "epoch")
+    __slots__ = (
+        "_active_operations",
+        "_active_threads",
+        "_clearing",
+        "_clearing_owner",
+        "_condition",
+        "epoch",
+    )
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._active_operations = 0
+        self._active_threads: dict[int, int] = {}
         self._clearing = False
+        self._clearing_owner: int | None = None
         self.epoch = 0
 
     @contextmanager
     def operation(self) -> Generator[int, None, None]:
         """Enter a normal operation, waiting only for a destructive clear."""
+        owner_thread = threading.get_ident()
         acquired = False
         epoch = 0
         try:
             with self._condition:
                 while self._clearing:
+                    if self._clearing_owner == owner_thread:
+                        raise QueueError(
+                            "SQS queue operation cannot re-enter an active clear_queue."
+                        )
                     self._condition.wait()
                 self._active_operations += 1
+                self._active_threads[owner_thread] = (
+                    self._active_threads.get(owner_thread, 0) + 1
+                )
                 acquired = True
                 epoch = self.epoch
             yield epoch
@@ -301,19 +329,34 @@ class _SqsQueueLifecycle:
             if acquired:
                 with self._condition:
                     self._active_operations -= 1
+                    remaining = self._active_threads.get(owner_thread, 1) - 1
+                    if remaining:
+                        self._active_threads[owner_thread] = remaining
+                    else:
+                        self._active_threads.pop(owner_thread, None)
                     if self._active_operations == 0:
                         self._condition.notify_all()
 
     @contextmanager
     def destructive_operation(self) -> Generator[int, None, None]:
         """Exclude normal operations, advance the epoch, and hold the barrier."""
+        owner_thread = threading.get_ident()
         acquired = False
         epoch = 0
         try:
             with self._condition:
                 while self._clearing:
+                    if self._clearing_owner == owner_thread:
+                        raise QueueError(
+                            "SQS clear_queue is already active on this thread."
+                        )
                     self._condition.wait()
+                if self._active_threads.get(owner_thread, 0):
+                    raise QueueError(
+                        "Cannot clear SQS queue re-entrantly from an active operation."
+                    )
                 self._clearing = True
+                self._clearing_owner = owner_thread
                 acquired = True
                 while self._active_operations:
                     self._condition.wait()
@@ -324,6 +367,7 @@ class _SqsQueueLifecycle:
             if acquired:
                 with self._condition:
                     self._clearing = False
+                    self._clearing_owner = None
                     self._condition.notify_all()
 
 
@@ -344,6 +388,7 @@ class _SqsAckToken:
     """
 
     __slots__ = (
+        "_owner",
         "_settlement_lock",
         "_settlement_state",
         "generation_key",
@@ -359,6 +404,7 @@ class _SqsAckToken:
         *,
         generation_key: object | None = None,
         queue_epoch: int | None = None,
+        owner: object | None = None,
     ) -> None:
         """Initialize the token.
 
@@ -369,12 +415,15 @@ class _SqsAckToken:
                 this receipt. ``None`` preserves compatibility for manually
                 constructed tokens, which settle on the current generation.
             queue_epoch: The queue lifecycle epoch that issued the delivery.
+            owner: The backend instance that issued this delivery. Tokens owned
+                by another backend are ignored without mutating their state.
         """
         self.queue_url = queue_url
         self.receipt_handle = receipt_handle
         self.generation_key = generation_key
         self.queue_epoch = queue_epoch
-        self._settlement_lock = threading.Lock()
+        self._owner = owner
+        self._settlement_lock = threading.RLock()
         self._settlement_state = "pending"
 
     def _settle(self, operation: Callable[[], str]) -> bool:
@@ -533,7 +582,7 @@ class SqsBackend(Backend, QueueBackend):
         queue_name_prefix = self.config.queue_name_prefix
         queue_name_generation = self.config.queue_name_generation
         visibility_timeout = self.config.visibility_timeout
-        if not isinstance(mode, SqsMode):
+        if type(mode) is not SqsMode:
             raise ConfigurationError(
                 "Unsupported SQS mode.",
                 setting_name="mode",
@@ -547,21 +596,20 @@ class SqsBackend(Backend, QueueBackend):
         )
         key_id, secret = validate_aws_credentials(access_key, secret_key)
         region_name = validate_aws_region_name(region_name)
-        if not isinstance(queue_name_prefix, str):
+        if type(queue_name_prefix) is not str:
             raise ConfigurationError(
                 "queue_name_prefix must be a string.",
                 setting_name="queue_name_prefix",
                 setting_value=None,
             )
-        if not isinstance(queue_name_generation, SqsQueueNameGeneration):
+        if type(queue_name_generation) is not SqsQueueNameGeneration:
             raise ConfigurationError(
                 "Unsupported SQS queue-name generation.",
                 setting_name="queue_name_generation",
                 setting_value=None,
             )
         if (
-            isinstance(visibility_timeout, bool)
-            or not isinstance(visibility_timeout, int)
+            type(visibility_timeout) is not int
             or not 1 <= visibility_timeout <= 12 * 60 * 60
         ):
             raise ConfigurationError(
@@ -621,6 +669,8 @@ class SqsBackend(Backend, QueueBackend):
                 # normal operations share only the low-level client.
                 session = boto3.session.Session()
                 candidate = session.client("sqs", **kwargs)
+                if candidate is None:
+                    raise RuntimeError("SQS session.client returned None")
                 generation = _SqsClientGeneration(
                     key=object(), session=session, client=candidate, snapshot=snapshot
                 )
@@ -970,10 +1020,10 @@ class SqsBackend(Backend, QueueBackend):
         )
         try:
             response = generation.client.list_queue_tags(QueueUrl=queue_url)
-            if not isinstance(response, dict):
+            if type(response) is not dict:
                 raise TypeError("tag response is not a mapping")
             tags = response.get("Tags")
-            if not isinstance(tags, dict):
+            if type(tags) is not dict:
                 raise TypeError("queue tags are missing or invalid")
             owner = tags.get(_V2_QUEUE_OWNER_TAG_KEY)
             if owner != expected_owner:
@@ -1224,6 +1274,10 @@ class SqsBackend(Backend, QueueBackend):
 
     def _settle_token(self, token: _SqsAckToken, *, action: str) -> None:
         """Settle ``token`` once, restoring it to retryable state on failure."""
+        if token._owner is not None and token._owner is not self:
+            # A token minted by another backend instance is not ours to settle
+            # or terminalize; mutating it would prevent its owner from acking.
+            return
 
         def broker_operation() -> str:
             with self._lease_generation(
@@ -1262,7 +1316,11 @@ class SqsBackend(Backend, QueueBackend):
                         ) from e
                     return "acked" if action == "ack" else "nacked"
 
-        token._settle(broker_operation)
+        settled = token._settle(broker_operation)
+        if not settled and token._settlement_state == "settling":
+            # Same-thread re-entry observed the outer broker call still in
+            # flight; the outer owner publishes the final state and cleanup.
+            return
         with self._in_flight_lock:
             self._in_flight.discard(token)
             if (
@@ -1375,6 +1433,7 @@ class SqsBackend(Backend, QueueBackend):
                         receipt_handle=receipt,
                         generation_key=generation.key,
                         queue_epoch=epoch,
+                        owner=self,
                     )
                     self._add_in_flight(token)
                 return (url, body, receipt, epoch, token)
@@ -1534,7 +1593,8 @@ class SqsBackend(Backend, QueueBackend):
                     )
                     attributes = resp["Attributes"]
                     return sum(
-                        int(attributes[name]) for name in _QUEUE_DEPTH_ATTRIBUTES
+                        _parse_sqs_depth_count(attributes[name])
+                        for name in _QUEUE_DEPTH_ATTRIBUTES
                     )
                 except Exception as e:
                     # Do NOT swallow to 0: the scheduler trusts this value as a pending-work

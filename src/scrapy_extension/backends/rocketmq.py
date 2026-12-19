@@ -233,7 +233,14 @@ def _validate_send_timeout(send_timeout: object) -> int:
 
 def _validate_consumer_group(consumer_group: object) -> str:
     """Revalidate the mutable consumer group before constructing a client."""
-    if type(consumer_group) is not str or not consumer_group.strip():
+    if (
+        type(consumer_group) is not str
+        or not consumer_group.strip()
+        or any(
+            character.isspace() or not character.isprintable()
+            for character in consumer_group
+        )
+    ):
         raise ConfigurationError(
             _ROCKETMQ_CONSUMER_GROUP_ERROR,
             setting_name="consumer_group",
@@ -323,6 +330,7 @@ class _RocketMQAckToken:
     """Consumer-generation-scoped token for one RocketMQ delivery."""
 
     __slots__ = (
+        "_owner",
         "_settlement_lock",
         "_settlement_state",
         "consumer",
@@ -330,11 +338,19 @@ class _RocketMQAckToken:
         "message",
     )
 
-    def __init__(self, message: Any, consumer: Any, generation: int) -> None:
+    def __init__(
+        self,
+        message: Any,
+        consumer: Any,
+        generation: int,
+        *,
+        owner: object | None = None,
+    ) -> None:
         self.message = message
         self.consumer = consumer
         self.generation = generation
-        self._settlement_lock = threading.Lock()
+        self._owner = owner
+        self._settlement_lock = threading.RLock()
         self._settlement_state = "pending"
 
     def _settle(self, terminal_state: str, operation: Callable[[], None]) -> bool:
@@ -951,9 +967,14 @@ class RocketMQBackend(Backend, QueueBackend):
         """Bound all SDK shutdowns and retain the first ordered control error."""
         tasks: list[tuple[threading.Thread | None, _RocketMQCleanupResult]] = []
         management_errors: list[BaseException] = []
+        seen_closers: set[int] = set()
         for closer, label in clients:
             if closer is None:
                 continue
+            closer_id = id(closer)
+            if closer_id in seen_closers:
+                continue
+            seen_closers.add(closer_id)
             result = _RocketMQCleanupResult()
             worker = threading.Thread(
                 target=cls._shutdown_detached_client,
@@ -1429,6 +1450,9 @@ class RocketMQBackend(Backend, QueueBackend):
         msg, consumer, generation = self._receive_delivery(queue_name, timeout)
         if msg is None:
             return None
+        # Extract before arming the legacy slot: a hostile message object must
+        # not leave a delivery settled by a later legacy ack the caller never saw.
+        body = self._extract_body(msg)
         with self._connection_lock:
             if not self._receive_generation_is_current_locked(consumer, generation):
                 raise QueueError(
@@ -1438,7 +1462,7 @@ class RocketMQBackend(Backend, QueueBackend):
                 )
             self._last_msg = msg
             self._last_delivery = (consumer, generation, msg)
-        return self._extract_body(msg)
+        return body
 
     @queue_operation_error_boundary(
         "pop",
@@ -1471,6 +1495,7 @@ class RocketMQBackend(Backend, QueueBackend):
         msg, consumer, generation = self._receive_delivery(queue_name, timeout)
         if msg is None:
             return (None, None)
+        body = self._extract_body(msg)
         with self._connection_lock:
             if not self._receive_generation_is_current_locked(consumer, generation):
                 raise QueueError(
@@ -1478,8 +1503,8 @@ class RocketMQBackend(Backend, QueueBackend):
                     queue_name=queue_name,
                     operation="pop",
                 )
-            token = _RocketMQAckToken(msg, consumer, generation)
-        return (self._extract_body(msg), token)
+            token = _RocketMQAckToken(msg, consumer, generation, owner=self)
+        return (body, token)
 
     @staticmethod
     def _extract_body(msg: Any) -> bytes:
@@ -1505,6 +1530,8 @@ class RocketMQBackend(Backend, QueueBackend):
 
     def _ack_token(self, token: _RocketMQAckToken) -> None:
         """Ack one token while retaining its admitted consumer generation."""
+        if token._owner is not None and token._owner is not self:
+            return
         with self._lease_generation("ack") as generation:
             if generation is not None and generation.value.consumer is not None:
                 selected_consumer = generation.value.consumer
@@ -1529,6 +1556,9 @@ class RocketMQBackend(Backend, QueueBackend):
                     raise QueueError(msg, operation="ack") from e
 
             settled = token._settle("acked", acknowledge)
+            if not settled and token._settlement_state == "settling":
+                # Same-thread re-entry while the outer broker call is active.
+                return
             if generation is not None and not generation.accepting:
                 raise QueueError(
                     _ROCKETMQ_CONNECTION_CHANGED_OPERATION_ERROR,
@@ -1608,6 +1638,8 @@ class RocketMQBackend(Backend, QueueBackend):
 
     def _nack_token(self, token: _RocketMQAckToken) -> None:
         """Nack one token while retaining its admitted consumer generation."""
+        if token._owner is not None and token._owner is not self:
+            return
         with self._lease_generation("nack") as generation:
             if generation is not None and generation.value.consumer is not None:
                 selected_consumer = generation.value.consumer
@@ -1632,6 +1664,9 @@ class RocketMQBackend(Backend, QueueBackend):
                     raise QueueError(msg, operation="nack") from e
 
             settled = token._settle("nacked", change_invisible_duration)
+            if not settled and token._settlement_state == "settling":
+                # Same-thread re-entry while the outer broker call is active.
+                return
             if generation is not None and not generation.accepting:
                 raise QueueError(
                     _ROCKETMQ_CONNECTION_CHANGED_OPERATION_ERROR,
