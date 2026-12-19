@@ -149,8 +149,36 @@ _REDIS_OPERATION_ERRORS = (
     RedisError,
     RedisClusterException,
     ChildDeadlockedError,
+    OSError,
+    OverflowError,
+    TypeError,
+    ValueError,
 )
 _CLEANUP_ATTEMPTS = 3
+
+
+def _is_falsey_exact_builtin(value: object) -> bool:
+    """Return whether ``value`` is an empty/zero reply of an exact builtin type.
+
+    Driver replies are untrusted.  Inspecting only exact built-in types avoids
+    invoking ``__bool__``/``__len__`` overrides on hostile result wrappers.
+    """
+    value_type = type(value)
+    if value_type is int or value_type is float or value_type is complex:
+        return value == 0
+    if value_type in (
+        str,
+        bytes,
+        bytearray,
+        memoryview,
+        list,
+        tuple,
+        dict,
+        set,
+        frozenset,
+    ):
+        return len(cast(Any, value)) == 0
+    return False
 
 
 def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
@@ -188,10 +216,20 @@ _POP_LUA = """
 local popped = redis.call('ZPOPMIN', KEYS[1])
 if #popped == 0 then return {0, false} end
 local member = popped[1]
-local payload = redis.call('HGET', KEYS[2], member)
-redis.call('HDEL', KEYS[2], member)
+local score = popped[2]
+local payload = redis.pcall('HGET', KEYS[2], member)
+if type(payload) == 'table' and payload.err then
+  redis.pcall('ZADD', KEYS[1], score, member)
+  return {3, payload.err}
+end
+local deleted = redis.pcall('HDEL', KEYS[2], member)
+if type(deleted) == 'table' and deleted.err then
+  redis.pcall('ZADD', KEYS[1], score, member)
+  return {3, deleted.err}
+end
 if not payload then return {2, false} end
 if type(payload) ~= 'string' then
+  redis.pcall('ZADD', KEYS[1], score, member)
   return {3, 'unexpected payload type: ' .. type(payload)}
 end
 return {1, payload}
@@ -200,8 +238,17 @@ return {1, payload}
 _PUSH_LUA = """
 local counter = redis.call('INCR', KEYS[3])
 local member = string.format('%020d:%s', counter, ARGV[1])
-redis.call('ZADD', KEYS[1], ARGV[2], member)
-redis.call('HSET', KEYS[2], member, ARGV[3])
+local added = redis.pcall('ZADD', KEYS[1], ARGV[2], member)
+if type(added) == 'table' and added.err then
+  redis.pcall('DECR', KEYS[3])
+  return redis.error_reply(added.err)
+end
+local stored = redis.pcall('HSET', KEYS[2], member, ARGV[3])
+if type(stored) == 'table' and stored.err then
+  redis.pcall('ZREM', KEYS[1], member)
+  redis.pcall('DECR', KEYS[3])
+  return redis.error_reply(stored.err)
+end
 return member
 """
 
@@ -641,25 +688,53 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     ) -> None:
         """Best-effort close every distinct data/control-plane resource owner."""
         handles: list[Any] = [client, master_client]
+        cleanup_failed = False
+        control_error: BaseException | None = None
         if sentinel is not None:
-            sentinel_close = getattr(sentinel, "close", None)
-            if callable(sentinel_close):
+            sentinel_close: object = None
+            close_callable = False
+            try:
+                sentinel_close = getattr(sentinel, "close", None)
+                close_callable = callable(sentinel_close)
+            except Exception:
+                cleanup_failed = True
+            except BaseException as error:
+                control_error = error
+            if close_callable:
                 handles.append(sentinel)
             else:
-                controls = getattr(sentinel, "sentinels", ())
-                if isinstance(controls, (list, tuple)):
-                    handles.extend(controls)
+                controls: object = ()
+                try:
+                    controls = getattr(sentinel, "sentinels", ())
+                except Exception:
+                    cleanup_failed = True
+                except BaseException as error:
+                    if control_error is None:
+                        control_error = error
+                controls_type = type(controls)
+                if controls_type is list or controls_type is tuple:
+                    try:
+                        handles.extend(
+                            cast("list[object] | tuple[object, ...]", controls)
+                        )
+                    except Exception:
+                        cleanup_failed = True
+                    except BaseException as error:
+                        if control_error is None:
+                            control_error = error
         unique = {id(handle): handle for handle in handles if handle is not None}
         # P2-5: one shared outcome for driver-close failures — suppressed
         # ordinary errors surface a static diagnostic (redis was the silent
         # contextlib.suppress outlier), and the exact control exception is
         # re-raised after every handle has been attempted.
-        failed, control_error = close_handles(*unique.values())
-        if failed:
+        failed, close_control_error = close_handles(*unique.values())
+        if failed or cleanup_failed:
             try:
                 logger.debug("Suppressed redis cleanup error")
             except BaseException:
                 pass
+        if control_error is None:
+            control_error = close_control_error
         if control_error is not None:
             raise control_error
 
@@ -1027,14 +1102,9 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 self._master_client = None
                 self._sentinel = None
                 if generation is not None:
-                    try:
-                        generation.retired.set()
-                    except BaseException as exc:
-                        pending_interrupt = exc
-                        try:
-                            generation.retired.set()
-                        except BaseException:
-                            pass
+                    retirement_error = _run_bounded_cleanup(generation.retired.set)
+                    if retirement_error is not None:
+                        pending_interrupt = retirement_error
                 while generation is not None and generation.active_leases:
                     try:
                         self._generation_condition.wait()
@@ -1354,7 +1424,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         # redis-py decodes Lua tables as Python lists. A legacy / unexpected
         # non-list result is treated as corruption (defensive — the script
         # always returns a list now, but a future edit could regress).
-        if not isinstance(result, list) or len(result) < 2:
+        if type(result) is not list or len(result) < 2:
             raise QueueError(
                 "Malformed Redis pop response.",
                 queue_name=queue_name,
@@ -1362,13 +1432,28 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             )
         status = result[0]
         detail = result[1]
+        if type(status) is not int:
+            raise QueueError(
+                "Redis pop reported structural corruption.",
+                queue_name=queue_name,
+                operation="pop",
+            )
         if status == 0:
             return None
         if status == 1:
             # decode_responses=True returns str; normalize to bytes for the queue contract.
-            if isinstance(detail, str):
-                return detail.encode("utf-8", errors="surrogateescape")
-            if isinstance(detail, (bytes, bytearray)):
+            if type(detail) is str:
+                try:
+                    return str.encode(detail, "utf-8", errors="surrogateescape")
+                except UnicodeEncodeError as e:
+                    raise QueueError(
+                        "Redis pop payload has an invalid type.",
+                        queue_name=queue_name,
+                        operation="pop",
+                    ) from e
+            if type(detail) is bytes:
+                return detail
+            if type(detail) is bytearray:
                 return bytes(detail)
             raise QueueError(
                 "Redis pop payload has an invalid type.",
@@ -1498,12 +1583,17 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         with self._lease_generation("add to a set") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
-                return generation.client.sadd(set_key, item) == 1
+                reply = generation.client.sadd(set_key, item)
             except _REDIS_OPERATION_ERRORS as e:
                 # Wrap so BackendDupeFilter can degrade to not-seen during an outage.
                 raise BackendConnectionError(
                     "Redis set add failed.", backend_type="redis"
                 ) from e
+            if type(reply) is not int or (reply != 0 and reply != 1):
+                raise BackendConnectionError(
+                    "Redis set add failed.", backend_type="redis"
+                )
+            return reply == 1
 
     @set_operation_error_boundary(
         "Redis set remove failed.",
@@ -1529,12 +1619,18 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         with self._lease_generation("remove from a set") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
-                return generation.client.srem(set_key, item) == 1
+                reply = generation.client.srem(set_key, item)
             except _REDIS_OPERATION_ERRORS as e:
                 raise BackendConnectionError(
                     "Redis set remove failed.",
                     backend_type="redis",
                 ) from e
+            if type(reply) is not int or (reply != 0 and reply != 1):
+                raise BackendConnectionError(
+                    "Redis set remove failed.",
+                    backend_type="redis",
+                )
+            return reply == 1
 
     @set_operation_error_boundary(
         "Redis set membership check failed.",
@@ -1566,7 +1662,14 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     "Redis set membership check failed.",
                     backend_type="redis",
                 ) from e
-            return bool(result)
+            if result is True or result is False:
+                return result
+            if type(result) is int and (result == 0 or result == 1):
+                return result == 1
+            raise BackendConnectionError(
+                "Redis set membership check failed.",
+                backend_type="redis",
+            )
 
     @set_operation_error_boundary(
         "Redis set length read failed.",
@@ -1673,22 +1776,15 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     stored = generation.client.set(storage_key, data)
             except _REDIS_OPERATION_ERRORS as e:
                 # Do not swallow: the pipeline must count and escalate storage loss.
+                # Client-side argument encoding errors (for example an oversized TTL
+                # hitting Python's int-to-str digit limit) also arrive as
+                # OverflowError/ValueError and stay inside the typed contract.
                 raise StorageError(
                     "Redis storage write failed.",
                     operation="store",
                     key=key,
                 ) from e
-            except (OverflowError, ValueError) as e:
-                # Redis encodes integer arguments as decimal text. A huge positive
-                # TTL can fail client-side (for example Python's int-to-str digit
-                # limit) before the server rejects it; keep that failure inside the
-                # typed storage error contract instead of leaking a raw ValueError.
-                raise StorageError(
-                    "Redis storage write failed.",
-                    operation="store",
-                    key=key,
-                ) from e
-            if stored is False or stored is None:
+            if stored is False or stored is None or _is_falsey_exact_builtin(stored):
                 raise StorageError(
                     "Redis rejected a storage write.",
                     operation="store",
@@ -1729,10 +1825,17 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 ) from e
             if result is None:
                 return None
-            if isinstance(result, bytes):
+            if type(result) is bytes:
                 return result
-            if isinstance(result, str):
-                return result.encode("utf-8", errors="surrogateescape")
+            if type(result) is str:
+                try:
+                    return str.encode(result, "utf-8", errors="surrogateescape")
+                except UnicodeEncodeError as e:
+                    raise StorageError(
+                        "Redis storage read returned an invalid response type.",
+                        operation="retrieve",
+                        key=key,
+                    ) from e
             raise StorageError(
                 "Redis storage read returned an invalid response type.",
                 operation="retrieve",
@@ -1765,11 +1868,16 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key, namespace=generation.snapshot.namespace
             )
             try:
-                return generation.client.delete(storage_key) == 1
+                reply = generation.client.delete(storage_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
                     "Redis storage delete failed.", operation="delete", key=key
                 ) from e
+            if type(reply) is not int or (reply != 0 and reply != 1):
+                raise StorageError(
+                    "Redis storage delete failed.", operation="delete", key=key
+                )
+            return reply == 1
 
     @storage_operation_error_boundary(
         "exists",
@@ -1797,11 +1905,16 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key, namespace=generation.snapshot.namespace
             )
             try:
-                return generation.client.exists(storage_key) == 1
+                reply = generation.client.exists(storage_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
                     "Redis storage existence check failed.", operation="exists", key=key
                 ) from e
+            if type(reply) is not int or (reply != 0 and reply != 1):
+                raise StorageError(
+                    "Redis storage existence check failed.", operation="exists", key=key
+                )
+            return reply == 1
 
     @storage_operation_error_boundary(
         "ttl",
@@ -1843,6 +1956,12 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     key=key,
                 )
             # -2 = no key, -1 = no TTL, >= 0 = remaining seconds.
+            if result < -2:
+                raise StorageError(
+                    "Redis storage TTL read returned an invalid response type.",
+                    operation="ttl",
+                    key=key,
+                )
             return None if result < 0 else result
 
     @storage_operation_error_boundary(
@@ -1879,6 +1998,15 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             pattern = f"{self._storage_key(logical_prefix, namespace=generation.snapshot.namespace)}*"
             try:
                 for physical_key in generation.client.scan_iter(match=pattern):
+                    if (
+                        type(physical_key) is not str
+                        and type(physical_key) is not bytes
+                    ):
+                        raise StorageError(
+                            "Redis storage clear failed and may be partially complete.",
+                            operation="clear_storage",
+                            key=None,
+                        )
                     generation.client.delete(physical_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
