@@ -250,39 +250,54 @@ class CircuitBreaker:
         failure_exceptions: tuple[type[BaseException], ...] = (BaseException,),
         on_state_change: Callable[[str, str], None] | None = None,
     ) -> None:
-        if isinstance(failure_threshold, bool) or not isinstance(
-            failure_threshold, int
-        ):
-            msg = f"failure_threshold must be an int >= 1, got {failure_threshold!r}"
-            raise ValueError(msg)
-        if failure_threshold < 1:
-            msg = f"failure_threshold must be >= 1, got {failure_threshold}"
-            raise ValueError(msg)
-        # R34-B: reject bool — ``math.isfinite(True)`` is True and ``True < 0`` is
-        # False, so without this guard ``reset_timeout=True`` is silently accepted
-        # and stored as boolean ``True`` (the OPEN breaker then waits ~1s). Mirror
-        # the R21-A failure_threshold bool guard. Production is neutralized by
-        # pydantic float-coercion on the settings field, but direct construction
-        # (plugins / YAML bools / test doubles) must still reject it.
-        if isinstance(reset_timeout, bool):
-            msg = f"reset_timeout must be a finite float >= 0, got {reset_timeout!r}"
-            raise ValueError(msg)
-        if not math.isfinite(reset_timeout) or reset_timeout < 0:
-            msg = f"reset_timeout must be a finite float >= 0, got {reset_timeout!r}"
-            raise ValueError(msg)
-        if reset_timeout > CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S:
-            msg = (
+        validation_error: ValueError | None = None
+        threshold_valid = type(failure_threshold) is int and failure_threshold >= 1
+        reset_type = type(reset_timeout)
+        if not threshold_valid:
+            validation_error = ValueError("failure_threshold must be an int >= 1")
+        elif reset_type is not int and reset_type is not float:
+            # R34-B: reject bool and subclasses without coercing/repr-ing
+            # untrusted input; ``True`` is an int subclass and a hostile float
+            # subclass can override repr/float hooks.
+            validation_error = ValueError("reset_timeout must be a finite float >= 0")
+        elif reset_type is float and not math.isfinite(reset_timeout):
+            validation_error = ValueError("reset_timeout must be a finite float >= 0")
+        elif reset_timeout < 0:
+            validation_error = ValueError("reset_timeout must be a finite float >= 0")
+        elif reset_timeout > CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S:
+            validation_error = ValueError(
                 f"reset_timeout must be <= {CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S}s "
-                f"(an OPEN breaker must be able to recover), got {reset_timeout!r}"
+                "(an OPEN breaker must be able to recover)"
             )
-            raise ValueError(msg)
+        elif type(failure_exceptions) is not tuple or any(
+            not issubclass(type(entry), type) for entry in failure_exceptions
+        ):
+            validation_error = ValueError(
+                "failure_exceptions must be a tuple of exception classes"
+            )
+        elif time_fn is not None and not callable(time_fn):
+            validation_error = ValueError("time_fn must be callable")
+        elif on_state_change is not None and not callable(on_state_change):
+            validation_error = ValueError("on_state_change must be callable")
+        if validation_error is not None:
+            # Release untrusted constructor arguments before exposing the
+            # static validation error to traceback introspection.
+            del (
+                name,
+                failure_threshold,
+                reset_timeout,
+                time_fn,
+                failure_exceptions,
+                on_state_change,
+            )
+            raise validation_error
         self.name = (
             name
             if type(name) is str and not _looks_sensitive_text(name)
             else "backend-operation"
         )
         self.failure_threshold = failure_threshold
-        self.reset_timeout = reset_timeout
+        self.reset_timeout = float(reset_timeout)
         self.failure_exceptions = failure_exceptions
         self._time_fn: Callable[[], float] = time_fn or time.monotonic
         # Optional transition observer (breaker name, new state value). Emitted

@@ -103,6 +103,11 @@ class _ConnectionAttempt:
     def __init__(self) -> None:
         self.event = threading.Event()
         self.error: BaseException | None = None
+        # Set only when this manager completed the attempt. A mocked or
+        # third-party ``connect()`` override can set ``event`` directly without
+        # publishing a result; that partial wake-up must not leave the
+        # single-flight ownership flag latched forever.
+        self.published = False
 
 
 class _ManagerConstructionAttempt:
@@ -1034,17 +1039,31 @@ class ConnectionManager:
         with cls._registry_lock:
             handoff = handoffs.get(threading.get_ident())
             while handoff:
-                token = handoff.pop()
-                if token in manager._active_acquires:
-                    try:
-                        manager._legacy_acquires.remove(token)
-                    except ValueError:
-                        pass
+                token = handoff[-1]
+                if token not in manager._active_acquires:
+                    handoff.pop()
+                    continue
+                lease = ConnectionManagerLease(manager, token)
+                try:
+                    handoff.pop()
                     if not handoff:
                         manager._legacy_acquire_handoffs.pop(
                             threading.get_ident(), None
                         )
-                    return ConnectionManagerLease(manager, token)
+                    try:
+                        manager._legacy_acquires.remove(token)
+                    except ValueError:
+                        pass
+                except BaseException:
+                    # Keep the active token discoverable for legacy ``close()``
+                    # even if the interrupt lands after its queue entry moved.
+                    if (
+                        token in manager._active_acquires
+                        and token not in manager._legacy_acquires
+                    ):
+                        manager._legacy_acquires.append(token)
+                    raise
+                return lease
             manager._legacy_acquire_handoffs.pop(threading.get_ident(), None)
         return None
 
@@ -1257,40 +1276,54 @@ class ConnectionManager:
                 ):
                     raise
                 to_dispose: dict[int, ConnectionManager] = {}
-                with cls._registry_lock:
-                    if construct and attempt is not None:
-                        if candidate is not None:
-                            if cls._managers.get(key) is candidate:
-                                cls._managers.pop(key, None)
-                            to_dispose[id(candidate)] = candidate
-                        if cls._manager_constructions.get(key) is attempt:
-                            cls._manager_constructions.pop(key)
-                        cls._manager_construction_owners.discard(thread_id)
-                        attempt.event.set()
-                    # A failed acquirer must not pin a manager through its opaque
-                    # acquire token, whether it acquired an existing entry or
-                    # published/joined one before the interruption.
-                    for published_manager in (
-                        manager,
-                        selected,
-                        candidate,
-                        existing,
-                    ):
-                        if (
-                            published_manager is not None
-                            and acquire_token in published_manager._active_acquires
-                        ):
-                            should_finalize = (
-                                published_manager._release_acquire_under_lock(
-                                    acquire_token
-                                )
-                            )
-                            if should_finalize:
-                                to_dispose[id(published_manager)] = published_manager
-                    for victim in victims:
-                        to_dispose[id(victim)] = victim
-                    for victim in publish_victims:
-                        to_dispose[id(victim)] = victim
+                # One bounded repair attempt covers a control-flow signal that
+                # lands while acquiring/releasing the registry lock itself.
+                # Every rollback mutation below is idempotent.
+                for _rollback_attempt in range(2):
+                    try:
+                        with cls._registry_lock:
+                            if construct and attempt is not None:
+                                if candidate is not None:
+                                    if cls._managers.get(key) is candidate:
+                                        cls._managers.pop(key, None)
+                                    to_dispose[id(candidate)] = candidate
+                                if cls._manager_constructions.get(key) is attempt:
+                                    cls._manager_constructions.pop(key)
+                                cls._manager_construction_owners.discard(thread_id)
+                                attempt.event.set()
+                            # A failed acquirer must not pin a manager through its
+                            # opaque acquire token, whether it acquired an existing
+                            # entry or published/joined one before the interruption.
+                            for published_manager in (
+                                manager,
+                                selected,
+                                candidate,
+                                existing,
+                            ):
+                                if (
+                                    published_manager is not None
+                                    and acquire_token
+                                    in published_manager._active_acquires
+                                ):
+                                    should_finalize = (
+                                        published_manager._release_acquire_under_lock(
+                                            acquire_token
+                                        )
+                                    )
+                                    if should_finalize:
+                                        to_dispose[id(published_manager)] = (
+                                            published_manager
+                                        )
+                            for victim in victims:
+                                to_dispose[id(victim)] = victim
+                            for victim in publish_victims:
+                                to_dispose[id(victim)] = victim
+                    except BaseException:
+                        # One bounded repair attempt; every rollback mutation is
+                        # idempotent and must not leave the gate/waiter stranded.
+                        pass
+                    else:
+                        break
                 for disposable in to_dispose.values():
                     try:
                         cls._disconnect_backend_safely(disposable)
@@ -1387,14 +1420,24 @@ class ConnectionManager:
     def _disconnect_backend_safely(manager: ConnectionManager) -> None:
         """Force one token generation terminal, suppressing teardown failures."""
         cls = type(manager)
-        with cls._registry_lock:
-            manager._active_acquires.clear()
-            manager._legacy_acquires.clear()
-            manager._legacy_acquire_handoffs.clear()
-            manager._users = 0
-            manager._retired = True
-            manager._retirement_event.set()
-        teardown_failed = False
+        state_published = False
+        for _attempt in range(2):
+            try:
+                with cls._registry_lock:
+                    manager._active_acquires.clear()
+                    manager._legacy_acquires.clear()
+                    manager._legacy_acquire_handoffs.clear()
+                    manager._users = 0
+                    manager._retired = True
+                    manager._retirement_event.set()
+            except BaseException:
+                # Forced teardown is best-effort; one bounded repair attempt
+                # covers an interrupted lock acquisition/release.
+                pass
+            else:
+                state_published = True
+                break
+        teardown_failed = not state_published
         try:
             manager._finalize_retirement()
         except BaseException:
@@ -1487,8 +1530,11 @@ class ConnectionManager:
         """
         retired_adapter = self._plugin_queue_backend
         retired_source = self._plugin_queue_backend_source
-        self._plugin_queue_backend = None
+        # Clear the source before the adapter so an interruption between the
+        # assignments leaves the adapter reachable for a later repair pass
+        # instead of dropping its identity-token state.
         self._plugin_queue_backend_source = None
+        self._plugin_queue_backend = None
         return retired_adapter, retired_source
 
     def _detach_cached_interface_proxies_under_lock(
@@ -1739,6 +1785,13 @@ class ConnectionManager:
             # ``finally`` would expose the raw primary through ``sys.exc_info()``
             # to a callback dispatched for an earlier retry event.
             terminal_error = error
+        else:
+            with self._lock:
+                if self._retired:
+                    terminal_error = BackendConnectionError(
+                        "Connection manager was released while connecting",
+                        backend_type=str(self._backend_type_for_operations()),
+                    )
 
         # Keep the direct-call contract: buffered events still dispatch after a
         # control-flow failure, and a callback's own BaseException takes
@@ -1769,12 +1822,24 @@ class ConnectionManager:
             connect_error = _rebuild_connect_attempt_error(connect_error)
 
         with self._lock:
-            if attempt.event.is_set():
+            if attempt.published or (
+                attempt.event.is_set() and attempt.error is not None
+            ):
+                if not attempt.published:
+                    # A mocked override that resolves the attempt with its own
+                    # raw error still gets the shared result sanitized before
+                    # publication to waiters/store.
+                    attempt_error = attempt.error
+                    if attempt_error is not None:
+                        attempt.error = _rebuild_connect_attempt_error(attempt_error)
+                    attempt.published = True
                 # The attempt result is already published for waiters. Preserve
                 # a post-publication failure for the owner: an ordinary
                 # exception from a mocked override, or a control-flow signal
                 # raised by a monitor callback after publication. Otherwise
                 # return the exact published terminal object as before.
+                if self._connect_attempt is attempt and self._connecting:
+                    self._connecting = False
                 if connect_error is not None and (
                     attempt.error is None
                     or (
@@ -1803,7 +1868,9 @@ class ConnectionManager:
                     )
 
             attempt.error = connect_error
-            self._connecting = False
+            attempt.published = True
+            if self._connect_attempt is attempt and self._connecting:
+                self._connecting = False
             attempt.event.set()
             return connect_error
 
@@ -1875,15 +1942,18 @@ class ConnectionManager:
                 return None, None
             if connected:
                 return None, None
+            # Prepare the replacement breaker before mutating any manager
+            # state: an interruption inside new_generation() must leave the
+            # current generation fully attached and reconcilable.
+            new_breaker = (
+                self._breaker.new_generation() if self._breaker is not None else None
+            )
             self._backend = None
             retired_adapter, retired_source = (
                 self._detach_plugin_queue_backend_under_lock()
             )
             retired_proxies = self._detach_cached_interface_proxies_under_lock()
-            # Keep these strong locals alive until this method returns and the
-            # state-lock critical section is over; token destructors are plugin code.
-            if self._breaker is not None:
-                self._breaker = self._breaker.new_generation()
+            self._breaker = new_breaker
             self._connection_generation += 1
             detached_generation = self._connection_generation
         del retired_adapter, retired_source, retired_proxies
@@ -2044,6 +2114,13 @@ class ConnectionManager:
                         ),
                     )
                     if interrupted:
+                        with self._lock:
+                            retired_during_backoff = self._retired
+                        if retired_during_backoff:
+                            raise BackendConnectionError(
+                                "Connection manager was released while connecting",
+                                backend_type=str(self._backend_type_for_operations()),
+                            )
                         break
                 continue
 
@@ -2058,14 +2135,23 @@ class ConnectionManager:
 
         if failed_attempt:
             attempt_word = "attempt" if attempts_made == 1 else "attempts"
-            connect_error = BackendConnectionError(
-                f"Failed to connect after {attempts_made} {attempt_word}.",
-                backend_type=str(self._backend_type_for_operations()),
+            message = f"Failed to connect after {attempts_made} {attempt_word}."
+            backend_type = str(self._backend_type_for_operations())
+            # Never share the raised error object with monitor telemetry: once
+            # raised it carries a traceback through manager frames holding the
+            # backend configuration. Publish a fresh traceback-free event
+            # object instead, matching the serialization boundary contract.
+            monitor_events.append(
+                (
+                    "on_error",
+                    (
+                        "connect",
+                        BackendConnectionError(message, backend_type=backend_type),
+                    ),
+                )
             )
-            # Buffer the exhaustion before the terminal raise so the dispatch
-            # after the transaction (outside every manager lock) still emits
-            # ``errors/connect`` for a deadline-truncated attempt sequence.
-            monitor_events.append(("on_error", ("connect", connect_error)))
+            connect_error = BackendConnectionError(message, backend_type=backend_type)
+            del message, backend_type
             raise connect_error
         return None, None
 
@@ -2242,20 +2328,28 @@ class ConnectionManager:
                 ),
             ),
         )
+        invalid_timeout = False
+        timeout = 0.0
         try:
-            if isinstance(raw_timeout, bool):
+            if type(raw_timeout) is bool:
                 raise ValueError
             timeout = float(raw_timeout)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ConfigurationError(
-                "reactor_io_timeout must be finite and between 0 and 60 seconds",
-                setting_name="SCRAPY_REACTOR_IO_TIMEOUT",
-            ) from exc
-        if not math.isfinite(timeout) or not 0 < timeout <= MAX_REACTOR_IO_TIMEOUT_S:
-            raise ConfigurationError(
+        except Exception:  # noqa: BLE001 - custom numeric coercion is untrusted
+            invalid_timeout = True
+        if (
+            invalid_timeout
+            or not math.isfinite(timeout)
+            or not 0 < timeout <= MAX_REACTOR_IO_TIMEOUT_S
+        ):
+            policy_error = ConfigurationError(
                 "reactor_io_timeout must be finite and between 0 and 60 seconds",
                 setting_name="SCRAPY_REACTOR_IO_TIMEOUT",
             )
+            del raw_timeout
+            del settings
+            del timeout
+            del invalid_timeout
+            raise policy_error
         return timeout
 
     def _attempt_connection(self) -> None:
@@ -2468,8 +2562,8 @@ class ConnectionManager:
             self._retiring_backend = None
             retired_adapter = self._retiring_adapter
             retired_source = self._retiring_adapter_source
-            self._retiring_adapter = None
             self._retiring_adapter_source = None
+            self._retiring_adapter = None
             retired_set_source = self._retiring_set_backend_source
             retired_set_backend = self._retiring_set_backend
             retired_storage_source = self._retiring_storage_backend_source
@@ -2695,34 +2789,51 @@ class ConnectionManager:
         once so they cannot leak into a later test or keep retired managers
         pinned across the clear boundary.
         """
-        with cls._registry_lock:
-            managers = list(cls._managers.values())
-            cls._managers.clear()
-            for manager in managers:
-                manager._active_acquires.clear()
-                manager._legacy_acquires.clear()
-                manager._legacy_acquire_handoffs.clear()
-                manager._users = 0
-                manager._retired = True
-                manager._retirement_event.set()
-            pending_leases = tuple(cls._pending_release_leases)
-            pending_managers = tuple(cls._pending_release_managers)
-            cls._pending_release_leases.clear()
-            cls._pending_release_managers.clear()
-            # Invalidate candidates that began before this clear boundary and wake
-            # every waiter so a fresh generation can elect its own constructor.
-            cls._registry_epoch += 1
-            construction_attempts = list(cls._manager_constructions.values())
-            cls._manager_constructions.clear()
-            for attempt in construction_attempts:
+        managers: list[ConnectionManager] = []
+        pending_leases: tuple[ConnectionManagerLease, ...] = ()
+        pending_managers: tuple[ConnectionManager, ...] = ()
+        construction_attempts: list[_ManagerConstructionAttempt] = []
+        lock_error: BaseException | None = None
+        try:
+            with cls._registry_lock:
+                managers = list(cls._managers.values())
+                cls._managers.clear()
+                for manager in managers:
+                    manager._active_acquires.clear()
+                    manager._legacy_acquires.clear()
+                    manager._legacy_acquire_handoffs.clear()
+                    manager._users = 0
+                    manager._retired = True
+                    manager._retirement_event.set()
+                pending_leases = tuple(cls._pending_release_leases)
+                pending_managers = tuple(cls._pending_release_managers)
+                cls._pending_release_leases.clear()
+                cls._pending_release_managers.clear()
+                # Invalidate candidates that began before this clear boundary and
+                # wake every waiter so a fresh generation can elect its own
+                # constructor.
+                cls._registry_epoch += 1
+                construction_attempts = list(cls._manager_constructions.values())
+                cls._manager_constructions.clear()
+                for attempt in construction_attempts:
+                    attempt.event.set()
+                # Owner thread ids intentionally remain marked until their old
+                # constructors return; constructor callbacks must still fail
+                # re-entry. Reset the one-shot over-cap warnings so a fresh test
+                # suite run re-warns if it overflows the cap (otherwise the
+                # warning is permanently suppressed after the first overflow
+                # across tests).
+                cls._over_cap_warned = False
+                cls._pending_release_cap_warned = False
+        except BaseException as error:
+            # Complete force-teardown for every state already published, then
+            # preserve the control-flow signal.
+            lock_error = error
+        for attempt in construction_attempts:
+            try:
                 attempt.event.set()
-            # Owner thread ids intentionally remain marked until their old
-            # constructors return; constructor callbacks must still fail re-entry.
-            # Reset the one-shot over-cap warnings so a fresh test suite run
-            # re-warns if it overflows the cap (otherwise the warning is
-            # permanently suppressed after the first overflow across tests).
-            cls._over_cap_warned = False
-            cls._pending_release_cap_warned = False
+            except BaseException:
+                pass
         for manager in managers:
             try:
                 manager._finalize_retirement()
@@ -2737,14 +2848,22 @@ class ConnectionManager:
             except BaseException:
                 pass
             finally:
-                cls._forget_failed_lease(lease)
+                try:
+                    cls._forget_failed_lease(lease)
+                except BaseException:
+                    pass
         for pending_manager in pending_managers:
             try:
                 pending_manager.close()
             except BaseException:
                 pass
             finally:
-                cls._forget_failed_manager(pending_manager)
+                try:
+                    cls._forget_failed_manager(pending_manager)
+                except BaseException:
+                    pass
+        if lock_error is not None:
+            raise lock_error
 
     def set_monitor(self, monitor: Monitor) -> None:
         """Attach an observability monitor for connection-lifecycle hooks (R14-D).
@@ -2950,6 +3069,8 @@ class ConnectionManager:
         Returns:
             True if connected, False otherwise.
         """
+        if self._retired:
+            return False
         backend = self._backend
         if backend is None:
             return False
@@ -3026,19 +3147,21 @@ class ConnectionManager:
             if isinstance(backend_type, BackendType)
             else backend_type
         )
+        breaker: CircuitBreaker | None = None
         if enabled:
-            self._breaker = CircuitBreaker(
+            breaker = CircuitBreaker(
                 name=f"{bt_key}-backend",
                 failure_threshold=failure_threshold,
                 reset_timeout=reset_timeout,
                 failure_exceptions=(BackendError,),
                 on_state_change=self._notify_breaker_state,
             )
-        else:
-            self._breaker = None
-        self._breaker_configured = True
+        # Publish the breaker before the configured flag read lock-free by the
+        # hot path and apply_scrapy_breaker_policy.
+        self._breaker = breaker
         self._breaker_resolved_from_env_fallback = from_env_fallback
         self._breaker_policy_values = (enabled, failure_threshold, reset_timeout)
+        self._breaker_configured = True
 
     def apply_scrapy_breaker_policy(self, settings: _BreakerPolicySettings) -> None:
         """Apply an explicit Scrapy breaker policy without changing pool identity."""
@@ -3208,8 +3331,11 @@ class ConnectionManager:
                 retired_adapter, retired_source = (
                     self._detach_plugin_queue_backend_under_lock()
                 )
-                self._plugin_queue_backend_source = source
+                # Publish the paired cache entries with the source last: if the
+                # transaction is interrupted between assignments, a stale
+                # source tuple never points at a different-generation adapter.
                 self._plugin_queue_backend = contract_backend
+                self._plugin_queue_backend_source = source
             # Never overwrite the cache's last strong references under ``_lock``:
             # adapter teardown may run identity-token destructors that re-enter us.
             del retired_adapter, retired_source
@@ -3370,8 +3496,10 @@ class ConnectionManager:
                     else:
                         retired_source = self._set_backend_source
                         retired_proxy = self._set_backend
-                        self._set_backend_source = (backend, breaker)
+                        # Publish the source last so an interrupted assignment
+                        # never pairs a fresh source with a retired proxy.
                         self._set_backend = wrapped
+                        self._set_backend_source = (backend, breaker)
             # Never drop the prior proxy (or an unused duplicate) under ``_lock``:
             # it owns the wrapped backend, whose destructor may be plugin code.
             del retired_source, retired_proxy
@@ -3457,8 +3585,9 @@ class ConnectionManager:
                     else:
                         retired_source = self._storage_backend_source
                         retired_proxy = self._storage_backend
-                        self._storage_backend_source = (backend, breaker)
+                        # See get_set_backend: source is the publication flag.
                         self._storage_backend = wrapped
+                        self._storage_backend_source = (backend, breaker)
             del retired_source, retired_proxy
             if stale:
                 del wrapped
