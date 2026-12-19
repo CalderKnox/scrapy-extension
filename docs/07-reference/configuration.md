@@ -5,6 +5,34 @@
 - **Last reviewed:** 2026-12-19
 - **Related:** [migration guide](../06-guides/user-guides/migration-guide.md), [runbook](../05-runbooks/runbook.md), `scrapy_extension.settings`
 
+## At a glance
+
+- **Contract:** global controls use the `SCRAPY_` environment prefix
+  (case-insensitive); backend settings use their own prefixes
+  (`SCRAPY_REDIS_`, `SCRAPY_MONGO_`, `SCRAPY_KAFKA_`, `SCRAPY_RABBITMQ_`,
+  `SCRAPY_ELASTICSEARCH_`, `SCRAPY_ROCKETMQ_`, `SCRAPY_PULSAR_`,
+  `SCRAPY_MEMCACHED_`, `SCRAPY_SQS_`, `SCRAPY_DYNAMODB_`). Unknown nested
+  fields and unknown flat/environment names under the selected bundled backend
+  prefix fail fast on the component and connection-manager path.
+- **Scalar grammar:** bundled models share one strict grammar — exact `bool`
+  values programmatically (with documented environment text variants),
+  canonical base-10 numeric text from environment or secret-file sources,
+  finite unsigned decimal floats, exact `BackendType` or registered strings for
+  `backend_type`, and JSON arrays for list values from the environment.
+- **Key limits:** Redis namespaces are 1–128 characters matching
+  `[a-zA-Z0-9._-]+`; Elasticsearch names are capped at 256 UTF-8 bytes;
+  Memcached direct storage keys are limited to 250 bytes; Bloom and Cuckoo
+  allocations are capped at 128 MiB; remote plaintext or HTTP is denied by
+  default; bundled URI/DSN validators reject userinfo and credential-bearing
+  query options.
+- **Error family:** direct explicit-argument construction raises pydantic
+  `ValidationError` for field bounds/enums and some scalar-grammar failures;
+  `ConfigurationError` covers cross-field, capability, unknown-name,
+  boolean/backend-integer scalar-grammar, and malformed environment-scalar
+  failures. Component and connection-manager startup rebuild both families as
+  redacted `ConfigurationError`, and `model_validate*()` share the redacted
+  boundary.
+
 ## Summary
 
 Environment-variable and settings-model lookup for the global controls shared by all components.
@@ -52,7 +80,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER` | `false` | Allow stamped request envelopes to cross project/spider identities. |
 | `SCRAPY_DUPEFILTER_CLEAR_ON_OPEN` | `false` | Clear prior fingerprints when the filter opens. |
 | `SCRAPY_DEDUP_MEMORY_MAXSIZE` | `1000000` | Memory-filter LRU cap (`None` unbounded; otherwise `>= 1`). |
-| `SCRAPY_DEDUP_BLOOM_CAPACITY` / `SCRAPY_DEDUP_CUCKOO_CAPACITY` | `1000000` | Expected item capacity (`>= 1`); Bloom allocation is capped at 128 MiB. |
+| `SCRAPY_DEDUP_BLOOM_CAPACITY` / `SCRAPY_DEDUP_CUCKOO_CAPACITY` | `1000000` | Expected item capacity (`>= 1`); Bloom and Cuckoo allocations are capped at 128 MiB and oversized configurations fail before allocation. |
 | `SCRAPY_DEDUP_BLOOM_ERROR_RATE` / `SCRAPY_DEDUP_CUCKOO_ERROR_RATE` | `0.001` | Target false-positive rate (`0 < rate < 1`); Cuckoo also rejects rates below its 32-byte SHA-256 fingerprint capacity. |
 | `SCRAPY_QUEUE_DELAY_DEFAULT` | `0.0` | Default delay seconds for the `delay` and `time_wheel` strategies (`>= 0`). |
 | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` | `0.0` | Minimum seconds between throttle-strategy pops (`0..3600`). |
@@ -60,7 +88,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_QUEUE_TIME_WHEEL_SIZE` / `SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND` | `60` / `1.0` | Time-wheel slots (`1..100000`) and tick rate (`> 0`). |
 | `SCRAPY_QUEUE_STEAL_TIMEOUT` | `0.05` | Per-peer pop timeout seconds for work stealing (`>= 0`). |
 | `SCRAPY_QUEUE_WORKER_ID` / `SCRAPY_QUEUE_PEER_IDS` | unset / empty | Work-stealing identity (auto UUID with a warning if unset) and comma-separated or list peer IDs (at most 256). |
-| `SCRAPY_QUEUE_RING_BUFFER_CAPACITY` / `SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY` | `1024` / `reject` | Slot count (`>= 1`) and overflow policy (`reject`, `drop_oldest`, `block`; `block` is rejected with the reactor-thread scheduler). |
+| `SCRAPY_QUEUE_RING_BUFFER_CAPACITY` / `SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY` | `1024` / `reject` | Slot count (`>= 1`) and overflow policy (`reject`, `drop_oldest`, `block`). `block` is rejected by `BackendScheduler`; direct pushes on the reactor thread degrade to rejection, while worker threads keep true blocking. |
 | `SCRAPY_QUEUE_NAME_GENERATION` | `v2` | Fan-out physical-name generation (`v2` or migration-only `legacy_v1`). |
 | `SCRAPY_QUEUE_SNAPSHOT_OWNER` | unset (`SCRAPY_QUEUE_WORKER_ID` fallback) | Per-worker snapshot key isolation. |
 | `SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES` / `SCRAPY_QUEUE_SNAPSHOT_CHUNK_BYTES` | `134217728` / `262144` | Logical snapshot cap (128 MiB) and immutable chunk size (256 KiB; bounded between `max(1, ceil(max_bytes/4096))` and `min(max_bytes, 262144)`). |
@@ -73,7 +101,7 @@ These keys are read by the component factories and strategy builders rather than
 
 ### Security rules
 
-Remote plaintext or HTTP endpoints are denied by default. Adapters that allow a trusted-network exception expose an explicit opt-in (`...ALLOW_REMOTE_PLAINTEXT` or `...ALLOW_REMOTE_HTTP`); RabbitMQ rejects remote plaintext outright. Use TLS/authentication in production. Structured secret fields (`password`, keys, tokens) use `SecretStr` and sensitive `ConfigurationError.setting_value` values are redacted; plain URI/DSN fields can contain userinfo and must not be logged (see [SECURITY.md](../../.github/SECURITY.md)).
+Remote plaintext or HTTP endpoints are denied by default. Adapters that allow a trusted-network exception expose an explicit opt-in (`...ALLOW_REMOTE_PLAINTEXT` or `...ALLOW_REMOTE_HTTP`); RabbitMQ rejects remote plaintext outright. Use TLS/authentication in production. Structured secret fields (`password`, keys, tokens) use `SecretStr` and sensitive `ConfigurationError.setting_value` values are redacted. Bundled URI/DSN validators reject userinfo and credential-bearing query options, but caller-owned raw strings can still contain secrets before validation, so never log complete settings, DSNs, or rejected values (see [SECURITY.md](../../.github/SECURITY.md)).
 
 Endpoint authorities reject legacy numeric IPv4 lookalikes before DNS or socket interpretation. This includes shortened forms such as `127.1`, octal `0177.0.0.1`, decimal `2130706433`, hex `0x7f.0.0.1`, and bare `0x` labels such as `0x.1`; use a canonical dotted quad, DNS name, or bracketed IPv6 address. The same endpoint grammar applies to Redis hosts and seeds, Kafka/RocketMQ broker lists, RabbitMQ nodes, Memcached hosts, Pulsar service URLs, and SQS/DynamoDB endpoints. MongoDB `replica_set_members`, `mongos_routers`, and URI authorities share the strict MongoDB seed grammar and reject those numeric lookalikes too.
 
@@ -102,7 +130,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_REDIS_HOST` | `localhost` | Bare DNS name, canonical IPv4, or IPv6 address; legacy numeric IPv4 lookalikes (including bare `0x` labels such as `0x.1`) rejected. |
 | `SCRAPY_REDIS_PORT` | `6379` | Redis server port (`1..65535`). |
 | `SCRAPY_REDIS_DB` | `0` | Database number; Cluster requires `0`; Sentinel/standalone accept `>= 0`. |
-| `SCRAPY_REDIS_NAMESPACE` | `scrapy-extension` | Prefix for every physical queue/set/storage key. |
+| `SCRAPY_REDIS_NAMESPACE` | `scrapy-extension` | Prefix for every physical queue/set/storage key (1–128 characters matching `[a-zA-Z0-9._-]+`). |
 | `SCRAPY_REDIS_PASSWORD` | unset | Data-plane ACL password (`SecretStr`; blank rejected). |
 | `SCRAPY_REDIS_USERNAME` | unset | Data-plane ACL username (blank rejected). |
 | `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT` | `false` | Trusted-network opt-in for remote anonymous plaintext. |
@@ -134,7 +162,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SCRAPY_MONGO_MODE` | `standalone` | `standalone`, `replica_set`, `sharded_cluster`, or `atlas`. |
-| `SCRAPY_MONGO_URI` | `mongodb://localhost:27017` | MongoDB connection URI. |
+| `SCRAPY_MONGO_URI` | `mongodb://localhost:27017` | MongoDB connection URI: exact lowercase `mongodb://`/`mongodb+srv://` scheme, strict seed authorities, valid database path, and no userinfo, fragments, or authentication/TLS query options. |
 | `SCRAPY_MONGO_DATABASE` | `scrapy_extension` | Database name. |
 | `SCRAPY_MONGO_QUEUE_COLLECTION` | `queues` | Queue collection; must be distinct from set/storage collections. |
 | `SCRAPY_MONGO_SET_COLLECTION` | `sets` | Set collection; must be distinct from queue/storage collections. |
@@ -175,9 +203,9 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_KAFKA_SASL_MECHANISM` | unset | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, or `GSSAPI`; `OAUTHBEARER` rejected. |
 | `SCRAPY_KAFKA_SASL_USERNAME` | unset | SASL username (required non-empty for PLAIN/SCRAM). |
 | `SCRAPY_KAFKA_SASL_PASSWORD` | unset | SASL password (`SecretStr`; required non-empty for PLAIN/SCRAM). |
-| `SCRAPY_KAFKA_SSL_CAFILE` | unset | CA bundle path; blank rejected. |
-| `SCRAPY_KAFKA_SSL_CERTFILE` | unset | Client certificate path; blank rejected (must pair with key). |
-| `SCRAPY_KAFKA_SSL_KEYFILE` | unset | Client key path; blank rejected (must pair with certificate). |
+| `SCRAPY_KAFKA_SSL_CAFILE` | unset | CA bundle path; blank rejected; requires `security_protocol` `SSL` or `SASL_SSL`. |
+| `SCRAPY_KAFKA_SSL_CERTFILE` | unset | Client certificate path; blank rejected; must pair with key and require a TLS protocol. |
+| `SCRAPY_KAFKA_SSL_KEYFILE` | unset | Client key path; blank rejected; must pair with certificate and require a TLS protocol. |
 | `SCRAPY_KAFKA_SSL_CHECK_HOSTNAME` | `true` | Verify broker hostname. |
 | `SCRAPY_KAFKA_CONFLUENT_API_KEY` | unset | Confluent Cloud API key (required in Confluent mode). |
 | `SCRAPY_KAFKA_CONFLUENT_API_SECRET` | unset | Confluent Cloud API secret (`SecretStr`; required in Confluent mode). |
@@ -189,7 +217,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_KAFKA_LINGER_MS` | `5` | Batching linger milliseconds. |
 | `SCRAPY_KAFKA_COMPRESSION_TYPE` | unset | `gzip`, `snappy`, `lz4`, or `zstd`. |
 | `SCRAPY_KAFKA_MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION` | `5` | Maximum in-flight requests per connection. |
-| `SCRAPY_KAFKA_GROUP_ID` | `scrapy-extension` | Consumer group ID (non-blank). |
+| `SCRAPY_KAFKA_GROUP_ID` | `scrapy-extension` | Consumer group ID (non-empty, printable, and without whitespace). |
 | `SCRAPY_KAFKA_AUTO_OFFSET_RESET` | `earliest` | `earliest`, `latest`, or `none`. |
 | `SCRAPY_KAFKA_ENABLE_AUTO_COMMIT` | `false` | Must remain false; queue acknowledgements are manual. |
 | `SCRAPY_KAFKA_AUTO_COMMIT_INTERVAL_MS` | `5000` | Auto-commit interval setting (auto-commit remains disabled). |
@@ -200,21 +228,21 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_KAFKA_REPLICATION_FACTOR` | `1` | Topic replication factor. |
 | `SCRAPY_KAFKA_NUM_PARTITIONS` | `10` | Topic partition count; must equal `max_priority_partitions`. |
 | `SCRAPY_KAFKA_RETENTION_MS` | `604800000` | Topic retention milliseconds (applied only on create). |
-| `SCRAPY_KAFKA_MIN_INSYNC_REPLICAS` | `1` | Minimum in-sync replicas for topic creation/verification. |
+| `SCRAPY_KAFKA_MIN_INSYNC_REPLICAS` | `1` | Minimum in-sync replicas for topic creation/verification; cannot exceed `replication_factor`. |
 
 #### RabbitMQ (`SCRAPY_RABBITMQ_`)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SCRAPY_RABBITMQ_MODE` | `standalone` | `standalone`, `cluster`, or `mirrored_queues`. |
-| `SCRAPY_RABBITMQ_URL` | unset | Credential-free AMQP URL shortcut; explicit host/port fields take precedence. |
+| `SCRAPY_RABBITMQ_MODE` | `standalone` | `standalone`, `cluster` (requires non-empty `cluster_nodes`), or `mirrored_queues` (requires `ha_mode`, optional `cluster_nodes`); `standalone` rejects non-empty `cluster_nodes`. |
+| `SCRAPY_RABBITMQ_URL` | unset | Credential-free AMQP URL shortcut; explicit host/port fields take precedence. No userinfo, query, or fragment; empty ports and trailing delimiters are rejected, and `amqps://` cannot be downgraded by `ssl_enabled=False`. |
 | `SCRAPY_RABBITMQ_HOST` | `localhost` | Server hostname. |
 | `SCRAPY_RABBITMQ_PORT` | `5672` | Server port (`1..65535`). |
 | `SCRAPY_RABBITMQ_USERNAME` | required (no default) | Required username; no guest fallback. |
 | `SCRAPY_RABBITMQ_PASSWORD` | required (no default) | Required password (`SecretStr`); blank rejected. |
 | `SCRAPY_RABBITMQ_VIRTUAL_HOST` | `/` | Virtual host (non-empty, no whitespace/control characters). |
 | `SCRAPY_RABBITMQ_CLUSTER_NODES` | `[]` | Cluster node host:port entries. |
-| `SCRAPY_RABBITMQ_HA_MODE` | unset | HA mode text, conventionally `all`, `exactly`, or `nodes`; setting it warns that HA policy is not applied via AMQP (values are not policy-validated). |
+| `SCRAPY_RABBITMQ_HA_MODE` | unset | Required in `mirrored_queues` mode; conventionally `all`, `exactly`, or `nodes` (values are not policy-validated). At connect, a configured value logs a warning that HA policy is not applied via AMQP. |
 | `SCRAPY_RABBITMQ_HA_PARAMS` | unset | HA parameters (replica count or node names; not applied via AMQP). |
 | `SCRAPY_RABBITMQ_HA_SYNC_MODE` | `automatic` | Sync-mode text, conventionally `automatic` or `manual` (not applied via AMQP). |
 | `SCRAPY_RABBITMQ_SSL_ENABLED` | `false` | Enable TLS. |
@@ -238,28 +266,28 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SCRAPY_ELASTICSEARCH_MODE` | `standalone` | `standalone` or `cloud`. |
-| `SCRAPY_ELASTICSEARCH_HOSTS` | `["http://localhost:9200"]` | Standalone host URL list; empty list rejected. |
+| `SCRAPY_ELASTICSEARCH_MODE` | `standalone` | `standalone` or `cloud`; cloud requires a non-blank `cloud_id` plus `api_key` or basic auth. |
+| `SCRAPY_ELASTICSEARCH_HOSTS` | `["http://localhost:9200"]` | Standalone host URL list; empty list rejected. Entries must be `http://` or `https://` with a valid authority (any explicit port nonzero), an ASCII host without backslash, and no userinfo, query, or fragment. |
 | `SCRAPY_ELASTICSEARCH_CLOUD_ID` | unset | Elastic Cloud identifier; non-blank required in cloud mode. |
-| `SCRAPY_ELASTICSEARCH_API_KEY` | unset | API key (`SecretStr`; blank rejected). |
-| `SCRAPY_ELASTICSEARCH_USERNAME` | unset | Basic auth username (blank rejected). |
-| `SCRAPY_ELASTICSEARCH_PASSWORD` | unset | Basic auth password (`SecretStr`; blank rejected). |
+| `SCRAPY_ELASTICSEARCH_API_KEY` | unset | API key (`SecretStr`; blank rejected; mutually exclusive with basic auth). |
+| `SCRAPY_ELASTICSEARCH_USERNAME` | unset | Basic auth username (blank rejected; requires password). |
+| `SCRAPY_ELASTICSEARCH_PASSWORD` | unset | Basic auth password (`SecretStr`; blank rejected; requires username). |
 | `SCRAPY_ELASTICSEARCH_ALLOW_REMOTE_PLAINTEXT` | `false` | Trusted-network opt-in for remote anonymous `http://`. |
-| `SCRAPY_ELASTICSEARCH_VERIFY_CERTS` | `true` | Verify TLS certificates. |
-| `SCRAPY_ELASTICSEARCH_CA_CERTS` | unset | CA bundle path; blank/whitespace rejected; requires `https://` standalone hosts. |
+| `SCRAPY_ELASTICSEARCH_VERIFY_CERTS` | `true` | Verify TLS certificates; must remain true for cloud, remote TLS, or authenticated connections and whenever `ca_certs` is set. |
+| `SCRAPY_ELASTICSEARCH_CA_CERTS` | unset | CA bundle path; blank/whitespace rejected; requires `https://` standalone hosts and `verify_certs=True`. |
 | `SCRAPY_ELASTICSEARCH_REQUEST_TIMEOUT` | `30.0` | Request timeout seconds (`0..86400`). |
 | `SCRAPY_ELASTICSEARCH_MAX_RETRIES` | `3` | Safe-read/control retry attempts. |
 | `SCRAPY_ELASTICSEARCH_RETRY_ON_TIMEOUT` | `true` | Safe-read/control retry on timeout. |
-| `SCRAPY_ELASTICSEARCH_QUEUE_INDEX` | `scrapy_queue` | Queue index name. |
-| `SCRAPY_ELASTICSEARCH_SET_INDEX` | `scrapy_set` | Set index name. |
-| `SCRAPY_ELASTICSEARCH_STORAGE_INDEX` | `scrapy_storage` | Storage index name. |
+| `SCRAPY_ELASTICSEARCH_QUEUE_INDEX` | `scrapy_queue` | Queue index name; lowercase start, 1–255 ASCII characters, distinct from the set/storage indices. |
+| `SCRAPY_ELASTICSEARCH_SET_INDEX` | `scrapy_set` | Set index name; lowercase start, 1–255 ASCII characters, distinct from the queue/storage indices. |
+| `SCRAPY_ELASTICSEARCH_STORAGE_INDEX` | `scrapy_storage` | Storage index name; lowercase start, 1–255 ASCII characters, distinct from the queue/set indices. |
 
 #### RocketMQ (`SCRAPY_ROCKETMQ_`)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SCRAPY_ROCKETMQ_MODE` | `standalone` | `standalone`, `cluster`, or `cloud`. |
-| `SCRAPY_ROCKETMQ_NAMESRV_ADDRESS` | `localhost:8081` | gRPC proxy endpoint(s) (port 8081, not the legacy NameServer port). |
+| `SCRAPY_ROCKETMQ_NAMESRV_ADDRESS` | `localhost:8081` | Semicolon-separated gRPC proxy endpoint(s) (port 8081, not the legacy NameServer port). |
 | `SCRAPY_ROCKETMQ_ACCESS_KEY` | unset | Access key (must pair with secret; requires TLS). |
 | `SCRAPY_ROCKETMQ_SECRET_KEY` | unset | Secret key (`SecretStr`; must pair with access key; requires TLS). |
 | `SCRAPY_ROCKETMQ_TLS_ENABLED` | `false` | Enable TLS; mandatory for cloud and authenticated connections. |
@@ -298,13 +326,16 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_MEMCACHED_SOCKET_TIMEOUT` | `30.0` | Socket operation timeout seconds (`> 0`, finite, capped at 86400). |
 | `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL` | `false` | Permit `clear_storage(None)` server-wide `flush_all` on a dedicated instance. |
 
+Direct Memcached storage keys (and clear prefixes) are limited to 250 bytes
+(the server-side ceiling) and rejected before I/O when longer.
+
 #### SQS (`SCRAPY_SQS_`)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SCRAPY_SQS_MODE` | `standalone` | `standalone` (LocalStack) or `cloud` (AWS). |
 | `SCRAPY_SQS_REGION_NAME` | `us-east-1` | AWS region (structural multi-label check). |
-| `SCRAPY_SQS_ENDPOINT_URL` | unset; standalone uses `http://localhost:4566` | Custom endpoint; cloud leaves unset for AWS. |
+| `SCRAPY_SQS_ENDPOINT_URL` | unset; standalone uses `http://localhost:4566` | Custom HTTP(S) endpoint with a nonzero port and no control/Unicode characters; cloud leaves unset for AWS. |
 | `SCRAPY_SQS_ALLOW_REMOTE_HTTP` | `false` | Trusted-network opt-in for remote standalone HTTP without credentials. |
 | `SCRAPY_SQS_AWS_ACCESS_KEY_ID` | unset | AWS access key ID (`SecretStr`; must pair with secret). |
 | `SCRAPY_SQS_AWS_SECRET_ACCESS_KEY` | unset | AWS secret access key (`SecretStr`; must pair with key ID). |
@@ -319,7 +350,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_DYNAMODB_MODE` | `standalone` | `standalone` (LocalStack) or `cloud` (AWS). |
 | `SCRAPY_DYNAMODB_TABLE_NAME` | `scrapy-extension` | Table name (3-255 letters, digits, dots, hyphens, underscores). |
 | `SCRAPY_DYNAMODB_REGION_NAME` | `us-east-1` | AWS region (structural multi-label check). |
-| `SCRAPY_DYNAMODB_ENDPOINT_URL` | unset; standalone uses `http://localhost:4566` | Custom endpoint; cloud leaves unset for AWS. |
+| `SCRAPY_DYNAMODB_ENDPOINT_URL` | unset; standalone uses `http://localhost:4566` | Custom HTTP(S) endpoint with a nonzero port and no control/Unicode characters; cloud leaves unset for AWS. |
 | `SCRAPY_DYNAMODB_ALLOW_REMOTE_HTTP` | `false` | Trusted-network opt-in for remote standalone HTTP without credentials. |
 | `SCRAPY_DYNAMODB_AWS_ACCESS_KEY_ID` | unset | AWS access key ID (`SecretStr`; must pair with secret). |
 | `SCRAPY_DYNAMODB_AWS_SECRET_ACCESS_KEY` | unset | AWS secret access key (`SecretStr`; must pair with key ID). |

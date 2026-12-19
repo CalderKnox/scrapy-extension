@@ -1,5 +1,31 @@
 # Public Package Surface
 
+## At a glance
+
+- **Guarantee:** `import scrapy_extension` requires **no** optional backend
+  dependency; eager names cover interfaces, components, connection management,
+  configuration, dedup filters and strategies, monitoring, and the exception
+  hierarchy. The ten backends load lazily and raise `ImportError` with the
+  `pip install scrapy-extension[<extra>]` hint when their extra is missing.
+- **Registry limits:** descriptors store dotted class/settings paths as strings
+  and importing the registry loads no backend module; entry-point names must
+  match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations
+  are skipped or rejected without blocking bundled backends.
+- **Connection management:** `ConnectionManager(backend_type, settings=None)` is
+  a shared pool keyed by `backend_type:settings_digest`; a capability mismatch
+  fails fast with `NotImplementedError`. `resolve_backend_config()` chooses the
+  backend from Scrapy per-component, Scrapy global, environment per-component,
+  environment global, then `redis`.
+- **Error family:** every backend-path exception derives from `BackendError`
+  (`FilterFull` derives from `RuntimeError` and is not a `BackendError`).
+  `*OutcomeIndeterminateError` subclasses mark mutations that may have
+  committed; `ConfigurationError` carries redacted `.setting_name` and
+  `.setting_value`; sensitive context attributes are redacted before the
+  exception is built.
+- **Compatibility limit:** the eager and lazy tables below are the supported
+  import surface; private (`_`-prefixed) modules, registry internals, and
+  concrete SDK clients are not compatibility promises.
+
 What `import scrapy_extension` guarantees. Public surface is determined by the
 owning namespace — names in a package's or subpackage's `__all__`, plus fully
 qualified symbols explicitly listed in
@@ -78,7 +104,7 @@ entry-point discovery for third-party backends:
   capability also returns `False` without invoking subclass methods.
 
 Descriptor validation is intentionally strict: entry-point names must match
-`^[a-z][a-z0-9_]*$`; the registration callable must return a
+`^[a-z][a-z0-9_]*\Z`; the registration callable must return a
 `BackendDescriptor`; class/settings paths must be non-empty dotted strings; and
 `capabilities` must be a (possibly empty) subset of `queue`, `set`, and `storage`. Invalid or
 broken third-party registrations are skipped with a diagnostic so a bad plugin
@@ -86,7 +112,7 @@ cannot prevent bundled backends from loading. `get_registry()` returns a copy,
 so mutating its result does not alter the memoized registry.
 
 Entry-point registration (group `scrapy_extension.backends`, name pattern
-`^[a-z][a-z0-9_]*$`) is **Experimental**; the authoring contract is
+`^[a-z][a-z0-9_]*\Z`) is **Experimental**; the authoring contract is
 [Backend Plugins](../06-guides/developer-guides/backend-plugins.md).
 
 ## Connection management
@@ -131,7 +157,10 @@ BackendError
 ```
 
 - Context attributes are redacted before the exception is built; sensitive
-  values never survive on the exception object.
+  values never survive on the exception object. The redaction registry covers
+  password, secret, token, credential, API-key, access/secret-key, pass/pwd,
+  header/cookie, and URI/URL name fragments, with small context-specific
+  exemptions.
 - `*OutcomeIndeterminateError` subclasses mean a mutation *may* have committed
   before its response was lost — callers must reconcile, not retry blindly.
 - `ConfigurationError.setting_value` is automatically redacted to
@@ -154,6 +183,9 @@ BackendError
   redacted diagnostics. `model_validate()`, `model_validate_json()`, and
   `model_validate_strings()` share this redacted error boundary; rejected input
   and raw JSON documents do not survive on the error object or package frames.
+  `model_validate(..., from_attributes=True)` enforces the programmatic
+  exact-scalar grammar and redacts attribute-access failures, while mapping
+  input keeps the mapping grammar.
 - Terminal backend operation boundaries scrub driver/input text and the
   original exception chain (`__cause__`/`__context__` are unset); use protected
   telemetry when provider diagnostics are required.

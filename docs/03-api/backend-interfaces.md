@@ -1,5 +1,32 @@
 # Backend Interface Contracts
 
+## At a glance
+
+- **Contract:** four **Stable** abstract base classes in
+  `scrapy_extension.backends.base`, re-exported from the package root —
+  `Backend` lifecycle, `QueueBackend`, `SetBackend`, and `StorageBackend`.
+  Queue and set payloads are already serialized `bytes`; genuine misses return
+  the documented `None`/`False` sentinel; SDK or transport failures raise typed
+  backend errors.
+- **Key limits:** logical queue, set, storage, and clear-prefix names must be
+  exact built-in strings within each backend's grammar, anchored at the
+  absolute end of the string (a trailing newline is rejected). Elasticsearch
+  caps logical names at 256 UTF-8 bytes; Memcached caps direct storage keys at
+  the server-side 250-byte ceiling before I/O.
+- **Acks:** atomic-pop backends (Redis, MongoDB, ElasticSearch) need no
+  acknowledgement token; deferred-ack backends (Kafka, RabbitMQ, RocketMQ,
+  Pulsar, SQS) return per-message tokens. The scheduler rejects an unsafe
+  `requires_ack`/`supports_concurrent_ack` combination under
+  `CONCURRENT_REQUESTS > 1` unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` opts
+  out.
+- **Error family:** lifecycle and transport failures raise
+  `BackendConnectionError`, `QueueError`, `StorageError`, and the
+  `*OutcomeIndeterminateError` subclasses; configuring a backend for an
+  unsupported capability fails at config time with `ConfigurationError`.
+- **Maintenance listing:** `list_storage_keys()` is an optional capability
+  whose default raises `NotImplementedError`; only a third-party storage
+  backend with bounded listing can support snapshot GC.
+
 The four abstract base classes that every backend — bundled or third-party —
 implements. They live in `scrapy_extension.backends.base` and are re-exported
 from the package root. All four are **Stable** (tiering in
@@ -41,7 +68,7 @@ Every backend inherits `Backend` and implements all of:
 
 | Member | Signature | Contract |
 | ------ | --------- | -------- |
-| `push` *(abstract)* | `(queue_name: str, item: bytes, priority: float = 0.0) -> None` | Enqueue serialized bytes; higher priority = more urgent. Raises `QueueError` on failure. Bundled implementations accept the public `item=` keyword; Redis, MongoDB, and ElasticSearch validate `priority` as a finite non-boolean number before I/O, raising `ValueError` for invalid values. |
+| `push` *(abstract)* | `(queue_name: str, item: bytes, priority: float = 0.0) -> None` | Enqueue serialized bytes; higher priority = more urgent. Raises `QueueError` on failure. Bundled implementations accept the public `item=` keyword; Redis, MongoDB, and ElasticSearch validate `priority` as a finite non-boolean number before I/O, raising `ValueError` for invalid values. The higher-level `BackendQueue` also validates the serialized request fields with the pop-side wire contract before any queue mutation. |
 | `pop` *(abstract)* | `(queue_name: str, timeout: float = 0.0) -> bytes \| None` | Dequeue one item; `timeout` is seconds to wait, `0` = non-blocking. Non-finite, negative, boolean, or overflowing timeouts raise `ValueError` with fixed text before I/O. Large finite timeouts are sliced across platform condition waits by the bundled Pulsar and RocketMQ receive pumps. `None` when the queue is empty. Raises `QueueError` on failure. |
 | `queue_len` *(abstract)* | `(queue_name: str) -> int` | Number of items in the queue. Pulsar and RocketMQ raise `NotImplementedError` instead of reporting a false zero depth. |
 | `clear_queue` *(abstract)* | `(queue_name: str) -> None` | Remove all items from the queue. Kafka, Pulsar, and RocketMQ raise `QueueError` because their bundled clients expose no safe broker-side purge. RabbitMQ refuses while the target queue has local unsettled deliveries, SQS enforces its 60-second post-purge window and refuses reactor-thread calls, and Elasticsearch reports ambiguous transport/response loss as `QueueOutcomeIndeterminateError`. |
@@ -60,9 +87,11 @@ token returned by `pop_with_ack()`; wire payloads cannot smuggle or settle an
 ack token.
 
 Logical queue, set, storage, and clear-prefix names must be exact built-in
-strings within each backend's grammar. Elasticsearch additionally caps every
+strings within each backend's grammar, anchored at the absolute end of the
+string (a trailing newline is rejected). Elasticsearch additionally caps every
 logical name at 256 UTF-8 bytes before I/O; oversized names raise a static
-`ValueError`.
+`ValueError`. Memcached caps direct storage keys at the server-side 250-byte
+ceiling before I/O.
 
 ### Ack capability contract
 
@@ -112,7 +141,7 @@ MongoDB set-add encoding failures from the BSON layer (including
 | `exists` | `(key: str) -> bool` | `True` if the key exists. |
 | `ttl` | `(key: str) -> int \| None` | Remaining time-to-live (see below). |
 | `clear_storage` | `(prefix: str \| None = None) -> None` | Clear all data, optionally scoped to a prefix. |
-| `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. |
+| `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. No bundled backend currently implements it; only a third-party storage backend that provides bounded listing can support snapshot GC. |
 
 Storage failures raise `StorageError` — never a silent sentinel; see the error
 hierarchy in [Package Surface](package-surface.md). Queue, set, and storage

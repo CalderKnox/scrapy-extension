@@ -1,5 +1,24 @@
 # JSON Codec Wire Contract
 
+## At a glance
+
+- **Contract:** `serialize()` produces UTF-8 JSON bytes and `deserialize()`
+  reconstructs the value tree in a single pass. `Serializer` and
+  `JSONSerializer` are **Stable**, and `BackendQueue` and `BackendPipeline`
+  serialize with a `JSONSerializer` by default.
+- **Round-trip limits:** native JSON scalars round-trip unchanged; `bytes`
+  (`bytearray`), `datetime`, `date`, `Decimal`, `uuid.UUID`, `set`/`frozenset`,
+  `Enum`, and `pathlib.Path` map through the documented wire forms. A `UUID`
+  is encoded as a canonical hyphenated UUID string; `Decimal`, `set`, and
+  `UUID` decode as `str`, `list`, and `str` rather than the original type.
+- **Error family:** duplicate JSON member names and non-finite numbers raise
+  `ValueError`; unsupported types and `SecretStr`/`SecretBytes` values or keys
+  raise terminal `TypeError`; queue-path serialization failures surface as
+  `SerializationError` whose `data` is `None` with fixed text.
+- **Security boundary:** secrets never reach the wire; corrupt markers fall
+  through to plain dictionaries rather than dropping a pop, and rejection
+  diagnostics use fixed text.
+
 How request payloads become bytes for queue push and storage write, and how
 those bytes decode back. Implemented in
 `scrapy_extension.backends._json_codec` (extracted from `backends.base`, which

@@ -5,6 +5,22 @@
 - **Last reviewed:** 2026-12-19
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
+## At a glance
+
+- **Coverage:** ten bundled backends across three capability families — Redis,
+  MongoDB, and ElasticSearch implement queue, set, and storage; Kafka,
+  RabbitMQ, RocketMQ, Pulsar, and SQS are queue-only; Memcached and DynamoDB
+  are storage-only.
+- **Delivery:** Redis, MongoDB, and ElasticSearch use atomic pop; the five
+  message queues use deferred acknowledgement with per-message tokens and all
+  declared concurrent-ack support.
+- **Modes:** each backend supports the deployment modes in the table below
+  (`standalone`, `cluster`, `sentinel`, `cloud`, and backend-specific modes).
+- **Limits and errors:** queue-only backends cannot be selected for set or
+  storage components; a mismatched capability fails at config time with
+  `ConfigurationError`; `clear_queue()` bounds and deferred-ack limitations are
+  described below.
+
 ## Summary
 
 Lookup table for the ten bundled backend implementations and the capabilities they expose.

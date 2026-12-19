@@ -4,6 +4,23 @@
 - **Status:** Accepted
 - **Supersedes:** None
 
+## At a glance
+
+- **Decision:** one unified backend contract — four abstract base classes
+  (`Backend`, `QueueBackend`, `SetBackend`, `StorageBackend`) — advertised
+  through lazy, dotted-path `BackendDescriptor` registry entries, with
+  `ConnectionManager` pooling connections per `backend_type:settings_digest`.
+- **Bundled coverage:** ten backends; Redis, MongoDB, and ElasticSearch
+  implement all three capability interfaces, five message queues implement
+  queue only, and Memcached and DynamoDB implement storage only.
+- **Limits:** missing capabilities are rejected during component setup at
+  config time (`ConfigurationError`), not at first operation; key/queue/topic
+  names are validated as whole strings anchored at the absolute end; queue
+  durability is only claimed when proven by an operation-bound receipt.
+- **Error family:** backend-path failures surface as typed `BackendError`
+  subclasses, while configuration and capability validation failures raise
+  `ConfigurationError`.
+
 ## Context
 
 We need to build a Scrapy extension providing distributed crawling capabilities that can work with multiple backend technologies. The original `scrapy-redis` only supported Redis, but users have diverse infrastructure requirements:
@@ -119,6 +136,6 @@ class Backend:
 
 **Key Name Validation:**
 
-- Redis: `^[a-zA-Z0-9._:-]+$`
-- Kafka topics: `^[a-zA-Z0-9._-]+$`
+- Redis: `^[a-zA-Z0-9._:-]+\Z`
+- Kafka topics: `^[a-zA-Z0-9._-]+\Z`
 - Prevents injection attacks on key/queue/topic names

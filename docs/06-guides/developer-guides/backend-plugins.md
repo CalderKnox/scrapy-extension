@@ -10,6 +10,31 @@ via `SCRAPY_BACKEND_TYPE` exactly like a bundled one.
 
 This document is the authoring contract for 3rd-party plugin authors. `BackendDescriptor` entry-point registration is currently **Experimental** (see [`STABILITY.md`](../../../.github/STABILITY.md)): usable, tested, and intended for plugin authors, but still allowed to evolve in a minor `0.x` release until a third-party ecosystem validates the surface. The guide covers the entry-point shape, the descriptor dataclass, the lazy-import rule, bundled-wins precedence, and a worked end-to-end example.
 
+## Decision at a glance
+
+**What to do first:** ship the smallest contract-compliant plugin, then run the
+smoke tests before publishing.
+
+1. Implement a backend class against `QueueBackend`, `SetBackend`, and/or
+   `StorageBackend`, plus a settings model constructible from the
+   `SCRAPY_BACKEND_SETTINGS` dict.
+2. Write a zero-argument registration callable that returns a
+   `BackendDescriptor` with dotted-path class strings; import only
+   `BackendDescriptor` from `scrapy_extension.backends.registry`.
+3. Declare one `[project.entry-points."scrapy_extension.backends"]` line using
+   a lowercase `^[a-z][a-z0-9_]*\Z` name.
+4. Install the distribution, select the backend with `SCRAPY_BACKEND_TYPE` (or
+   a per-component type), then run the
+   [compatibility smoke tests](#compatibility-smoke-tests).
+
+| Decision | Rule |
+|---|---|
+| Queue delivery model | Atomic pop keeps `requires_ack=False`; deferred acknowledgement follows the [fail-closed token contract](#deferred-acknowledgement-migration-fail-closed) |
+| Entry-point collision | A bundled backend wins with a warning; duplicate third-party names are both rejected |
+| Registration failure or malformed descriptor | The plugin is skipped with a warning and the bundled registry still builds ([graceful skip](#graceful-skip-on-failure)) |
+| Push durability | Third-party pushes are volatile; use a bundled backend for crash-durable source handoff ([Queue push durability](#queue-push-durability)) |
+| Missing capability | Selecting a backend for an undeclared capability raises `ConfigurationError` listing capable bundled backends ([Selecting it](#selecting-it)) |
+
 ## How Registration Works
 
 At first use, the framework builds an in-memory registry of `BackendDescriptor`
@@ -43,8 +68,8 @@ mybackend = "mybackend_plugin.registration:register_mybackend"
 
 - **Group**: `scrapy_extension.backends` (fixed).
 - **Name**: the backend-type string — this is what users pass as
-  `SCRAPY_BACKEND_TYPE`. Must match `^[a-z][a-z0-9_]*$` (lowercase ASCII, starts
-  with a letter, underscores allowed). Example: `"mybackend"`.
+  `SCRAPY_BACKEND_TYPE`. Must match `^[a-z][a-z0-9_]*\Z` (lowercase ASCII,
+  starts with a letter, underscores allowed). Example: `"mybackend"`.
 - **Value**: dotted path to a **registration callable** (no args). The callable
   returns a `BackendDescriptor` (see below).
 
@@ -80,7 +105,7 @@ class BackendDescriptor:
 > backend module.
 
 Why: the backend module imports its optional third-party dependency
-(`redis`, `pymongo`, `kafka-python`, your own driver, …). The framework builds the
+(`redis`, `pymongo`, `kafka-python-ng`, your own driver, …). The framework builds the
 registry on first use of **any** backend — including from the core package, which
 is expected to work with **no** backend deps installed. If your callable imports
 the backend module at registration time, you would eager-import your driver for
@@ -487,7 +512,7 @@ Also verify the lazy-import rule manually: importing `scrapy_extension.backends.
 ## Checklist for Plugin Authors
 
 - [ ] Entry-point group is exactly `scrapy_extension.backends`.
-- [ ] Entry-point name matches `^[a-z][a-z0-9_]*$` and equals `backend_type`.
+- [ ] Entry-point name matches `^[a-z][a-z0-9_]*\Z` and equals `backend_type`.
 - [ ] Registration callable returns a `BackendDescriptor` (paths only).
 - [ ] `backend_cls_path` and `settings_cls_path` contain at least one dot and
       only valid Python identifier parts.

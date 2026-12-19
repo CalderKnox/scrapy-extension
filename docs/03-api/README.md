@@ -3,7 +3,7 @@
 Contracts for the system's interfaces: the backend ABCs third-party backends
 implement, the queue/storage payload wire format, and the public import
 surface. Signatures and semantics here are verified against
-`src/scrapy_extension/`.
+`src/scrapy_extension/`; use the contents table to pick the contract you need.
 
 ## Contents
 
