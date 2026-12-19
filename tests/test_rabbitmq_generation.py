@@ -25,6 +25,24 @@ def _handles(name: str) -> tuple[MagicMock, MagicMock]:
     return connection, channel
 
 
+def test_connect_propagates_generation_drain_control_error(mocker) -> None:
+    """A control exception returned by drain must re-raise before new connects."""
+    backend = _backend()
+    control_error = KeyboardInterrupt("drain interrupted")
+    mocker.patch.object(
+        backend._generation_gate,
+        "drain",
+        return_value=control_error,
+    )
+    connect_standalone = mocker.patch.object(backend, "_connect_standalone")
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        backend.connect()
+
+    assert raised.value is control_error
+    connect_standalone.assert_not_called()
+
+
 def test_live_connect_is_idempotent_and_keeps_token_settleable(mocker) -> None:
     backend = _backend()
     connection_a, channel_a = _handles("a")

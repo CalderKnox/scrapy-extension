@@ -765,10 +765,12 @@ class RabbitMQBackend(Backend, QueueBackend):
                 # Retire an unhealthy generation before creating a replacement. This
                 # lets the broker recover its unacknowledged deliveries before another
                 # consumer generation becomes visible.
-                self._generation_gate.drain(
+                control_error = self._generation_gate.drain(
                     retired_generation,
                     lambda: self._close_handles(old_channel, old_connection),
                 )
+                if control_error is not None:
+                    raise control_error
             with self._delivery_lock:
                 if request_epoch != self._lifecycle_epoch:
                     return
