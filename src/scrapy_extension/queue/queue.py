@@ -81,6 +81,10 @@ class _EnvelopeIdentityMismatch(QueueError):
     """A valid request envelope belongs to another project/spider."""
 
 
+class _EnvelopeIdentityUnavailable(QueueError):
+    """The queue cannot read its own spider identity for envelope routing."""
+
+
 _STRATEGY_CLEANUP_NOT_STARTED = "not-started"
 _STRATEGY_CLEANUP_STARTED = "started"
 _STRATEGY_CLEANUP_SUCCEEDED = "succeeded"
@@ -152,9 +156,26 @@ class _CloseOwnerToken:
         return False
 
 
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+
+
+def _safe_class_name(cls: object) -> str:
+    """Return a class name without dispatching hostile metaclass hooks."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(cls, type(cls))
+    except BaseException:
+        return "object"
+    return name if type(name) is str else "object"
+
+
+def _safe_type_name(value: object) -> str:
+    """Return the type name of ``value`` without hostile metaclass dispatch."""
+    return _safe_class_name(type(value))
+
+
 def _invalid_routing_value_description(value: object) -> str:
     """Describe invalid input without invoking an arbitrary or unbounded ``repr``."""
-    return f"<{type(value).__name__}>"
+    return f"<{_safe_type_name(value)}>"
 
 
 class BackendQueue:
@@ -322,7 +343,9 @@ class BackendQueue:
         # In-process strategies own one logical queue's state. Bind before
         # restore so a shared strategy cannot load one snapshot key and later
         # deliver those items through a different BackendQueue.
-        self._strategy.bind(queue_name)
+        bind_strategy = getattr(self._strategy, "bind", None)
+        if callable(bind_strategy):
+            bind_strategy(queue_name)
         # One BackendQueue instance represents one lifecycle generation. Closing
         # permanently stops admission on this instance; a scheduler reopen builds a
         # fresh BackendQueue around the reopened strategy.
@@ -381,6 +404,11 @@ class BackendQueue:
         # matching the existing single-thread-per-worker Scrapy engine model; the
         # scheduler drives pop serially per worker.
         # ``_pop_rate_window_s`` is set from the constructor kwarg (R14-C thread).
+        # Pop monitoring runs after the operation lease is released, so
+        # concurrent pop callers can execute it simultaneously. Serialize the
+        # rolling-window deque, cadence counter, and rate snapshot with a
+        # dedicated lock (never held across a monitor callback).
+        self._pop_rate_lock = threading.Lock()
         self._pop_timestamps: deque[float] = deque()
         # U2 pop-rate sampling counter — independent of ``_depth_probe_counter``
         # (which resets on every real probe, so it can't be reused to gate the
@@ -392,7 +420,9 @@ class BackendQueue:
         # heap) from a prior-shutdown snapshot. Best-effort — storage-incapable
         # backends and missing snapshots are silent no-ops; failures log + start
         # clean rather than crash startup.
-        self._strategy.open()
+        open_strategy = getattr(self._strategy, "open", None)
+        if callable(open_strategy):
+            open_strategy()
         self._restore_snapshot()
 
     @property
@@ -549,7 +579,12 @@ class BackendQueue:
         Raises:
             SerializationError: If the request cannot be serialized.
         """
-        self._push_with_durability(request, priority)
+        try:
+            self._push_with_durability(request, priority)
+        except BaseException:
+            request = None  # type: ignore[assignment]
+            priority = 0.0
+            raise
 
     # Preserve the stable public hook identity so scheduler dispatch cannot
     # bypass a direct class-level monkeypatch of ``BackendQueue.push``.
@@ -582,9 +617,13 @@ class BackendQueue:
             self._operation_context.push_commits = contexts
         if not contexts:
             self._operation_context.post_commit_push = False
-        contexts.append(False)
+        context_depth = len(contexts)
         post_commit_interruption = False
         try:
+            # Append inside the protected region and reconcile by depth so a
+            # control-flow interruption during publication cannot strand a stale
+            # context entry for the next operation on this thread.
+            contexts.append(False)
             self._begin_operation("push")
             try:
                 result = self._push(request, priority)
@@ -593,7 +632,7 @@ class BackendQueue:
             self._emit_push_monitor(priority)
             return result
         except BaseException as error:
-            if contexts[-1]:
+            if len(contexts) > context_depth and contexts[-1]:
                 post_commit_interruption = True
                 if _preserve_post_commit_marker:
                     self._operation_context.post_commit_push = True
@@ -605,9 +644,13 @@ class BackendQueue:
                 error, SerializationError
             ):
                 self._notify_operation_error("push", error)
+            request = None  # type: ignore[assignment]
+            priority = 0.0
+            result = False
             raise
         finally:
-            contexts.pop()
+            if len(contexts) > context_depth:
+                contexts.pop()
             if not contexts and not (
                 _preserve_post_commit_marker and post_commit_interruption
             ):
@@ -615,216 +658,235 @@ class BackendQueue:
 
     def _push(self, request: Request, priority: float) -> bool:
         """Execute an admitted push operation."""
-        replacement_ack_token = request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
-        raw_delay = request.meta.get("delay", 0.0)
         try:
-            delay_type_valid = not isinstance(raw_delay, bool) and isinstance(
-                raw_delay, (int, float)
-            )
-        except Exception:
-            delay_type_valid = False
-        if not delay_type_valid:
-            error = QueueError(
-                "Invalid queue delay "
-                f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise error
-        delay = 0.0
-        delay_error: Exception | None = None
-        try:
-            delay = float(raw_delay or 0.0)
-        except Exception as caught_error:
-            # Finish this exception suite before acknowledging/logging the rejected
-            # replacement. Either hook can be application-provided and must not
-            # observe the conversion failure through ``sys.exc_info()``. Catch the
-            # full Exception range because a numeric subclass hook (__float__,
-            # __bool__) may raise anything, not only builtin conversion errors.
-            delay_error = caught_error
-        if delay_error is not None:
-            error = QueueError(
-                "Invalid queue delay "
-                f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            del delay_error
-            raise error from None
-        if not math.isfinite(delay) or delay < 0:
-            error = QueueError(
-                "Invalid queue delay "
-                f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise error
-        try:
-            valid_priority = (
-                not isinstance(priority, bool)
-                and isinstance(priority, (int, float))
-                and math.isfinite(priority)
-            )
-        except Exception:
-            # User-defined numeric subclasses may raise arbitrary exceptions from
-            # float conversion inside math.isfinite; classify them as invalid.
-            valid_priority = False
-        if not valid_priority:
-            error = QueueError(
-                "Invalid queue priority "
-                f"{_invalid_routing_value_description(priority)}: expected a finite number",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise error
-        raw_source = request.meta.get("source", "default")
-        source = ""
-        source_error: Exception | None = None
-        try:
-            source = str(raw_source or "default")
-        except Exception as caught_error:
-            # See the delay-normalization path above: external cleanup must run
-            # only after the raw conversion failure has unwound from this frame.
-            source_error = caught_error
-        if source_error is not None:
-            error = QueueError(
-                f"Invalid queue source of type {type(raw_source).__name__}",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            del source_error
-            raise error from None
-        if isinstance(self._strategy, QueueStrategy):
-            prepared_push = self._strategy._prepare_push(
-                self.queue_name,
-                priority=priority,
-                delay=delay,
-                source=source,
-            )
-        else:
-            # Legacy duck-typed strategies remain usable for ordinary pushes, but
-            # their historical ``is_push_durable`` claim is not commit evidence.
-            def publish_legacy(item: bytes) -> None:
-                self._strategy.push(
+            replacement_ack_token = request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
+            raw_delay = request.meta.get("delay", 0.0)
+            try:
+                delay_type_valid = not isinstance(raw_delay, bool) and isinstance(
+                    raw_delay, (int, float)
+                )
+            except Exception:
+                delay_type_valid = False
+            if not delay_type_valid:
+                error = QueueError(
+                    "Invalid queue delay "
+                    f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                raise error
+            delay = 0.0
+            delay_error: Exception | None = None
+            try:
+                delay = float(raw_delay or 0.0)
+            except Exception as caught_error:
+                # Finish this exception suite before acknowledging/logging the rejected
+                # replacement. Either hook can be application-provided and must not
+                # observe the conversion failure through ``sys.exc_info()``. Catch the
+                # full Exception range because a numeric subclass hook (__float__,
+                # __bool__) may raise anything, not only builtin conversion errors.
+                delay_error = caught_error
+            if delay_error is not None:
+                error = QueueError(
+                    "Invalid queue delay "
+                    f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                del delay_error
+                raise error from None
+            if not math.isfinite(delay) or delay < 0:
+                error = QueueError(
+                    "Invalid queue delay "
+                    f"{_invalid_routing_value_description(raw_delay)}: expected a finite number >= 0",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                raise error
+            try:
+                valid_priority = (
+                    not isinstance(priority, bool)
+                    and isinstance(priority, (int, float))
+                    and math.isfinite(priority)
+                )
+            except Exception:
+                # User-defined numeric subclasses may raise arbitrary exceptions from
+                # float conversion inside math.isfinite; classify them as invalid.
+                valid_priority = False
+            if not valid_priority:
+                error = QueueError(
+                    "Invalid queue priority "
+                    f"{_invalid_routing_value_description(priority)}: expected a finite number",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                raise error
+            raw_source = request.meta.get("source", "default")
+            source = ""
+            source_error: Exception | None = None
+            try:
+                source = str(raw_source or "default")
+            except Exception as caught_error:
+                # See the delay-normalization path above: external cleanup must run
+                # only after the raw conversion failure has unwound from this frame.
+                source_error = caught_error
+            if source_error is not None:
+                error = QueueError(
+                    f"Invalid queue source of type {_safe_type_name(raw_source)}",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                del source_error
+                raise error from None
+            if isinstance(self._strategy, QueueStrategy):
+                prepared_push = self._strategy._prepare_push(
                     self.queue_name,
-                    item,
                     priority=priority,
                     delay=delay,
                     source=source,
                 )
-
-            prepared_push = _PreparedQueuePush.local(
-                queue_name=self.queue_name,
-                strategy_name=type(self._strategy).__name__,
-                publish=publish_legacy,
-            )
-
-        if replacement_ack_token is not None and not prepared_push.backend_route:
-            # A source delivery can be terminated only after its replacement crosses
-            # a crash-durable boundary. Delay/time-wheel holding state, round-robin
-            # deques, and ring buffers are process-local; accepting into them and then
-            # acking the broker source creates a deterministic hard-crash loss window.
-            # Fail closed before serialization or strategy mutation. The scheduler
-            # keeps the source token unresolved, rolls back any dedup reservation, and
-            # broker redelivery can retry under a durable strategy/configuration.
-            self._inc_stat("scheduler/queue/volatile_replacement_rejected")
-            raise QueueError(
-                "Cannot transfer a broker source delivery through the selected "
-                f"{type(self._strategy).__name__} route because it is not "
-                "worker-crash durable",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-        serialization_failed = False
-        try:
-            request_dict = self._request_to_dict(request)
-            data = self._serializer.serialize(request_dict)
-        except Exception:
-            # Do not terminate a replacement from this suite. Acknowledgement and
-            # stats hooks are externally extensible and would otherwise receive the
-            # raw request-conversion failure through ``sys.exc_info()``.
-            serialization_failed = True
-        if serialization_failed:
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise SerializationError(
-                _QUEUE_PUSH_MONITOR_FAILURE,
-                serializer="json",
-            ) from None
-
-        if len(data) > self.max_item_bytes:
-            self._inc_stat("scheduler/queue/oversize_dropped")
-            self._terminate_invalid_replacement(request, replacement_ack_token)
-            raise SerializationError(
-                _QUEUE_PUSH_SERIALIZATION_FAILURE,
-                serializer="json",
-            )
-
-        # R14-F: after a successful strategy push, consume delay/source so a re-pushed
-        # retry (Scrapy retry middleware re-queues the same request object with
-        # the same meta) does NOT re-apply the original delay indefinitely
-        # (retry + delay storm) and is not pinned to the original source tag
-        # (which would defeat round-robin fairness on the retry path). Callers
-        # that want delay/source on every push must re-set them between pushes
-        # — see the breaking-change note in the docstring.
-        push_is_durable = prepared_push.commit(
-            data,
-            require_durable=replacement_ack_token is not None,
-        )
-        contexts = getattr(self._operation_context, "push_commits", None)
-        if contexts:
-            contexts[-1] = True
-        if replacement_ack_token is not None and push_is_durable is not True:
-            # Defense in depth for a malformed custom prepared route. The item may
-            # have been published, so keep the source unresolved and permit replay;
-            # never acknowledge it or promote an unknown result to durable proof.
-            self._inc_stat("scheduler/queue/volatile_replacement_rejected")
-            raise QueueError(
-                "Queue push returned no valid worker-crash durability receipt",
-                queue_name=self.queue_name,
-                operation="push",
-            )
-        # Routing controls are consumed only after the enqueue commits. If the
-        # strategy/backend rejects the push, the caller can retry the same Request
-        # without silently losing its delay or source semantics.
-        request.meta.pop("delay", None)
-        request.meta.pop("source", None)
-        if replacement_ack_token is not None:
-            # This push already owns an operation lease. Keep the source settlement
-            # behind the commit boundary. Group child tokens only record completion;
-            # their group performs the broker settlement through the scheduler's
-            # adapter, so invoking them here is reactor-safe and registers that
-            # authoritative operation before this push returns.
-            if reactor_is_running() and not getattr(
-                replacement_ack_token,
-                "_reactor_safe_settlement",
-                False,
-            ):
-                self._schedule_replacement_ack(request, replacement_ack_token)
             else:
-                replacement_ack_failed = False
-                try:
-                    self._ack(token=replacement_ack_token)
-                except Exception:  # noqa: BLE001 - replacement is already committed
-                    # The strategy push is the commit boundary. Reclassifying this
-                    # as a failed enqueue makes the scheduler roll back its dedup
-                    # reservation and can let the broker's source redelivery publish
-                    # a second replacement. Keep the token unresolved, report the
-                    # terminal failure, and return success for the durable replacement.
-                    replacement_ack_failed = True
+                # Legacy duck-typed strategies remain usable for ordinary pushes, but
+                # their historical ``is_push_durable`` claim is not commit evidence.
+                def publish_legacy(item: bytes) -> None:
+                    try:
+                        self._strategy.push(
+                            self.queue_name,
+                            item,
+                            priority=priority,
+                            delay=delay,
+                            source=source,
+                        )
+                    except BaseException:
+                        item = b""
+                        raise
+
+                prepared_push = _PreparedQueuePush.local(
+                    queue_name=self.queue_name,
+                    strategy_name=_safe_type_name(self._strategy),
+                    publish=publish_legacy,
+                )
+
+            if replacement_ack_token is not None and not prepared_push.backend_route:
+                # A source delivery can be terminated only after its replacement crosses
+                # a crash-durable boundary. Delay/time-wheel holding state, round-robin
+                # deques, and ring buffers are process-local; accepting into them and then
+                # acking the broker source creates a deterministic hard-crash loss window.
+                # Fail closed before serialization or strategy mutation. The scheduler
+                # keeps the source token unresolved, rolls back any dedup reservation, and
+                # broker redelivery can retry under a durable strategy/configuration.
+                self._inc_stat("scheduler/queue/volatile_replacement_rejected")
+                raise QueueError(
+                    "Cannot transfer a broker source delivery through the selected "
+                    f"{_safe_type_name(self._strategy)} route because it is not "
+                    "worker-crash durable",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+            serialization_failed = False
+            try:
+                request_dict = self._request_to_dict(request)
+                data = self._serializer.serialize(request_dict)
+            except Exception:
+                # Do not terminate a replacement from this suite. Acknowledgement and
+                # stats hooks are externally extensible and would otherwise receive the
+                # raw request-conversion failure through ``sys.exc_info()``.
+                serialization_failed = True
+            if serialization_failed:
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                raise SerializationError(
+                    _QUEUE_PUSH_MONITOR_FAILURE,
+                    serializer="json",
+                ) from None
+
+            if len(data) > self.max_item_bytes:
+                self._inc_stat("scheduler/queue/oversize_dropped")
+                self._terminate_invalid_replacement(request, replacement_ack_token)
+                raise SerializationError(
+                    _QUEUE_PUSH_SERIALIZATION_FAILURE,
+                    serializer="json",
+                )
+
+            # R14-F: after a successful strategy push, consume delay/source so a re-pushed
+            # retry (Scrapy retry middleware re-queues the same request object with
+            # the same meta) does NOT re-apply the original delay indefinitely
+            # (retry + delay storm) and is not pinned to the original source tag
+            # (which would defeat round-robin fairness on the retry path). Callers
+            # that want delay/source on every push must re-set them between pushes
+            # — see the breaking-change note in the docstring.
+            push_is_durable = prepared_push.commit(
+                data,
+                require_durable=replacement_ack_token is not None,
+            )
+            contexts = getattr(self._operation_context, "push_commits", None)
+            if contexts:
+                contexts[-1] = True
+            if replacement_ack_token is not None and push_is_durable is not True:
+                # Defense in depth for a malformed custom prepared route. The item may
+                # have been published, so keep the source unresolved and permit replay;
+                # never acknowledge it or promote an unknown result to durable proof.
+                self._inc_stat("scheduler/queue/volatile_replacement_rejected")
+                raise QueueError(
+                    "Queue push returned no valid worker-crash durability receipt",
+                    queue_name=self.queue_name,
+                    operation="push",
+                )
+            # Routing controls are consumed only after the enqueue commits. If the
+            # strategy/backend rejects the push, the caller can retry the same Request
+            # without silently losing its delay or source semantics.
+            request.meta.pop("delay", None)
+            request.meta.pop("source", None)
+            if replacement_ack_token is not None:
+                # This push already owns an operation lease. Keep the source settlement
+                # behind the commit boundary. Group child tokens only record completion;
+                # their group performs the broker settlement through the scheduler's
+                # adapter, so invoking them here is reactor-safe and registers that
+                # authoritative operation before this push returns.
+                if reactor_is_running() and not getattr(
+                    replacement_ack_token,
+                    "_reactor_safe_settlement",
+                    False,
+                ):
+                    self._schedule_replacement_ack(request, replacement_ack_token)
                 else:
-                    if (
-                        request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
-                        is replacement_ack_token
-                    ):
-                        request.meta.pop(BACKEND_ACK_TOKEN_META_KEY, None)
-                if replacement_ack_failed:
-                    self._record_replacement_ack_failure()
-        return push_is_durable
+                    replacement_ack_failed = False
+                    try:
+                        self._ack(token=replacement_ack_token)
+                    except Exception:  # noqa: BLE001 - replacement is already committed
+                        # The strategy push is the commit boundary. Reclassifying this
+                        # as a failed enqueue makes the scheduler roll back its dedup
+                        # reservation and can let the broker's source redelivery publish
+                        # a second replacement. Keep the token unresolved, report the
+                        # terminal failure, and return success for the durable replacement.
+                        replacement_ack_failed = True
+                    else:
+                        if (
+                            request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
+                            is replacement_ack_token
+                        ):
+                            request.meta.pop(BACKEND_ACK_TOKEN_META_KEY, None)
+                    if replacement_ack_failed:
+                        self._record_replacement_ack_failure()
+            return push_is_durable
+        except BaseException:
+            request = None  # type: ignore[assignment]
+            priority = 0.0
+            replacement_ack_token = None
+            raw_delay = None
+            delay_error = None
+            raw_source = None
+            source = ""
+            source_error = None
+            request_dict = None
+            data = None
+            prepared_push = None
+            publish_legacy = None
+            raise
 
     def _emit_push_monitor(self, priority: float) -> None:
         """Observe a committed push after releasing the operation gate."""
@@ -869,42 +931,63 @@ class BackendQueue:
         self._begin_operation("pop")
         result: Request | None = None
         processing_failure: BaseException | None = None
+        ack_token: Any | None = None
+        raw_payload: bytes | None = None
         try:
+            timeout_invalid = False
+            normalized_timeout = 0.0
             try:
                 normalized_timeout = normalize_queue_timeout(timeout)
-            except ValueError as e:
+            except ValueError:
+                timeout_invalid = True
+            if timeout_invalid:
+                timeout = 0.0
                 raise QueueError(
-                    str(e),
+                    "timeout must be a finite non-negative number",
                     queue_name=self.queue_name,
                     operation="pop",
-                ) from e
+                )
             try:
                 data, ack_token = self._read_pop(normalized_timeout)
             except BaseException as exc:
                 processing_failure = exc
             else:
+                raw_payload = data
                 try:
                     result = self._process_pop(data, ack_token)
                 except BaseException as exc:
                     processing_failure = exc
         finally:
             self._end_operation()
-        return self._finish_pop_result(result, processing_failure)
+        return self._finish_pop_result(
+            result,
+            processing_failure,
+            raw_payload=raw_payload,
+            ack_token=ack_token,
+        )
 
     def _pop(self, timeout: float) -> Request | None:
         """Execute a pop operation without an operation gate."""
         processing_failure: BaseException | None = None
         result: Request | None = None
+        ack_token: Any | None = None
+        raw_payload: bytes | None = None
         try:
             data, ack_token = self._read_pop(timeout)
         except BaseException as exc:
             processing_failure = exc
         else:
+            raw_payload = data
             try:
                 result = self._process_pop(data, ack_token)
             except BaseException as exc:
                 processing_failure = exc
-        return self._finish_pop_result(result, processing_failure)
+        return self._finish_pop_result(
+            result,
+            processing_failure,
+            raw_payload=raw_payload,
+            ack_token=ack_token,
+        )
 
     def _read_pop(self, timeout: float) -> tuple[bytes | None, Any | None]:
         """Read one committed payload and validate its acknowledgement token."""
@@ -966,10 +1049,13 @@ class BackendQueue:
         # derived rate on the same sampling cadence as the depth probe below —
         # keeps the hot path O(1) amortized and avoids per-pop stat RPCs. A
         # monotonic clock is used so wall-clock skew can't corrupt the window.
-        self._record_pop_timestamp()
-        self._pop_rate_counter += 1
-        if self._pop_rate_counter >= self.depth_sample_every:
-            self._pop_rate_counter = 0
+        with self._pop_rate_lock:
+            self._record_pop_timestamp_locked()
+            self._pop_rate_counter += 1
+            pop_rate_due = self._pop_rate_counter >= self.depth_sample_every
+            if pop_rate_due:
+                self._pop_rate_counter = 0
+        if pop_rate_due:
             pop_rate_monitor_failed = False
             try:
                 self._emit_pop_rate()
@@ -1015,10 +1101,27 @@ class BackendQueue:
             except BaseException:
                 pass
 
+    def _repush_after_failed_pop(
+        self, data: bytes, priority: float
+    ) -> BaseException | None:
+        """Return an undelivered atomic payload to the queue with bounded retry."""
+        first_error: BaseException | None = None
+        for _attempt in range(3):
+            try:
+                self._strategy.push(self.queue_name, data, priority=priority)
+                return first_error
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        return first_error
+
     def _finish_pop_result(
         self,
         result: Request | None,
         processing_failure: BaseException | None,
+        *,
+        raw_payload: bytes | None = None,
+        ack_token: Any | None = None,
     ) -> Request | None:
         """Preserve data-plane failures and account for confirmed pops."""
         if processing_failure is None and result is not None:
@@ -1044,6 +1147,19 @@ class BackendQueue:
         if processing_failure is not None:
             raise processing_failure
         if monitor_failure is not None:
+            if result is not None and raw_payload is not None and ack_token is None:
+                try:
+                    priority = float(result.priority)
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    priority = 0.0
+                repush_error = self._repush_after_failed_pop(raw_payload, priority)
+                if repush_error is not None:
+                    try:
+                        logger.error(
+                            "Failed to return popped request after monitor interruption"
+                        )
+                    except BaseException:
+                        pass
             raise monitor_failure
         return result
 
@@ -1082,7 +1198,8 @@ class BackendQueue:
             decoded = self._serializer.deserialize(data)
             if not isinstance(decoded, dict):
                 raise TypeError(
-                    f"queued request must be a JSON object, got {type(decoded).__name__}"
+                    "queued request must be a JSON object, "
+                    f"got {_safe_type_name(decoded)}"
                 )
             request_dict = cast("dict[str, Any]", decoded)
             # Validate this field before identity routing. A foreign envelope with
@@ -1092,26 +1209,51 @@ class BackendQueue:
             self._decode_body(request_dict)
             self._validate_request_dict(request_dict)
             request = self._request_from_dict(request_dict)
+        except _EnvelopeIdentityUnavailable:
+            # An unavailable local identity is not malformed broker data: keep the
+            # delivery unacknowledged so it can be redelivered once identity is
+            # readable instead of poison-dropping valid work. Atomic backends have
+            # already removed the payload, so return it to the queue first.
+            if ack_token is None:
+                repush_error = self._repush_after_failed_pop(
+                    data, request_dict.get("priority", 0.0)
+                )
+                if repush_error is not None:
+                    if isinstance(repush_error, Exception):
+                        raise QueueError(
+                            "Unable to return request envelope after identity "
+                            "lookup failed.",
+                            queue_name=self.queue_name,
+                            operation="push",
+                        ) from None
+                    raise repush_error
+            raise
         except _EnvelopeIdentityMismatch:
             # The queue is deliberately shared, but this delivery belongs to a
             # different spider. Leave it available for the owning consumer rather
             # than acknowledging it as poison data. Ack-capable brokers use nack;
             # atomic pop backends have no nack, so re-publish the untouched bytes.
-            try:
-                if ack_token is not None:
+            if ack_token is not None:
+                try:
                     self._nack(token=ack_token)
-                else:
-                    self._strategy.push(
-                        self.queue_name,
-                        data,
-                        priority=request_dict.get("priority", 0.0),
-                    )
-            except Exception:
-                raise QueueError(
-                    "Unable to return a foreign request envelope to the queue.",
-                    queue_name=self.queue_name,
-                    operation="push",
-                ) from None
+                except Exception:
+                    raise QueueError(
+                        "Unable to return a foreign request envelope to the queue.",
+                        queue_name=self.queue_name,
+                        operation="push",
+                    ) from None
+            else:
+                repush_error = self._repush_after_failed_pop(
+                    data, request_dict.get("priority", 0.0)
+                )
+                if repush_error is not None:
+                    if isinstance(repush_error, Exception):
+                        raise QueueError(
+                            "Unable to return a foreign request envelope to the queue.",
+                            queue_name=self.queue_name,
+                            operation="push",
+                        ) from None
+                    raise repush_error
             self._inc_stat("scheduler/queue/foreign_envelope")
             return None
         except Exception:
@@ -1241,8 +1383,21 @@ class BackendQueue:
         stamp cannot be routed to any owner, so it raises a plain failure for
         the caller's poison path.
         """
-        expected_spider = getattr(self._spider, "name", None)
-        if self._allow_cross_spider or not isinstance(expected_spider, str):
+        if self._allow_cross_spider:
+            return
+        expected_spider: object = None
+        identity_failed = False
+        try:
+            expected_spider = getattr(self._spider, "name", None)
+        except Exception:
+            identity_failed = True
+        if identity_failed:
+            raise _EnvelopeIdentityUnavailable(
+                "queued request envelope identity is unavailable.",
+                queue_name=self.queue_name,
+                operation="pop",
+            )
+        if type(expected_spider) is not str:
             return
         envelope_spider = request_dict.get(_ENVELOPE_SPIDER_FIELD)
         envelope_project = request_dict.get(_ENVELOPE_PROJECT_FIELD)
@@ -1267,18 +1422,23 @@ class BackendQueue:
         if "priority" not in request_dict:
             return
         priority = request_dict["priority"]
+        normalized_priority: int | None = None
         try:
-            valid = (
-                not isinstance(priority, bool)
-                and isinstance(priority, (int, float))
-                and math.isfinite(priority)
-                and float(priority).is_integer()
-            )
+            if not isinstance(priority, bool) and isinstance(priority, (int, float)):
+                numeric = float(priority)
+                if math.isfinite(numeric) and numeric.is_integer():
+                    # A numeric subclass can expose a valid float conversion
+                    # while its ``__int__`` hook raises. Normalize inside the
+                    # classification suite so the malformed field keeps its
+                    # static TypeError contract instead of leaking the hook.
+                    converted = int(priority)
+                    if type(converted) is int:
+                        normalized_priority = converted
         except Exception:
-            valid = False
-        if not valid:
+            normalized_priority = None
+        if normalized_priority is None:
             raise TypeError("queued request field 'priority' must be a finite integer")
-        request_dict["priority"] = int(priority)
+        request_dict["priority"] = normalized_priority
 
     @staticmethod
     def _validate_request_dict(request_dict: dict[str, Any]) -> None:
@@ -1287,13 +1447,13 @@ class BackendQueue:
         def require_type(field: str, expected: type | tuple[type, ...]) -> None:
             if field in request_dict and not isinstance(request_dict[field], expected):
                 expected_names = (
-                    expected.__name__
+                    _safe_class_name(expected)
                     if isinstance(expected, type)
-                    else " or ".join(kind.__name__ for kind in expected)
+                    else " or ".join(_safe_class_name(kind) for kind in expected)
                 )
                 raise TypeError(
                     f"queued request field {field!r} must be {expected_names}, "
-                    f"got {type(request_dict[field]).__name__}"
+                    f"got {_safe_type_name(request_dict[field])}"
                 )
 
         require_type("url", str)
@@ -1449,13 +1609,19 @@ class BackendQueue:
         O(1) per pop. Called on every pop; the rate is derived on the sampling
         cadence in :meth:`_emit_pop_rate`.
         """
+        with self._pop_rate_lock:
+            self._record_pop_timestamp_locked()
+
+    def _record_pop_timestamp_locked(self) -> None:
+        """Record one timestamp while the caller holds ``_pop_rate_lock``."""
         now = time.monotonic()
         cutoff = now - self._pop_rate_window_s
         ts = self._pop_timestamps
         ts.append(now)
         # Evict everything strictly older than the cutoff. ``while`` (not ``if``)
         # because the window can advance by more than one entry between pops when
-        # the consumer pauses; popleft is O(1).
+        # the consumer pauses; popleft is O(1). Holding ``_pop_rate_lock`` keeps
+        # the check-then-popleft sequence atomic for concurrent pop monitors.
         while ts and ts[0] < cutoff:
             ts.popleft()
 
@@ -1470,9 +1636,11 @@ class BackendQueue:
         not the denominator (the operator's contract is "rate over 60s", not
         "rate since the last pop").
         """
-        count = len(self._pop_timestamps)
-        rate = count / self._pop_rate_window_s if count else 0.0
-        self._monitor.on_pop_rate(self._pop_rate_window_s, rate)
+        with self._pop_rate_lock:
+            count = len(self._pop_timestamps)
+            window_s = self._pop_rate_window_s
+        rate = count / window_s if count else 0.0
+        self._monitor.on_pop_rate(window_s, rate)
 
     def __len__(self) -> int:
         """Get the number of requests in the queue.
@@ -1936,17 +2104,24 @@ class BackendQueue:
     ) -> None:
         """Publish one close attempt outcome while holding the operation gate."""
         owns_attempt = self._close_owner_token is owner_token
-        if owns_attempt and self._strategy_cleanup_state == _STRATEGY_CLEANUP_STARTED:
+        cleanup_state = self._strategy_cleanup_state
+        if owns_attempt and cleanup_state == _STRATEGY_CLEANUP_STARTED:
             # Only the attempt owner may convert ``started`` to ``indeterminate``.
             # A reentrant close from inside a strategy hook owns nothing and must
             # not overwrite the outer owner's eventual success/failure outcome.
             self._publish_strategy_cleanup_outcome(_STRATEGY_CLEANUP_INDETERMINATE)
-        cleanup_started = self._strategy_cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
-        if owns_attempt and (succeeded or cleanup_started):
+            cleanup_state = self._strategy_cleanup_state
+        cleanup_started = cleanup_state != _STRATEGY_CLEANUP_NOT_STARTED
+        # Once a clean cleanup outcome is published it is authoritative, even if
+        # the owner was interrupted between that publication and its local
+        # ``succeeded`` flag. Mirror the reclaim path's cleanup-state inference
+        # so waiters observe success rather than a terminal failure.
+        effective_success = succeeded or cleanup_state == _STRATEGY_CLEANUP_SUCCEEDED
+        if owns_attempt and (effective_success or cleanup_started):
             self._close_complete = True
         waiters = self._close_attempt_waiters.get(attempt)
         if waiters:
-            self._close_attempt_outcomes[attempt] = succeeded
+            self._close_attempt_outcomes[attempt] = effective_success
             self._close_attempt_terminal[attempt] = cleanup_started
         else:
             self._close_attempt_waiters.pop(attempt, None)
