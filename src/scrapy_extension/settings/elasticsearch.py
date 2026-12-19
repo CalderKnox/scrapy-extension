@@ -17,6 +17,10 @@ from pydantic_settings import SettingsConfigDict
 from typing_extensions import Self
 
 from scrapy_extension.exceptions.base import ConfigurationError
+from scrapy_extension.settings._endpoint_validation import (
+    has_invalid_percent_escape,
+    parse_endpoint_host,
+)
 from scrapy_extension.settings._redacted import RedactedBaseSettings
 from scrapy_extension.settings._transport_security import (
     is_loopback_host,
@@ -276,13 +280,54 @@ class ElasticSearchSettings(RedactedBaseSettings):
                 or parsed.fragment
                 or "?" in host
                 or "#" in host
+                or not host.isascii()
                 or not parsed.hostname.isascii()
                 or "\\" in parsed.hostname
                 or not _has_safe_host_percent_encoding(parsed.netloc, parsed.hostname)
+                or has_invalid_percent_escape(host)
             ):
                 raise ConfigurationError(
                     "each hosts entry must be an http:// or https:// endpoint without "
                     "userinfo, query, or fragment.",
+                    setting_name="hosts",
+                )
+            authority_host = parsed.netloc.rsplit("@", 1)[-1]
+            if "[" in authority_host or "]" in authority_host:
+                closing = authority_host.find("]")
+                bracketed_ipv6 = (
+                    authority_host.startswith("[")
+                    and closing > 1
+                    and authority_host.find("[", 1) == -1
+                    and authority_host.find("]", closing + 1) == -1
+                    and (
+                        not authority_host[closing + 1 :]
+                        or authority_host[closing + 1 :].startswith(":")
+                    )
+                )
+                if not bracketed_ipv6:
+                    raise ConfigurationError(
+                        "each hosts entry must contain a valid network authority.",
+                        setting_name="hosts",
+                    )
+                if "%" in parsed.hostname:
+                    if not _has_safe_host_percent_encoding(
+                        parsed.netloc, parsed.hostname
+                    ):
+                        raise ConfigurationError(
+                            "each hosts entry must contain a valid network authority.",
+                            setting_name="hosts",
+                        )
+                else:
+                    try:
+                        IPv6Address(parsed.hostname)
+                    except ValueError:
+                        raise ConfigurationError(
+                            "each hosts entry must contain a valid network authority.",
+                            setting_name="hosts",
+                        ) from None
+            elif parse_endpoint_host(parsed.hostname, allow_brackets=False) is None:
+                raise ConfigurationError(
+                    "each hosts entry must contain a valid network authority.",
                     setting_name="hosts",
                 )
         return self

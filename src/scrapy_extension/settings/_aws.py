@@ -10,7 +10,10 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 
 from scrapy_extension.exceptions import ConfigurationError
-from scrapy_extension.settings._endpoint_validation import parse_endpoint_host
+from scrapy_extension.settings._endpoint_validation import (
+    has_invalid_percent_escape,
+    parse_endpoint_host,
+)
 from scrapy_extension.settings._transport_security import is_loopback_host
 
 # AWS partition region identifiers are not all three labels: GovCloud/ISO use
@@ -217,6 +220,11 @@ def validate_aws_endpoint(
             "endpoint_url must not contain surrounding whitespace or control characters.",
             setting_name="endpoint_url",
         )
+    if has_invalid_percent_escape(endpoint_url):
+        raise ConfigurationError(
+            "endpoint_url is not a valid HTTP(S) URL.",
+            setting_name="endpoint_url",
+        )
     try:
         parsed = urlsplit(endpoint_url)
         # Accessing ``port`` validates malformed/non-numeric port text.
@@ -255,10 +263,28 @@ def validate_aws_endpoint(
                 "Use this override only for an explicitly trusted private network.",
                 setting_name="allow_remote_http",
             )
-    if (
-        type(hostname) is not str
-        or parse_endpoint_host(hostname, allow_brackets=False) is None
-    ):
+    authority_host = parsed.netloc.rsplit("@", 1)[-1]
+    bracketed_authority = "[" in authority_host or "]" in authority_host
+    if bracketed_authority:
+        closing = authority_host.find("]")
+        valid_host = (
+            type(hostname) is str
+            and authority_host.startswith("[")
+            and closing > 1
+            and authority_host.find("[", 1) == -1
+            and authority_host.find("]", closing + 1) == -1
+            and (
+                not authority_host[closing + 1 :]
+                or authority_host[closing + 1 :].startswith(":")
+            )
+            and parse_endpoint_host(f"[{hostname}]") is not None
+        )
+    else:
+        valid_host = (
+            type(hostname) is str
+            and parse_endpoint_host(hostname, allow_brackets=False) is not None
+        )
+    if not valid_host:
         raise ConfigurationError(
             "endpoint_url must be an absolute HTTP(S) URL with a hostname.",
             setting_name="endpoint_url",

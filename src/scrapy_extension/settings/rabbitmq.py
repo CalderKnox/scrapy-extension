@@ -86,8 +86,27 @@ def _decode_rabbitmq_virtual_host(path: str | None) -> str:
             "RabbitMQ URL virtual host contains an invalid percent escape.",
             setting_name="url",
         )
-    decoded = unquote(raw_path[1:] if raw_path.startswith("/") else raw_path)
-    return validate_rabbitmq_virtual_host(decoded or "/")
+    try:
+        decoded = unquote(
+            raw_path[1:] if raw_path.startswith("/") else raw_path,
+            errors="strict",
+        )
+    except UnicodeDecodeError:
+        raise ConfigurationError(
+            "RabbitMQ URL virtual host contains an invalid percent escape.",
+            setting_name="url",
+        ) from None
+    if any(
+        character.isspace() or unicodedata.category(character).startswith("C")
+        for character in decoded
+    ):
+        # The rejected value came from the URL field, so attribute the error to
+        # ``url`` rather than the unused explicit ``virtual_host`` setting.
+        raise ConfigurationError(
+            "RabbitMQ virtual_host must be a non-empty value without whitespace or controls.",
+            setting_name="url",
+        )
+    return decoded or "/"
 
 
 def parse_rabbitmq_node(node: str, default_port: int) -> tuple[str, int]:

@@ -346,10 +346,22 @@ def _validate_mongodb_uri(value: object) -> str:
     _validate_mongodb_uri_authority(parsed.scheme, parsed.netloc)
     if parsed.path and parsed.path != "/":
         raw_database = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
-        decoded_database = unquote_plus(raw_database)
-        if any(character in decoded_database for character in '/ "$') or any(
-            unicodedata.category(character).startswith("C")
-            for character in decoded_database
+        try:
+            decoded_database = unquote_plus(raw_database, errors="strict")
+        except UnicodeDecodeError:
+            raise ConfigurationError(
+                "MongoDB URI is malformed.", setting_name="uri"
+            ) from None
+        # Match the dedicated ``database`` field grammar: PyMongo truncates URI
+        # database names at ``.`` and would otherwise accept a backslash that
+        # the explicit setting rejects, and the wire limit is 63 UTF-8 bytes.
+        if (
+            any(character in decoded_database for character in '.\\/ "$')
+            or any(
+                unicodedata.category(character).startswith("C")
+                for character in decoded_database
+            )
+            or len(decoded_database.encode("utf-8")) > _MONGODB_MAX_DATABASE_NAME_BYTES
         ):
             raise ConfigurationError("MongoDB URI is malformed.", setting_name="uri")
     if parsed.query:
@@ -367,6 +379,14 @@ def _validate_mongodb_uri(value: object) -> str:
     if option_names & _MONGODB_PROXY_URI_OPTIONS:
         raise ConfigurationError(
             "MongoDB URI must not contain proxy query options.",
+            setting_name="uri",
+        )
+    if option_names & {"w", "journal", "wtimeoutms"}:
+        raise ConfigurationError(
+            (
+                "MongoDB URI must not contain write-concern query options; "
+                "configure w, journal, and w_timeout_ms settings instead."
+            ),
             setting_name="uri",
         )
     if option_names & _INSECURE_TLS_URI_OPTIONS:
@@ -644,9 +664,16 @@ def _validate_mongodb_uri_authority(scheme: str, authority: str) -> None:
     if invalid_host:
         _invalid_mongodb_uri_authority()
     assert normalized_host is not None
+    # ``_normalize_mongodb_seed_host`` preserves a single trailing dot, which
+    # would otherwise let a canonical IPv4-looking FQDN (``127.0.0.1.``) pass
+    # the SRV IP-literal ban even though the driver treats it as an IP-style
+    # hostname and performs SRV discovery against it.
+    candidate_ip_host = (
+        normalized_host[:-1] if normalized_host.endswith(".") else normalized_host
+    )
     is_ip_address = True
     try:
-        ip_address(normalized_host)
+        ip_address(candidate_ip_host)
     except ValueError:
         is_ip_address = False
     if not is_ip_address:
@@ -1381,7 +1408,11 @@ class MongoDBSettings(RedactedBaseSettings):
             # a case-sensitive substring — the latter rejects valid lowercase/
             # UPPER forms and false-matches a substring nested in another
             # option's value (e.g. ``?appname=replicaSet=x``).
-            uri_has_rs = any(
+            # ``replica_set_members`` replaces the URI with a generated
+            # authority-only string in the backend, so a ``?replicaSet=`` hint
+            # only satisfies the requirement when the URI is used verbatim
+            # (i.e. when no explicit member list overrides it).
+            uri_has_rs = not self.replica_set_members and any(
                 name == "replicaset"
                 for name, _value in _mongodb_uri_option_pairs(urlsplit(self.uri).query)
             )

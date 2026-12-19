@@ -193,6 +193,10 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
         "MongoDB URI must not contain authentication, credential, or TLS query options; configure dedicated settings instead.",
         "MongoDB URI must not contain fragments.",
         "MongoDB URI must not contain proxy query options.",
+        (
+            "MongoDB URI must not contain write-concern query options; "
+            "configure w, journal, and w_timeout_ms settings instead."
+        ),
         "MongoDB URI must not contain userinfo; configure username/password settings instead.",
         "MongoDB URI must not contain whitespace or control characters.",
         "MongoDB URI must not disable TLS certificate or hostname verification.",

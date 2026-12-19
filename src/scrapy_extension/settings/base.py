@@ -116,9 +116,17 @@ class Settings(RedactedBaseSettings):
 
             # ``get_descriptor`` keeps public lookup errors static and lists only
             # bundled keys; installed plugin metadata is not configuration output.
-            get_descriptor(value)
-            return value
-        # Non-str, non-BackendType input (e.g. int) → ConfigurationError, NOT
+            # Collapse the registry's dynamic valid-name list into the exact
+            # safe-listed diagnostic so settings construction preserves the
+            # actionable message instead of the generic redaction fallback.
+            try:
+                get_descriptor(value)
+            except ConfigurationError:
+                pass
+            else:
+                return value
+        # Non-str/non-BackendType input or an unregistered string →
+        # ConfigurationError, NOT
         # pydantic ValidationError (consistent exception family).
         raise ConfigurationError(
             "Selected backend type is not a registered backend type.",
