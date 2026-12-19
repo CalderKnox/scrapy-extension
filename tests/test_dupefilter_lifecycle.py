@@ -13,8 +13,8 @@ from scrapy import Spider
 from scrapy.http import Request
 from twisted.internet.defer import Deferred, succeed
 
+import scrapy_extension.dupefilter.dupefilter as dupefilter_module
 import scrapy_extension.schedule.scheduler as scheduler_module
-import scrapy_extension.utils.reactor as reactor_module
 from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
 from scrapy_extension.dupefilter.filters.base import MembershipFilter
 from scrapy_extension.dupefilter.filters.bloom_filter import BloomMembershipFilter
@@ -234,7 +234,7 @@ def test_backend_dupefilter_subclass_close_is_off_reactor_and_awaited(
         "deferToThread",
         lambda function, *args, **kwargs: succeed(function(*args, **kwargs)),
     )
-    monkeypatch.setattr(reactor_module, "defer_to_thread_ordered", ordered)
+    monkeypatch.setattr(dupefilter_module, "defer_to_thread_ordered", ordered)
     scheduler = BackendScheduler(manager, dupefilter=dupefilter)
     scheduler._queue = None
     scheduler._lifecycle_state = "open"

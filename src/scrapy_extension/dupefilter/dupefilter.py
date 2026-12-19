@@ -48,7 +48,10 @@ from scrapy_extension.utils.identity import (
     project_name_from_spider,
     resolve_identity_template,
 )
-from scrapy_extension.utils.reactor import DEFAULT_REACTOR_IO_TIMEOUT_S
+from scrapy_extension.utils.reactor import (
+    DEFAULT_REACTOR_IO_TIMEOUT_S,
+    defer_to_thread_ordered,
+)
 from scrapy_extension.utils.request import request_fingerprint
 
 if TYPE_CHECKING:
@@ -74,6 +77,22 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _consume_authoritative_failure(_failure: object) -> None:
+    """Consume an authoritative async failure after its bounded view settles."""
+    return None
+
+
+def _observe_authoritative_failure(operation: Deferred[None]) -> None:
+    """Attach the best-effort failure consumer without hiding adapter failures."""
+    try:
+        operation.addErrback(_consume_authoritative_failure)
+    except BaseException:
+        # The operation remains authoritative even when a provider-specific
+        # Deferred rejects this best-effort observer registration.
+        pass
+
 
 _QUERY_CREDENTIAL_FRAGMENTS = (
     "token",
@@ -1776,8 +1795,6 @@ class BackendDupeFilter:
         timeout: float,
     ) -> tuple[Deferred[None], Deferred[None]]:
         """Return authoritative and bounded views of synchronous ``open``."""
-        from scrapy_extension.utils.reactor import defer_to_thread_ordered
-
         return defer_to_thread_ordered(
             self.open,
             spider,
@@ -1789,42 +1806,32 @@ class BackendDupeFilter:
         self,
         spider: Spider | None = None,
         *,
-        timeout: float = 5.0,
+        timeout: float = DEFAULT_REACTOR_IO_TIMEOUT_S,
     ) -> Deferred[None]:
         """Open off-reactor and return only the caller-bounded Deferred."""
         operation, bounded = self._open_authoritative_async(
             spider,
             timeout=timeout,
         )
-        try:
-            operation.addErrback(lambda _failure: None)
-        except BaseException:
-            # The operation remains authoritative even when a provider-specific
-            # Deferred rejects this best-effort observer registration.
-            pass
+        _observe_authoritative_failure(operation)
         return bounded
 
     def _clear_authoritative_async(
         self, *, timeout: float
     ) -> tuple[Deferred[None], Deferred[None]]:
         """Return authoritative and bounded views of synchronous ``clear``."""
-        from scrapy_extension.utils.reactor import defer_to_thread_ordered
-
         return defer_to_thread_ordered(
             self.clear,
             timeout=timeout,
             operation="dupefilter clear",
         )
 
-    def clear_async(self, *, timeout: float = 5.0) -> Deferred[None]:
+    def clear_async(
+        self, *, timeout: float = DEFAULT_REACTOR_IO_TIMEOUT_S
+    ) -> Deferred[None]:
         """Clear off-reactor and return only the caller-bounded Deferred."""
         operation, bounded = self._clear_authoritative_async(timeout=timeout)
-        try:
-            operation.addErrback(lambda _failure: None)
-        except BaseException:
-            # The operation remains authoritative even when a provider-specific
-            # Deferred rejects this best-effort observer registration.
-            pass
+        _observe_authoritative_failure(operation)
         return bounded
 
     def _release_authoritative_async(
@@ -1835,8 +1842,6 @@ class BackendDupeFilter:
         timeout: float,
     ) -> tuple[Deferred[None], Deferred[None]]:
         """Return authoritative and bounded views of one exact release."""
-        from scrapy_extension.utils.reactor import defer_to_thread_ordered
-
         return defer_to_thread_ordered(
             self.release,
             owner_token,
@@ -1850,7 +1855,7 @@ class BackendDupeFilter:
         owner_token: object,
         reason: str,
         *,
-        timeout: float = 5.0,
+        timeout: float = DEFAULT_REACTOR_IO_TIMEOUT_S,
     ) -> Deferred[None]:
         """Release off-reactor and return only the caller-bounded Deferred."""
         operation, bounded = self._release_authoritative_async(
@@ -1858,12 +1863,7 @@ class BackendDupeFilter:
             reason,
             timeout=timeout,
         )
-        try:
-            operation.addErrback(lambda _failure: None)
-        except BaseException:
-            # The operation remains authoritative even when a provider-specific
-            # Deferred rejects this best-effort observer registration.
-            pass
+        _observe_authoritative_failure(operation)
         return bounded
 
     def _close_authoritative_async(
@@ -1873,8 +1873,6 @@ class BackendDupeFilter:
         timeout: float,
     ) -> tuple[Deferred[None], Deferred[None]]:
         """Return authoritative and bounded views of direct ``close``."""
-        from scrapy_extension.utils.reactor import defer_to_thread_ordered
-
         return defer_to_thread_ordered(
             self.close,
             reason,
