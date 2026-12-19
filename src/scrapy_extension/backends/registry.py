@@ -369,19 +369,25 @@ def get_registry() -> dict[str, BackendDescriptor]:
     global _registry_discovery_owner
 
     owner = threading.get_ident()
-    with _registry_condition:
-        while _registry_cache is None and _registry_discovery_in_progress:
-            if _registry_discovery_owner == owner:
-                raise RuntimeError(
-                    "Backend registry discovery is already in progress on this thread."
-                )
-            _registry_condition.wait()
-        if _registry_cache is not None:
-            return dict(_registry_cache)
-        _registry_discovery_in_progress = True
-        _registry_discovery_owner = owner
-
+    claimed = False
+    published = False
     try:
+        with _registry_condition:
+            while _registry_cache is None and _registry_discovery_in_progress:
+                if _registry_discovery_owner == owner:
+                    raise RuntimeError(
+                        "Backend registry discovery is already in progress on this thread."
+                    )
+                _registry_condition.wait()
+            if _registry_cache is not None:
+                return dict(_registry_cache)
+            # Claim under the condition, but inside ``try`` so a control-flow
+            # signal delivered while releasing the condition (before discovery
+            # begins) still reaches the single-flight rollback below.
+            claimed = True
+            _registry_discovery_owner = owner
+            _registry_discovery_in_progress = True
+
         bundled = dict(_BUNDLED_DESCRIPTORS)
         discovered = _discover_entry_points()
         for name, descriptor in discovered.items():
@@ -396,19 +402,42 @@ def get_registry() -> dict[str, BackendDescriptor]:
                 )
                 continue
             bundled[name] = descriptor
-    except BaseException:
         with _registry_condition:
+            _registry_cache = bundled
             _registry_discovery_owner = None
             _registry_discovery_in_progress = False
             _registry_condition.notify_all()
-        raise
-
-    with _registry_condition:
-        _registry_cache = bundled
-        _registry_discovery_owner = None
-        _registry_discovery_in_progress = False
-        _registry_condition.notify_all()
-        return dict(_registry_cache)
+            result = dict(_registry_cache)
+            published = True
+        return result
+    finally:
+        if claimed and not published:
+            # The discovery owner must be released even when a control-flow
+            # exception arrives before discovery, between discovery and
+            # publication, or while acquiring the publish lock. Otherwise the
+            # single-flight marker stays set forever and later callers wait on a
+            # discovery that has already unwound. Always notify in case the
+            # exception arrived after the flags were cleared but before waiters
+            # woke. A recursive registration callback never sets ``claimed``, so
+            # it cannot clear the outer owner's claim. One bounded repair attempt
+            # also completes the rollback when taking the condition lock is
+            # itself interrupted; the rollback operations are idempotent.
+            for _rollback_attempt in range(2):
+                try:
+                    with _registry_condition:
+                        if _registry_discovery_owner == owner:
+                            _registry_discovery_owner = None
+                            _registry_discovery_in_progress = False
+                        elif _registry_discovery_owner is None:
+                            # A control-flow exception landed between setting the
+                            # owner and publishing the in-progress flag.
+                            _registry_discovery_in_progress = False
+                        _registry_condition.notify_all()
+                except BaseException:
+                    # One bounded retry; every rollback operation is idempotent.
+                    pass
+                else:
+                    break
 
 
 def get_descriptor(backend_type: str) -> BackendDescriptor:
@@ -425,7 +454,7 @@ def get_descriptor(backend_type: str) -> BackendDescriptor:
             lists only bundled keys so a failed public configuration path cannot
             disclose installed third-party entry-point metadata.
     """
-    if isinstance(backend_type, BackendType):
+    if type(backend_type) is BackendType:
         backend_type = backend_type.value
     elif type(backend_type) is not str:
         del backend_type

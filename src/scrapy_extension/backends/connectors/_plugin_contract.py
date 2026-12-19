@@ -5,18 +5,16 @@ from __future__ import annotations
 import ast
 import threading
 from abc import ABC
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import wraps
 from inspect import (
     getattr_static,
-    isasyncgen,
     isasyncgenfunction,
-    isawaitable,
     iscoroutinefunction,
     isgeneratorfunction,
     signature,
 )
-from types import CoroutineType, FunctionType, GeneratorType
+from types import AsyncGeneratorType, CoroutineType, FunctionType, GeneratorType
 from typing import Any, NamedTuple, cast
 
 from scrapy_extension.backends.base import (
@@ -42,9 +40,14 @@ from scrapy_extension.exceptions import (
 )
 
 
+def _is_class_object(value: object) -> bool:
+    """Return whether ``value`` is a class without consulting ``__class__``."""
+    return issubclass(type(value), type)
+
+
 def _is_safe_capability_message(message: str) -> bool:
     """Accept only deterministic capability diagnostics with bundled names."""
-    if len(message) > 512:
+    if type(message) is not str or len(message) > 512:
         return False
     prefix = "Selected "
     separator = " does not support the "
@@ -61,25 +64,30 @@ def _is_safe_capability_message(message: str) -> bool:
     component, rendered_backends = remainder.split(suffix, maxsplit=1)
     if selected not in _BUNDLED_BACKEND_TYPES | {"third-party backend"}:
         return False
-    if component not in {"queue", "set", "storage"} or not rendered_backends.endswith(
-        "."
-    ):
+    if component not in {
+        "queue",
+        "set",
+        "storage",
+        "component",
+    } or not rendered_backends.endswith("."):
         return False
     try:
         capable = ast.literal_eval(rendered_backends[:-1])
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
         return False
-    return (
-        type(capable) is list
-        and capable == sorted(capable)
-        and all(
-            type(name) is str and name in _BUNDLED_BACKEND_TYPES for name in capable
-        )
-    )
+    if type(capable) is not list:
+        return False
+    if any(
+        type(name) is not str or name not in _BUNDLED_BACKEND_TYPES for name in capable
+    ):
+        return False
+    return capable == sorted(set(capable))
 
 
 def _is_safe_resolved_backend_message(message: str) -> bool:
     """Allow only static typo hints or capability diagnostics at this boundary."""
+    if type(message) is not str:
+        return False
     return message in _SAFE_BACKEND_SETTING_MESSAGES or _is_safe_capability_message(
         message
     )
@@ -87,6 +95,8 @@ def _is_safe_resolved_backend_message(message: str) -> bool:
 
 def _is_safe_manager_configuration_message(message: str) -> bool:
     """Allow static plugin-boundary diagnostics without trusting plugin text."""
+    if type(message) is not str or len(message) > 512:
+        return False
     if message in _SAFE_MANAGER_MESSAGES:
         return True
     setting_prefix = "Invalid backend setting '"
@@ -108,17 +118,25 @@ def _is_safe_manager_configuration_message(message: str) -> bool:
     if selected not in _BUNDLED_BACKEND_TYPES | {"third-party backend"}:
         return False
     interfaces = rendered_interfaces.split(", ")
-    allowed_interfaces = {"Backend", "QueueBackend", "SetBackend", "StorageBackend"}
-    return bool(interfaces) and all(name in allowed_interfaces for name in interfaces)
+    if not interfaces:
+        return False
+    interface_order = (
+        "Backend",
+        "QueueBackend",
+        "SetBackend",
+        "StorageBackend",
+    )
+    return interfaces == [name for name in interface_order if name in interfaces]
 
 
 def _model_field_names(settings_cls: Any) -> frozenset[str]:
     """Return declared field names without trusting plugin metadata access."""
     try:
         fields = getattr(settings_cls, "model_fields", None)
-        if not isinstance(fields, Mapping):
+        if not issubclass(type(fields), Mapping):
             return frozenset()
-        return frozenset(name for name in fields if type(name) is str)
+        mapping = cast("Mapping[object, object]", fields)
+        return frozenset(name for name in mapping if type(name) is str)
     except Exception:  # noqa: BLE001 - third-party metadata is untrusted
         # Field names are used only to preserve retry-setting ownership. A broken
         # plugin declaration must fail closed rather than publish its diagnostic.
@@ -135,14 +153,18 @@ def _load_descriptor_object(descriptor: BackendDescriptor, dotted_path: str) -> 
     """
     loaded: Any = None
     plugin_load_failed = False
+    is_bundled = (
+        type(descriptor.backend_type) is str
+        and descriptor.backend_type in _BUNDLED_BACKEND_TYPES
+    )
     try:
         loaded = _load_object(dotted_path)
     except ImportError:
-        if descriptor.backend_type in _BUNDLED_BACKEND_TYPES:
+        if is_bundled:
             raise
         plugin_load_failed = True
     except Exception:  # noqa: BLE001 - third-party loader diagnostics are private
-        if descriptor.backend_type in _BUNDLED_BACKEND_TYPES:
+        if is_bundled:
             raise
         plugin_load_failed = True
     if plugin_load_failed:
@@ -190,6 +212,8 @@ def _load_static_ack_capabilities(
 ) -> tuple[bool, bool]:
     """Load and sanitize exact class-level acknowledgement declarations."""
     backend_cls = _load_descriptor_object(descriptor, descriptor.backend_cls_path)
+    if not _is_class_object(backend_cls):
+        raise _invalid_plugin_ack_contract()
     requires_ack = getattr_static(backend_cls, "requires_ack", False)
     supports_concurrent = getattr_static(
         backend_cls,
@@ -241,7 +265,9 @@ def _validate_plugin_ack_class(
     # concrete class from the queue ABC hierarchy.  Reject factories and callable
     # instances before reading ACK metadata or invoking the object: even atomic-pop
     # plugins (``requires_ack=False``) participate in queue contract dispatch.
-    if not isinstance(backend_cls, type) or not issubclass(backend_cls, QueueBackend):
+    if not _is_class_object(backend_cls) or not issubclass(
+        cast("type[Any]", backend_cls), QueueBackend
+    ):
         raise _invalid_plugin_ack_contract()
     requires_ack = getattr_static(backend_cls, "requires_ack", None)
     if type(requires_ack) is not bool:
@@ -252,19 +278,13 @@ def _validate_plugin_ack_class(
         None,
     )
     if requires_ack is False:
-        if (
-            isinstance(backend_cls, type)
-            and issubclass(backend_cls, QueueBackend)
-            and type(supports_concurrent) is not bool
-        ):
+        if type(supports_concurrent) is not bool:
             raise _invalid_plugin_ack_contract()
         return _PluginAckCapabilitySnapshot(
             requires_ack,
-            supports_concurrent if type(supports_concurrent) is bool else False,
+            supports_concurrent,
             False,
         )
-    if not isinstance(backend_cls, type) or not issubclass(backend_cls, QueueBackend):
-        raise _invalid_plugin_ack_contract()
     if type(supports_concurrent) is not bool:
         raise _invalid_plugin_ack_contract()
     method_calls: dict[str, tuple[tuple[object, ...], dict[str, object]]] = {
@@ -278,14 +298,15 @@ def _validate_plugin_ack_class(
         if (
             type(method) is not FunctionType
             or method is default_method
-            or getattr_static(method, "__isabstractmethod__", False) is True
+            or getattr_static(method, "__isabstractmethod__", False) is not False
+            or getattr_static(method, "__signature__", None) is not None
             or iscoroutinefunction(method)
             or isasyncgenfunction(method)
             or isgeneratorfunction(method)
         ):
             raise _invalid_plugin_ack_contract()
         try:
-            signature(method).bind(*args, **kwargs)
+            signature(method, follow_wrapped=False).bind(*args, **kwargs)
         except (TypeError, ValueError):
             raise _invalid_plugin_ack_contract() from None
     return _PluginAckCapabilitySnapshot(
@@ -306,17 +327,19 @@ def _validate_backend_contract(
     must be backed by the project's ABCs.  A descriptor is configuration, not
     an assertion to trust blindly.
     """
+    backend_type = type(backend)
     missing: list[str] = []
-    if not isinstance(backend, Backend):
+    if not issubclass(backend_type, Backend):
         missing.append("Backend")
     for capability in sorted(descriptor.capabilities):
         interface = _CAPABILITY_INTERFACES[capability]
-        if not isinstance(backend, interface):
+        if not issubclass(backend_type, interface):
             missing.append(interface.__name__)
     if missing:
         backend_label = (
-            descriptor.backend_type
-            if descriptor.backend_type in _BUNDLED_BACKEND_TYPES
+            f"Selected {descriptor.backend_type}"
+            if type(descriptor.backend_type) is str
+            and descriptor.backend_type in _BUNDLED_BACKEND_TYPES
             else "Selected third-party backend"
         )
         msg = (
@@ -424,22 +447,24 @@ _DEFERRED_ACK_QUEUE_ERROR_MESSAGES: dict[str, frozenset[str]] = {
 
 def _reject_lazy_ack_result(result: object, operation: str) -> None:
     """Reject lazy plugin results without advancing plugin-controlled code."""
-    if type(result) is CoroutineType:
+    result_type = type(result)
+    if result_type is CoroutineType:
         # Closing an unstarted native coroutine only releases its frame; it does
         # not execute the body and prevents a later ``never awaited`` warning.
-        CoroutineType.close(result)
-    if type(result) is GeneratorType:
+        CoroutineType.close(cast("CoroutineType[Any, Any, Any]", result))
+        result_kind = "awaitable"
+    elif result_type is GeneratorType:
         # Likewise, closing a never-started native generator releases its frame
         # without executing the generator body or broker side effects in it.
-        GeneratorType.close(result)
+        GeneratorType.close(cast("GeneratorType[Any, Any, Any]", result))
         result_kind = "generator"
-    elif isawaitable(result):
-        result_kind = "awaitable"
-    elif isasyncgen(result):
+    elif issubclass(result_type, AsyncGeneratorType):
         # Do not call ``aclose``: that would manufacture another awaitable which
         # synchronous callers cannot consume without leaking a warning.
         result_kind = "asynchronous-generator"
-    elif isinstance(result, Iterator):
+    elif issubclass(result_type, Awaitable):
+        result_kind = "awaitable"
+    elif issubclass(result_type, Iterator):
         # Never call ``next`` or an untrusted iterator's optional ``close`` hook.
         result_kind = "iterator"
     else:
@@ -612,28 +637,45 @@ class _DeferredAckPluginQueueBackend(QueueBackend):
                 )
             self._settling_ack_tokens.add(reservation)
 
+        settled = False
+        body_failed = False
+        cleanup_error: BaseException | None = None
         try:
-            # Attribute resolution itself may invoke a plugin descriptor, so it
-            # belongs outside the contract lock along with the settlement hook.
-            settle_hook = cast(
-                "Callable[..., Any]",
-                self._delegate.ack if operation == "ack" else self._delegate.nack,
-            )
-            result = settle_hook(queue_name, token=token)
-            _reject_lazy_ack_result(result, operation)
-            if result is not None:
-                raise QueueError(
-                    "Deferred-ack backend returned a non-None settlement result",
-                    operation=operation,
+            try:
+                # Attribute resolution itself may invoke a plugin descriptor, so it
+                # belongs outside the contract lock along with the settlement hook.
+                settle_hook = cast(
+                    "Callable[..., Any]",
+                    self._delegate.ack if operation == "ack" else self._delegate.nack,
                 )
-        except BaseException:
-            with self._ack_contract_lock:
-                self._settling_ack_tokens.discard(reservation)
-            raise
-
-        with self._ack_contract_lock:
-            self._settling_ack_tokens.remove(reservation)
-            active = self._active_ack_tokens[queue_name]
-            active.pop(key)
-            if not active:
-                self._active_ack_tokens.pop(queue_name)
+                result = settle_hook(queue_name, token=token)
+                _reject_lazy_ack_result(result, operation)
+                if result is not None:
+                    raise QueueError(
+                        "Deferred-ack backend returned a non-None settlement result",
+                        operation=operation,
+                    )
+                settled = True
+            except BaseException:
+                body_failed = True
+                raise
+        finally:
+            # Cleanup must start even when a control-flow signal lands between
+            # the broker hook returning and the cleanup lock. One bounded repair
+            # attempt also completes cleanup when taking that lock is itself
+            # interrupted, so the token cannot remain permanently reserved.
+            for _cleanup_attempt in range(2):
+                try:
+                    with self._ack_contract_lock:
+                        self._settling_ack_tokens.discard(reservation)
+                        if settled:
+                            active_tokens = self._active_ack_tokens.get(queue_name)
+                            if active_tokens is not None:
+                                active_tokens.pop(key, None)
+                                if not active_tokens:
+                                    self._active_ack_tokens.pop(queue_name, None)
+                    break
+                except BaseException as error:
+                    cleanup_error = error
+            if cleanup_error is not None and not body_failed:
+                raise cleanup_error

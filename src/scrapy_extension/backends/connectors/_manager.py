@@ -388,23 +388,32 @@ def _registry_type_name(value: object) -> str:
     return f"{value_type.__module__}.{value_type.__qualname__}"
 
 
+_REGISTRY_JSON_ENCODER = JSONEncoder(
+    ensure_ascii=True,
+    allow_nan=False,
+    sort_keys=True,
+    separators=(",", ":"),
+)
+
+
 def _canonical_registry_json(value: Any) -> str:
     """Encode an already-normalized value without a lossy string fallback."""
-    return JSONEncoder(
-        ensure_ascii=True,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode(value)
+    return _REGISTRY_JSON_ENCODER.encode(value)
 
 
-def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
+def _normalize_registry_value(
+    value: Any,
+    active_ids: set[int],
+    memo: dict[int, Any] | None = None,
+) -> Any:
     """Build a deterministic, type-tagged JSON value for registry hashing.
 
     ``active_ids`` tracks only the current recursion path. Repeated references
-    outside that path are normalized by value, while actual cycles receive a
-    deterministic type marker instead of an address-bearing ``repr``.
+    outside that path reuse the memoized normalized value, while actual cycles
+    receive a deterministic type marker instead of an address-bearing ``repr``.
     """
+    if memo is None:
+        memo = {}
     if isinstance(value, SecretStr):
         return ["secret-str", value.get_secret_value()]
     if isinstance(value, SecretBytes):
@@ -414,7 +423,7 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
             "enum",
             _registry_type_name(value),
             value.name,
-            _normalize_registry_value(value.value, active_ids),
+            _normalize_registry_value(value.value, active_ids, memo),
         ]
     if value is None:
         return ["none"]
@@ -456,6 +465,8 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
         return ["module", value.__name__]
 
     value_id = id(value)
+    if value_id in memo:
+        return memo[value_id]
     if value_id in active_ids:
         return ["cycle", _registry_type_name(value)]
 
@@ -464,25 +475,33 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
         if isinstance(value, Mapping):
             entries = [
                 [
-                    _normalize_registry_value(key, active_ids),
-                    _normalize_registry_value(item, active_ids),
+                    _normalize_registry_value(key, active_ids, memo),
+                    _normalize_registry_value(item, active_ids, memo),
                 ]
                 for key, item in value.items()
             ]
             entries.sort(key=_canonical_registry_json)
-            return ["mapping", _registry_type_name(value), entries]
+            result: Any = ["mapping", _registry_type_name(value), entries]
+            memo[value_id] = result
+            return result
 
         if isinstance(value, (list, tuple)):
-            return [
+            result = [
                 "sequence",
                 _registry_type_name(value),
-                [_normalize_registry_value(item, active_ids) for item in value],
+                [_normalize_registry_value(item, active_ids, memo) for item in value],
             ]
+            memo[value_id] = result
+            return result
 
         if isinstance(value, (set, frozenset)):
-            items = [_normalize_registry_value(item, active_ids) for item in value]
+            items = [
+                _normalize_registry_value(item, active_ids, memo) for item in value
+            ]
             items.sort(key=_canonical_registry_json)
-            return ["set", _registry_type_name(value), items]
+            result = ["set", _registry_type_name(value), items]
+            memo[value_id] = result
+            return result
 
         module_name = getattr(value, "__module__", None)
         qualified_name = getattr(value, "__qualname__", None)
@@ -491,12 +510,14 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
             and isinstance(module_name, str)
             and isinstance(qualified_name, str)
         ):
-            return [
+            result = [
                 "callable",
                 _registry_type_name(value),
                 module_name,
                 qualified_name,
             ]
+            memo[value_id] = result
+            return result
 
         state: list[Any] = []
         try:
@@ -504,7 +525,12 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
         except TypeError:
             instance_dict = None
         if instance_dict is not None:
-            state.append(["dict", _normalize_registry_value(instance_dict, active_ids)])
+            state.append(
+                [
+                    "dict",
+                    _normalize_registry_value(instance_dict, active_ids, memo),
+                ]
+            )
 
         slot_state: list[Any] = []
         for owner in type(value).__mro__:
@@ -524,7 +550,7 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
                 slot_state.append(
                     [
                         f"{owner.__module__}.{owner.__qualname__}:{slot}",
-                        _normalize_registry_value(slot_value, active_ids),
+                        _normalize_registry_value(slot_value, active_ids, memo),
                     ]
                 )
         if slot_state:
@@ -532,8 +558,11 @@ def _normalize_registry_value(value: Any, active_ids: set[int]) -> Any:
             state.append(["slots", slot_state])
 
         if state:
-            return ["object", _registry_type_name(value), state]
-        return ["opaque", _registry_type_name(value)]
+            result = ["object", _registry_type_name(value), state]
+        else:
+            result = ["opaque", _registry_type_name(value)]
+        memo[value_id] = result
+        return result
     finally:
         active_ids.remove(value_id)
 
@@ -817,6 +846,16 @@ class ConnectionManager:
         self._retiring_adapter_source: tuple[Backend, CircuitBreaker | None] | None = (
             None
         )
+        # Breaker-wrapped set/storage proxies cached at the manager level retain
+        # the wrapped backend (and its credential settings) strongly. Retain the
+        # detached generation here until retirement publication finishes, mirroring
+        # the plugin-queue adapter cache so teardown can drop it outside ``_lock``.
+        self._retiring_set_backend_source: tuple[Backend, CircuitBreaker] | None = None
+        self._retiring_set_backend: SetBackend | None = None
+        self._retiring_storage_backend_source: tuple[Backend, CircuitBreaker] | None = (
+            None
+        )
+        self._retiring_storage_backend: StorageBackend | None = None
         # Single-connect ownership flag (A2). The first thread to enter the slow
         # path takes ownership under ``_lock``; peers capture the same attempt and
         # wait for its result. A distinct result object per attempt is necessary:
@@ -850,7 +889,7 @@ class ConnectionManager:
         # observability contract is in place the moment a monitor is attached.
         self._monitor: Monitor = NullMonitor()
 
-    def _backend_type_for_operations(self) -> str:
+    def _backend_type_for_operations(self) -> BackendType | str:
         """Return the pinned pooled type or the direct constructor's public type."""
         if self._registry_token is not None:
             assert self._registry_backend_type is not None
@@ -895,7 +934,10 @@ class ConnectionManager:
     def _forget_failed_lease(cls, lease: ConnectionManagerLease) -> None:
         """Drop a failed-release record after the exact token is settled."""
         with cls._registry_lock:
-            cls._pending_release_leases = [
+            # Mutate the shared backlog in place so a subclass calling this
+            # classmethod does not shadow the base list and leave the record
+            # pinned in the inherited backlog.
+            cls._pending_release_leases[:] = [
                 existing
                 for existing in cls._pending_release_leases
                 if existing is not lease
@@ -917,7 +959,7 @@ class ConnectionManager:
     def _forget_failed_manager(cls, manager: ConnectionManager) -> None:
         """Drop a legacy finalizer record after retirement is published."""
         with cls._registry_lock:
-            cls._pending_release_managers = [
+            cls._pending_release_managers[:] = [
                 existing
                 for existing in cls._pending_release_managers
                 if existing is not manager
@@ -927,14 +969,21 @@ class ConnectionManager:
     def retry_pending_releases(cls) -> None:
         """Retry exact factory rollbacks without consuming unrelated holds."""
         thread_id = threading.get_ident()
-        with cls._registry_lock:
-            if thread_id in cls._pending_release_retry_threads:
-                return
-            cls._pending_release_retry_threads.add(thread_id)
-            leases = tuple(cls._pending_release_leases)
-            managers = tuple(cls._pending_release_managers)
+        registered = False
+        leases: tuple[ConnectionManagerLease, ...] = ()
+        managers: tuple[ConnectionManager, ...] = ()
         retry_failed = False
         try:
+            with cls._registry_lock:
+                if thread_id in cls._pending_release_retry_threads:
+                    return
+                # Claim before taking the snapshot and keep the finally guard
+                # outside the lock block: a control-flow signal delivered while
+                # copying the backlog must still clear this thread id.
+                registered = True
+                cls._pending_release_retry_threads.add(thread_id)
+                leases = tuple(cls._pending_release_leases)
+                managers = tuple(cls._pending_release_managers)
             for lease in leases:
                 try:
                     lease.release()
@@ -946,8 +995,9 @@ class ConnectionManager:
                 except BaseException:
                     retry_failed = True
         finally:
-            with cls._registry_lock:
-                cls._pending_release_retry_threads.discard(thread_id)
+            if registered:
+                with cls._registry_lock:
+                    cls._pending_release_retry_threads.discard(thread_id)
         if retry_failed:
             # Deferred rollback failures are intentionally non-fatal to the new
             # acquire, but a static diagnostic keeps the repair backlog visible.
@@ -1080,123 +1130,173 @@ class ConnectionManager:
             attempt: _ManagerConstructionAttempt | None = None
             construct = False
             manager: ConnectionManager | None = None
-
-            with cls._registry_lock:
-                # Constructor-time plugin callbacks may not recursively acquire
-                # any pooled manager, even one that was already published. Allowing
-                # that special case would make recursion depend on registry history
-                # and could expose an instance while its caller is half-constructed.
-                if thread_id in cls._manager_construction_owners:
-                    raise ConfigurationError(
-                        "Recursive pooled connection manager construction is not supported.",
-                        setting_name="backend_settings",
-                    )
-
-                manager = cls._managers.get(key)
-                if manager is not None and manager._retired:
-                    # A stale terminal entry must not be reacquired. Detach it by
-                    # identity now and tear it down after releasing the lock.
-                    if cls._managers.get(key) is manager:
-                        cls._managers.pop(key)
-                        victims.append(manager)
-                    manager = None
-
-                if manager is not None:
-                    cls._managers.move_to_end(key)
-                    cls._register_acquire_under_lock(
-                        manager,
-                        acquire_token,
-                        legacy=legacy,
-                    )
-                else:
-                    attempt = cls._manager_constructions.get(key)
-                    if attempt is None:
-                        attempt = _ManagerConstructionAttempt(
-                            thread_id, cls._registry_epoch
-                        )
-                        cls._manager_constructions[key] = attempt
-                        cls._manager_construction_owners.add(thread_id)
-                        construct = True
-                    else:
-                        attempt.waiters += 1
-
-            # Neither stale-manager teardown nor waiting on another constructor may
-            # hold the registry lock. A teardown backend is application/plugin code.
-            for victim in victims:
-                cls._disconnect_backend_safely(victim)
-            if manager is not None:
-                return manager, acquire_token
-            assert attempt is not None
-            if not construct:
-                attempt.event.wait()
-                continue
-
             candidate: ConnectionManager | None = None
+            publish_victims: list[ConnectionManager] = []
+            selected: ConnectionManager | None = None
+            existing: ConnectionManager | None = None
+            warn_over_cap = False
             try:
+                with cls._registry_lock:
+                    # Constructor-time plugin callbacks may not recursively acquire
+                    # any pooled manager, even one that was already published. Allowing
+                    # that special case would make recursion depend on registry history
+                    # and could expose an instance while its caller is half-constructed.
+                    if thread_id in cls._manager_construction_owners:
+                        raise ConfigurationError(
+                            "Recursive pooled connection manager construction is not supported.",
+                            setting_name="backend_settings",
+                        )
+
+                    manager = cls._managers.get(key)
+                    if manager is not None and manager._retired:
+                        # A stale terminal entry must not be reacquired. Detach it by
+                        # identity now and tear it down after releasing the lock.
+                        if cls._managers.get(key) is manager:
+                            cls._managers.pop(key)
+                            victims.append(manager)
+                        manager = None
+
+                    if manager is not None:
+                        cls._managers.move_to_end(key)
+                        cls._register_acquire_under_lock(
+                            manager,
+                            acquire_token,
+                            legacy=legacy,
+                        )
+                    else:
+                        attempt = cls._manager_constructions.get(key)
+                        if attempt is None:
+                            attempt = _ManagerConstructionAttempt(
+                                thread_id, cls._registry_epoch
+                            )
+                            cls._manager_constructions[key] = attempt
+                            cls._manager_construction_owners.add(thread_id)
+                            construct = True
+                        else:
+                            attempt.waiters += 1
+
+                # Neither stale-manager teardown nor waiting on another constructor may
+                # hold the registry lock. A teardown backend is application/plugin code.
+                for victim in victims:
+                    cls._disconnect_backend_safely(victim)
+                if manager is not None:
+                    return manager, acquire_token
+                assert attempt is not None
+                if not construct:
+                    attempt.event.wait()
+                    continue
+
                 # This is deliberately outside ``_registry_lock``: construction can
                 # discover entry points, load plugin classes, and validate arbitrary
                 # class attributes.
                 public_settings_snapshot = deepcopy(settings_snapshot)
                 candidate = cls(backend_type, public_settings_snapshot)
-            except BaseException:
-                # KeyboardInterrupt and other control-flow exceptions must release
-                # the single-flight gate just like ordinary constructor failures.
+
                 with cls._registry_lock:
+                    gate_is_current = (
+                        cls._manager_constructions.get(key) is attempt
+                        and cls._registry_epoch == attempt.epoch
+                    )
+                    existing = cls._managers.get(key)
+                    if existing is not None and existing._retired:
+                        if cls._managers.get(key) is existing:
+                            cls._managers.pop(key)
+                            publish_victims.append(existing)
+                        existing = None
+
+                    if gate_is_current and existing is None:
+                        # LRU enforcement belongs to publication, not construction: a
+                        # concurrent clear or publisher may have changed registry size
+                        # while this candidate was being built.
+                        collected, warn_over_cap = cls._collect_orphans_under_lock()
+                        publish_victims.extend(collected)
+                        candidate._registry_backend_type = candidate.backend_type
+                        candidate._registry_settings = settings_snapshot
+                        candidate._registry_token = key
+                        cls._register_acquire_under_lock(
+                            candidate,
+                            acquire_token,
+                            legacy=legacy,
+                        )
+                        cls._managers[key] = candidate
+                        selected = candidate
+                        candidate = None
+                    elif existing is not None:
+                        # Double-check publication: a post-clear generation may already
+                        # have won. Reuse it and preserve one acquire per successful call.
+                        cls._managers.move_to_end(key)
+                        cls._register_acquire_under_lock(
+                            existing,
+                            acquire_token,
+                            legacy=legacy,
+                        )
+                        selected = existing
+
+                    # Publish/abort state is complete before peers wake and re-check.
+                    # The construction gate stays owned until every publication
+                    # mutation succeeded so the rollback below observes one state.
                     if cls._manager_constructions.get(key) is attempt:
                         cls._manager_constructions.pop(key)
                     cls._manager_construction_owners.discard(thread_id)
                     attempt.event.set()
-                raise
-
-            publish_victims: list[ConnectionManager] = []
-            selected: ConnectionManager | None = None
-            warn_over_cap = False
-            with cls._registry_lock:
-                gate_is_current = (
-                    cls._manager_constructions.get(key) is attempt
-                    and cls._registry_epoch == attempt.epoch
-                )
-                if cls._manager_constructions.get(key) is attempt:
-                    cls._manager_constructions.pop(key)
-                cls._manager_construction_owners.discard(thread_id)
-
-                existing = cls._managers.get(key)
-                if existing is not None and existing._retired:
-                    if cls._managers.get(key) is existing:
-                        cls._managers.pop(key)
-                        publish_victims.append(existing)
-                    existing = None
-
-                if gate_is_current and existing is None:
-                    # LRU enforcement belongs to publication, not construction: a
-                    # concurrent clear or publisher may have changed registry size
-                    # while this candidate was being built.
-                    collected, warn_over_cap = cls._collect_orphans_under_lock()
-                    publish_victims.extend(collected)
-                    candidate._registry_backend_type = candidate.backend_type
-                    candidate._registry_settings = settings_snapshot
-                    candidate._registry_token = key
-                    cls._register_acquire_under_lock(
+            except BaseException:
+                # Everything from the registry-claim transaction onward is guarded:
+                # a signal delivered while acquiring/releasing the registry lock,
+                # during victim teardown, construction, or publication must release
+                # any gate, acquire token, and detached victim it claimed. Otherwise
+                # the gate stays owned (stranding waiters) or a manager retains an
+                # acquire token its caller never received.
+                if not (
+                    (construct and attempt is not None)
+                    or manager is not None
+                    or selected is not None
+                    or candidate is not None
+                    or existing is not None
+                    or victims
+                    or publish_victims
+                ):
+                    raise
+                to_dispose: dict[int, ConnectionManager] = {}
+                with cls._registry_lock:
+                    if construct and attempt is not None:
+                        if candidate is not None:
+                            if cls._managers.get(key) is candidate:
+                                cls._managers.pop(key, None)
+                            to_dispose[id(candidate)] = candidate
+                        if cls._manager_constructions.get(key) is attempt:
+                            cls._manager_constructions.pop(key)
+                        cls._manager_construction_owners.discard(thread_id)
+                        attempt.event.set()
+                    # A failed acquirer must not pin a manager through its opaque
+                    # acquire token, whether it acquired an existing entry or
+                    # published/joined one before the interruption.
+                    for published_manager in (
+                        manager,
+                        selected,
                         candidate,
-                        acquire_token,
-                        legacy=legacy,
-                    )
-                    cls._managers[key] = candidate
-                    selected = candidate
-                    candidate = None
-                elif existing is not None:
-                    # Double-check publication: a post-clear generation may already
-                    # have won. Reuse it and preserve one acquire per successful call.
-                    cls._managers.move_to_end(key)
-                    cls._register_acquire_under_lock(
                         existing,
-                        acquire_token,
-                        legacy=legacy,
-                    )
-                    selected = existing
-
-                # Publish/abort state is complete before peers wake and re-check.
-                attempt.event.set()
+                    ):
+                        if (
+                            published_manager is not None
+                            and acquire_token in published_manager._active_acquires
+                        ):
+                            should_finalize = (
+                                published_manager._release_acquire_under_lock(
+                                    acquire_token
+                                )
+                            )
+                            if should_finalize:
+                                to_dispose[id(published_manager)] = published_manager
+                    for victim in victims:
+                        to_dispose[id(victim)] = victim
+                    for victim in publish_victims:
+                        to_dispose[id(victim)] = victim
+                for disposable in to_dispose.values():
+                    try:
+                        cls._disconnect_backend_safely(disposable)
+                    except BaseException:
+                        pass
+                raise
 
             # A candidate invalidated by clear_registry(), or one that lost the
             # publication double-check, is terminally disposed outside every
@@ -1391,6 +1491,35 @@ class ConnectionManager:
         self._plugin_queue_backend_source = None
         return retired_adapter, retired_source
 
+    def _detach_cached_interface_proxies_under_lock(
+        self,
+    ) -> tuple[
+        tuple[Backend, CircuitBreaker] | None,
+        SetBackend | None,
+        tuple[Backend, CircuitBreaker] | None,
+        StorageBackend | None,
+    ]:
+        """Detach cached set/storage breaker proxies and their source tuples.
+
+        The caller must hold ``_lock`` and keep the returned references alive
+        until after releasing it: discarding the last proxy reference drops the
+        wrapped backend, whose destructor may be third-party code.
+        """
+        retired_set_source = self._set_backend_source
+        retired_set_backend = self._set_backend
+        retired_storage_source = self._storage_backend_source
+        retired_storage_backend = self._storage_backend
+        self._set_backend_source = None
+        self._set_backend = None
+        self._storage_backend_source = None
+        self._storage_backend = None
+        return (
+            retired_set_source,
+            retired_set_backend,
+            retired_storage_source,
+            retired_storage_backend,
+        )
+
     @property
     def _deferred_ack_plugin(self) -> bool:
         """Backward-compatible view of the pinned plugin adapter decision."""
@@ -1481,6 +1610,8 @@ class ConnectionManager:
             setting_name = _safe_manager_setting_name(
                 error, descriptor.backend_type, backend_field_names
             )
+            if setting_name not in _MANAGER_CONFIGURATION_SETTING_NAMES:
+                setting_name = "backend_settings"
             settings_error = ConfigurationError(
                 f"Invalid backend setting '{setting_name}'.",
                 setting_name=setting_name,
@@ -1491,6 +1622,8 @@ class ConnectionManager:
             setting_name = _safe_manager_setting_name(
                 error, descriptor.backend_type, backend_field_names
             )
+            if setting_name not in _MANAGER_CONFIGURATION_SETTING_NAMES:
+                setting_name = "backend_settings"
             settings_error = ConfigurationError(
                 f"Invalid backend setting '{setting_name}'.",
                 setting_name=setting_name,
@@ -1637,6 +1770,19 @@ class ConnectionManager:
 
         with self._lock:
             if attempt.event.is_set():
+                # The attempt result is already published for waiters. Preserve
+                # a post-publication failure for the owner: an ordinary
+                # exception from a mocked override, or a control-flow signal
+                # raised by a monitor callback after publication. Otherwise
+                # return the exact published terminal object as before.
+                if connect_error is not None and (
+                    attempt.error is None
+                    or (
+                        not isinstance(connect_error, Exception)
+                        and connect_error is not attempt.error
+                    )
+                ):
+                    return connect_error
                 return attempt.error
 
             if connect_error is None and self._retired:
@@ -1733,12 +1879,15 @@ class ConnectionManager:
             retired_adapter, retired_source = (
                 self._detach_plugin_queue_backend_under_lock()
             )
+            retired_proxies = self._detach_cached_interface_proxies_under_lock()
             # Keep these strong locals alive until this method returns and the
             # state-lock critical section is over; token destructors are plugin code.
             if self._breaker is not None:
                 self._breaker = self._breaker.new_generation()
             self._connection_generation += 1
-            return backend, self._connection_generation
+            detached_generation = self._connection_generation
+        del retired_adapter, retired_source, retired_proxies
+        return backend, detached_generation
 
     def _run_connect_transaction(self, monitor_events: list[_MonitorEvent]) -> None:
         """Serialize connection work, but disconnect stale generations unlocked."""
@@ -1932,16 +2081,27 @@ class ConnectionManager:
         only when deadline truncation — attempts silently not made — is the
         typical outcome, not the tail. (EH P2-6)
         """
-        if self._backoff_budget_warned or retry_attempts <= 0 or retry_delay <= 0:
+        if (
+            self._backoff_budget_warned
+            or retry_attempts <= 0
+            or not math.isfinite(retry_delay)
+            or retry_delay <= 0
+        ):
             return
         self._backoff_budget_warned = True
-        expected_total_wait_s = (
-            sum(
-                min(_MAX_BACKOFF_S, retry_delay * 2**attempt)
-                for attempt in range(retry_attempts)
-            )
-            / 2.0
-        )
+        # Accumulate capped floats instead of computing ``retry_delay * 2**n``:
+        # huge attempt counts would otherwise build giant integers and raise
+        # OverflowError. Once the cap is reached every remaining attempt
+        # contributes the same constant cap.
+        expected_caps = 0.0
+        cap_s = float(retry_delay)
+        counted = 0
+        while counted < retry_attempts and cap_s < _MAX_BACKOFF_S:
+            expected_caps += cap_s
+            cap_s *= 2.0
+            counted += 1
+        expected_caps += (retry_attempts - counted) * _MAX_BACKOFF_S
+        expected_total_wait_s = expected_caps / 2.0
         budget_s = self._reactor_io_timeout()
         if expected_total_wait_s > budget_s:
             _log_diagnostic(
@@ -2197,16 +2357,25 @@ class ConnectionManager:
                 error.__context__ = None
                 error.__suppress_context__ = True
                 validation_control_error = error
-            with cls._registry_lock:
-                if self._active_acquires:
-                    return
-                self._retired = True
-                self._retirement_event.set()
             try:
+                with cls._registry_lock:
+                    if self._active_acquires:
+                        return
+                    self._retired = True
+                    self._retirement_event.set()
                 self._finalize_retirement()
             except BaseException:
-                cls._retain_failed_manager(self)
+                # The guard starts before the lock is released so a signal on
+                # unlock cannot strand a retired manager outside the repair
+                # backlog.
+                if self._retired:
+                    cls._retain_failed_manager(self)
                 raise
+            # A previously interrupted close may have left this fully retired
+            # manager in the repair backlog. Publication is terminal now (either
+            # completed by the call above or already complete), so drop the
+            # repair record instead of replaying close() forever.
+            cls._forget_failed_manager(self)
             if validation_control_error is not None:
                 raise validation_control_error
             if validation_failed:
@@ -2229,18 +2398,24 @@ class ConnectionManager:
                 if legacy_token is not None:
                     should_finalize = self._release_acquire_under_lock(legacy_token)
                 elif self._retired:
-                    # Repair a prior final-release interruption without consuming a
+                    # Repair a prior final-release interruption (including an
+                    # interrupted publication pass after completion was flagged
+                    # but before work waiters were released) without consuming a
                     # peer.
-                    should_finalize = not self._retirement_complete
+                    should_finalize = (
+                        not self._retirement_complete
+                        or not self._retirement_finalization_event.is_set()
+                    )
+            if should_finalize:
+                self._finalize_retirement()
         except BaseException:
             cls._retain_failed_manager(self)
             raise
-        if should_finalize:
-            try:
-                self._finalize_retirement()
-            except BaseException:
-                cls._retain_failed_manager(self)
-                raise
+        if self._retirement_complete:
+            # A prior interrupted close can retain a manager whose publication
+            # has since completed; the retry path above does not re-enter
+            # ``_finalize_retirement`` when completion is already published.
+            cls._forget_failed_manager(self)
 
     def _is_acquire_released(self, acquire_token: object) -> bool:
         """Return whether one opaque acquire token is no longer authoritative."""
@@ -2271,7 +2446,10 @@ class ConnectionManager:
         registry_token = self._registry_token
         if registry_token is not None and cls._managers.get(registry_token) is self:
             cls._managers.pop(registry_token, None)
-        return not self._retirement_complete
+        return (
+            not self._retirement_complete
+            or not self._retirement_finalization_event.is_set()
+        )
 
     def _release_acquire(self, acquire_token: object) -> None:
         """Release one exact token and repair final retirement when necessary."""
@@ -2284,24 +2462,46 @@ class ConnectionManager:
     def _publish_retirement_complete(self) -> None:
         """Publish package-owned retirement state in one retryable lock pass."""
         with self._lock:
-            self._retirement_complete = True
             self._retirement_finalizing = False
             self._retirement_finalizer_thread_id = None
             self._retirement_finalizer_token = None
-            self._retirement_finalization_event.set()
             self._retiring_backend = None
             retired_adapter = self._retiring_adapter
             retired_source = self._retiring_adapter_source
             self._retiring_adapter = None
             self._retiring_adapter_source = None
+            retired_set_source = self._retiring_set_backend_source
+            retired_set_backend = self._retiring_set_backend
+            retired_storage_source = self._retiring_storage_backend_source
+            retired_storage_backend = self._retiring_storage_backend
+            self._retiring_set_backend_source = None
+            self._retiring_set_backend = None
+            self._retiring_storage_backend_source = None
+            self._retiring_storage_backend = None
+            # Publish completion before the event so an interrupted pass is
+            # always visibly incomplete (``_retirement_complete`` false) and a
+            # later close/release repairs it instead of retaining detached
+            # handles forever. A waiter that observes completion with the event
+            # not yet set repairs the event through the same publication pass.
+            self._retirement_complete = True
+            self._retirement_finalization_event.set()
         type(self)._forget_failed_manager(self)
         # Plugin token destruction must remain outside the manager lock.
-        del retired_adapter, retired_source
+        del (
+            retired_adapter,
+            retired_source,
+            retired_set_source,
+            retired_set_backend,
+            retired_storage_source,
+            retired_storage_backend,
+        )
 
     def _finalize_retirement(self) -> None:
         """Complete one manager retirement without replaying opaque teardown."""
         backend_to_disconnect: Backend | None = None
         wait_for_finalizer: threading.Event | None = None
+        completed_retirement = False
+        breaker_to_reset: CircuitBreaker | None = None
         finalizer_token = _RetirementFinalizerToken()
         with self._lock:
             self._retired = True
@@ -2313,40 +2513,61 @@ class ConnectionManager:
                 self._retirement_finalizer_thread_id = None
                 self._retirement_finalizer_token = None
                 self._retirement_finalization_event.set()
-                return
-            current_owner = self._retirement_finalizer_token
-            if (
-                self._retirement_finalizing
-                and current_owner is not None
-                and current_owner.active
-            ):
-                if current_owner.thread_id == finalizer_token.thread_id:
-                    # Opaque teardown re-entry observes retirement in progress; the
-                    # outer owner will publish completion before returning.
-                    return
-                wait_for_finalizer = self._retirement_finalization_event
+                completed_retirement = True
             else:
-                # No live owner remains (for example, package-state publication was
-                # interrupted). Reclaim the existing event rather than replacing it,
-                # so already-waiting peers are never stranded.
-                self._retirement_finalizing = True
-                self._retirement_finalizer_thread_id = finalizer_token.thread_id
-                self._retirement_finalizer_token = finalizer_token
-            if wait_for_finalizer is None:
-                if self._retiring_backend is None and self._backend is not None:
-                    self._retiring_backend = self._backend
-                    self._backend = None
-                    self._connection_generation += 1
-                if self._retiring_adapter is None:
-                    (
-                        self._retiring_adapter,
-                        self._retiring_adapter_source,
-                    ) = self._detach_plugin_queue_backend_under_lock()
-                if not self._retirement_disconnect_started:
-                    self._retirement_disconnect_started = True
-                    backend_to_disconnect = self._retiring_backend
-                if self._breaker is not None:
-                    self._breaker.reset()
+                current_owner = self._retirement_finalizer_token
+                if (
+                    self._retirement_finalizing
+                    and current_owner is not None
+                    and current_owner.active
+                ):
+                    if current_owner.thread_id == finalizer_token.thread_id:
+                        # Opaque teardown re-entry observes retirement in progress;
+                        # the outer owner will publish completion before returning.
+                        return
+                    wait_for_finalizer = self._retirement_finalization_event
+                else:
+                    # No live owner remains (for example, package-state publication
+                    # was interrupted). Reclaim the existing event rather than
+                    # replacing it, so already-waiting peers are never stranded.
+                    self._retirement_finalizing = True
+                    self._retirement_finalizer_thread_id = finalizer_token.thread_id
+                    self._retirement_finalizer_token = finalizer_token
+                if wait_for_finalizer is None:
+                    if self._retiring_backend is None and self._backend is not None:
+                        self._retiring_backend = self._backend
+                        self._backend = None
+                        self._connection_generation += 1
+                    if self._retiring_adapter is None:
+                        (
+                            self._retiring_adapter,
+                            self._retiring_adapter_source,
+                        ) = self._detach_plugin_queue_backend_under_lock()
+                    if any(
+                        value is not None
+                        for value in (
+                            self._set_backend_source,
+                            self._set_backend,
+                            self._storage_backend_source,
+                            self._storage_backend,
+                        )
+                    ):
+                        (
+                            self._retiring_set_backend_source,
+                            self._retiring_set_backend,
+                            self._retiring_storage_backend_source,
+                            self._retiring_storage_backend,
+                        ) = self._detach_cached_interface_proxies_under_lock()
+                    if not self._retirement_disconnect_started:
+                        backend_to_disconnect = self._retiring_backend
+                    breaker_to_reset = self._breaker
+
+        if completed_retirement:
+            # Repair the idempotent publication state (including dropping any
+            # detached handle references and the pending repair record) through
+            # the same single publication pass.
+            self._publish_retirement_complete()
+            return
 
         if wait_for_finalizer is not None:
             # The owner can unwind after this contender observes it but before it
@@ -2355,7 +2576,9 @@ class ConnectionManager:
             while not wait_for_finalizer.wait(timeout=0.01):
                 with self._lock:
                     if self._retirement_complete:
-                        return
+                        wait_for_finalizer = None
+                        completed_retirement = True
+                        break
                     current_owner = self._retirement_finalizer_token
                     if (
                         self._retirement_finalizing
@@ -2376,14 +2599,35 @@ class ConnectionManager:
                             self._retiring_adapter,
                             self._retiring_adapter_source,
                         ) = self._detach_plugin_queue_backend_under_lock()
+                    if any(
+                        value is not None
+                        for value in (
+                            self._set_backend_source,
+                            self._set_backend,
+                            self._storage_backend_source,
+                            self._storage_backend,
+                        )
+                    ):
+                        (
+                            self._retiring_set_backend_source,
+                            self._retiring_set_backend,
+                            self._retiring_storage_backend_source,
+                            self._retiring_storage_backend,
+                        ) = self._detach_cached_interface_proxies_under_lock()
                     if not self._retirement_disconnect_started:
-                        self._retirement_disconnect_started = True
                         backend_to_disconnect = self._retiring_backend
-                    if self._breaker is not None:
-                        self._breaker.reset()
+                    breaker_to_reset = self._breaker
                     break
+            if completed_retirement:
+                self._publish_retirement_complete()
+                return
             if wait_for_finalizer is not None:
                 return
+
+        if breaker_to_reset is not None:
+            # ``CircuitBreaker.reset`` synchronously notifies its user-extensible
+            # state observer; never invoke that callback while holding ``_lock``.
+            breaker_to_reset.reset()
 
         disconnect_failed = False
         control_error: BaseException | None = None
@@ -2396,6 +2640,13 @@ class ConnectionManager:
                 # Opaque disconnect effects cannot be replayed exactly. Publish the
                 # package-owned retirement state, then preserve control flow.
                 control_error = error
+            finally:
+                # Mark the opaque disconnect as started only after the call has
+                # returned or unwound. A control-flow signal delivered while
+                # leaving the state lock (or otherwise before the call began)
+                # therefore leaves the flag clear so a later retry still
+                # disconnects the already-detached backend.
+                self._retirement_disconnect_started = True
 
         publication_error: BaseException | None = None
         try:
@@ -2440,7 +2691,9 @@ class ConnectionManager:
         returned for another test's get_manager call). Bypasses the refcount
         (each registered manager's backend is disconnected unconditionally)
         so a full teardown is possible even if some holders skipped their
-        paired ``close()``.
+        paired ``close()``. Failed-release repair records are also force-drained
+        once so they cannot leak into a later test or keep retired managers
+        pinned across the clear boundary.
         """
         with cls._registry_lock:
             managers = list(cls._managers.values())
@@ -2452,6 +2705,10 @@ class ConnectionManager:
                 manager._users = 0
                 manager._retired = True
                 manager._retirement_event.set()
+            pending_leases = tuple(cls._pending_release_leases)
+            pending_managers = tuple(cls._pending_release_managers)
+            cls._pending_release_leases.clear()
+            cls._pending_release_managers.clear()
             # Invalidate candidates that began before this clear boundary and wake
             # every waiter so a fresh generation can elect its own constructor.
             cls._registry_epoch += 1
@@ -2461,15 +2718,33 @@ class ConnectionManager:
                 attempt.event.set()
             # Owner thread ids intentionally remain marked until their old
             # constructors return; constructor callbacks must still fail re-entry.
-            # Reset the one-shot over-cap warning so a fresh test suite run
+            # Reset the one-shot over-cap warnings so a fresh test suite run
             # re-warns if it overflows the cap (otherwise the warning is
             # permanently suppressed after the first overflow across tests).
             cls._over_cap_warned = False
+            cls._pending_release_cap_warned = False
         for manager in managers:
             try:
                 manager._finalize_retirement()
             except BaseException:
                 pass
+        # Repair the captured failed-release records once outside every lock,
+        # then drop them even if the repair fails again: force teardown must not
+        # leave a stale backlog that a later get_manager()/retry would replay.
+        for lease in pending_leases:
+            try:
+                lease.release()
+            except BaseException:
+                pass
+            finally:
+                cls._forget_failed_lease(lease)
+        for pending_manager in pending_managers:
+            try:
+                pending_manager.close()
+            except BaseException:
+                pass
+            finally:
+                cls._forget_failed_manager(pending_manager)
 
     def set_monitor(self, monitor: Monitor) -> None:
         """Attach an observability monitor for connection-lifecycle hooks (R14-D).
@@ -3047,6 +3322,11 @@ class ConnectionManager:
             if breaker is None:
                 return backend
             with self._lock:
+                if self._retired:
+                    raise BackendConnectionError(
+                        "Cannot access a released ConnectionManager",
+                        backend_type=str(self._backend_type_for_operations()),
+                    )
                 if backend is not self._backend or breaker is not self._breaker:
                     continue
                 cached_source = self._set_backend_source
@@ -3057,12 +3337,48 @@ class ConnectionManager:
                 ):
                     assert self._set_backend is not None
                     return self._set_backend
-                from scrapy_extension.backends.circuit_breaker import wrap_set_backend
 
-                wrapped = wrap_set_backend(backend, breaker)
-                self._set_backend_source = (backend, breaker)
-                self._set_backend = wrapped
-                return wrapped
+            # Proxy construction resolves backend attributes, which is plugin
+            # code. Build it outside ``_lock`` like the queue accessor so a
+            # reentrant or slow descriptor cannot deadlock the manager.
+            from scrapy_extension.backends.circuit_breaker import wrap_set_backend
+
+            wrapped = wrap_set_backend(backend, breaker)
+            retired_source: tuple[Backend, CircuitBreaker] | None = None
+            retired_proxy: SetBackend | None = None
+            stale = False
+            with self._lock:
+                if self._retired:
+                    raise BackendConnectionError(
+                        "Cannot access a released ConnectionManager",
+                        backend_type=str(self._backend_type_for_operations()),
+                    )
+                if backend is not self._backend or breaker is not self._breaker:
+                    stale = True
+                else:
+                    cached_source = self._set_backend_source
+                    if (
+                        cached_source is not None
+                        and cached_source[0] is backend
+                        and cached_source[1] is breaker
+                    ):
+                        assert self._set_backend is not None
+                        # Another thread published this exact generation while
+                        # the duplicate proxy was being built.
+                        retired_proxy = wrapped
+                        wrapped = self._set_backend
+                    else:
+                        retired_source = self._set_backend_source
+                        retired_proxy = self._set_backend
+                        self._set_backend_source = (backend, breaker)
+                        self._set_backend = wrapped
+            # Never drop the prior proxy (or an unused duplicate) under ``_lock``:
+            # it owns the wrapped backend, whose destructor may be plugin code.
+            del retired_source, retired_proxy
+            if stale:
+                del wrapped
+                continue
+            return wrapped
 
     @_manager_terminal_error_boundary("storage")
     @configuration_error_boundary(
@@ -3096,6 +3412,11 @@ class ConnectionManager:
             if breaker is None:
                 return backend
             with self._lock:
+                if self._retired:
+                    raise BackendConnectionError(
+                        "Cannot access a released ConnectionManager",
+                        backend_type=str(self._backend_type_for_operations()),
+                    )
                 if backend is not self._backend or breaker is not self._breaker:
                     continue
                 cached_source = self._storage_backend_source
@@ -3106,14 +3427,43 @@ class ConnectionManager:
                 ):
                     assert self._storage_backend is not None
                     return self._storage_backend
-                from scrapy_extension.backends.circuit_breaker import (
-                    wrap_storage_backend,
-                )
 
-                wrapped = wrap_storage_backend(backend, breaker)
-                self._storage_backend_source = (backend, breaker)
-                self._storage_backend = wrapped
-                return wrapped
+            # See ``get_set_backend``: plugin attribute resolution and the
+            # eventual proxy drop must stay outside ``_lock``.
+            from scrapy_extension.backends.circuit_breaker import wrap_storage_backend
+
+            wrapped = wrap_storage_backend(backend, breaker)
+            retired_source: tuple[Backend, CircuitBreaker] | None = None
+            retired_proxy: StorageBackend | None = None
+            stale = False
+            with self._lock:
+                if self._retired:
+                    raise BackendConnectionError(
+                        "Cannot access a released ConnectionManager",
+                        backend_type=str(self._backend_type_for_operations()),
+                    )
+                if backend is not self._backend or breaker is not self._breaker:
+                    stale = True
+                else:
+                    cached_source = self._storage_backend_source
+                    if (
+                        cached_source is not None
+                        and cached_source[0] is backend
+                        and cached_source[1] is breaker
+                    ):
+                        assert self._storage_backend is not None
+                        retired_proxy = wrapped
+                        wrapped = self._storage_backend
+                    else:
+                        retired_source = self._storage_backend_source
+                        retired_proxy = self._storage_backend
+                        self._storage_backend_source = (backend, breaker)
+                        self._storage_backend = wrapped
+            del retired_source, retired_proxy
+            if stale:
+                del wrapped
+                continue
+            return wrapped
 
 
 def release_manager_acquire(

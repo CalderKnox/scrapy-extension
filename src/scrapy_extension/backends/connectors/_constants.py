@@ -141,6 +141,7 @@ _SAFE_MANAGER_CONNECTION_MESSAGES: frozenset[str] = frozenset(
         "Cannot connect a released ConnectionManager",
         "Cannot access a released ConnectionManager",
         "Connection manager was released while connecting",
+        "ConnectionManager was released while reconnecting",
         "connect() did not produce a backend",
         "Connection completed after ConnectionManager release; backend discarded",
     }

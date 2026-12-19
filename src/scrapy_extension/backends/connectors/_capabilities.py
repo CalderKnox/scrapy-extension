@@ -29,7 +29,14 @@ from scrapy_extension.backends.registry import (
 
 
 def capable_backends(capability: str) -> frozenset[str]:
-    """Explicitly discover and return backends declaring ``capability``."""
+    """Explicitly discover and return backends declaring ``capability``.
+
+    Non-string and string-subclass capabilities return an empty set, matching
+    :func:`scrapy_extension.backends.registry.has_capability`, so invalid input
+    never raises while hashing or dispatching into a hostile subclass.
+    """
+    if type(capability) is not str:
+        return frozenset()
     return frozenset(
         name
         for name, descriptor in get_registry().items()
@@ -39,6 +46,8 @@ def capable_backends(capability: str) -> frozenset[str]:
 
 def _bundled_capable_backends(capability: str) -> frozenset[str]:
     """Return immutable built-in capability data without plugin discovery."""
+    if type(capability) is not str:
+        return frozenset()
     return frozenset(
         name
         for name, descriptor in _BUNDLED_DESCRIPTORS.items()

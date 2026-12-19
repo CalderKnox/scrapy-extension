@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from difflib import get_close_matches
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -52,12 +52,25 @@ from scrapy_extension.utils._config import (
 )
 
 
+def _exact_backend_type_name(value: object) -> str | None:
+    """Return the registry-key string for exact str/BackendType input."""
+    if type(value) is BackendType:
+        return value.value
+    if type(value) is str:
+        return value
+    return None
+
+
 def _load_resolver_settings_class(descriptor: BackendDescriptor) -> Any:
     """Load a resolver model while tagging only bundled missing dependencies."""
     try:
         return _load_descriptor_object(descriptor, descriptor.settings_cls_path)
     except ImportError:
-        if descriptor.backend_type in _BUNDLED_BACKEND_TYPES:
+        backend_type_name = _exact_backend_type_name(descriptor.backend_type)
+        if (
+            backend_type_name is not None
+            and backend_type_name in _BUNDLED_BACKEND_TYPES
+        ):
             raise _BundledOptionalDependencyFailure from None
         raise
 
@@ -68,7 +81,8 @@ def _safe_manager_setting_name(
     field_names: frozenset[str],
 ) -> str:
     """Return a verified bundled field name without retaining error input."""
-    if backend_type not in _BUNDLED_BACKEND_TYPES:
+    backend_type_name = _exact_backend_type_name(backend_type)
+    if backend_type_name is None or backend_type_name not in _BUNDLED_BACKEND_TYPES:
         return "backend_settings"
     candidate: object = None
     if type(error) is ConfigurationError:
@@ -162,23 +176,27 @@ def resolve_backend_config(
     )
     scrapy_component_type = settings.get(type_key)
     scrapy_global_type = settings.get("SCRAPY_BACKEND_TYPE")
-    if scrapy_component_type:
+    if not _is_unset_backend_type(scrapy_component_type):
         raw_backend_type = scrapy_component_type
         source_key = type_key
         nested_settings_key = settings_key
-    elif scrapy_global_type:
+    elif not _is_unset_backend_type(scrapy_global_type):
         raw_backend_type = scrapy_global_type
         source_key = "SCRAPY_BACKEND_TYPE"
         nested_settings_key = "SCRAPY_BACKEND_SETTINGS"
     else:
         environment_component_type = os.environ.get(type_key)
         environment_global_type = os.environ.get("SCRAPY_BACKEND_TYPE")
-        if environment_component_type:
+        if not _is_unset_backend_type(environment_component_type):
             raw_backend_type = environment_component_type
             source_key = type_key
             nested_settings_key = settings_key
         else:
-            raw_backend_type = environment_global_type or "redis"
+            raw_backend_type = (
+                "redis"
+                if _is_unset_backend_type(environment_global_type)
+                else environment_global_type
+            )
             source_key = "SCRAPY_BACKEND_TYPE"
             nested_settings_key = "SCRAPY_BACKEND_SETTINGS"
 
@@ -190,17 +208,27 @@ def resolve_backend_config(
     )
 
     if required_capabilities is not None:
-        missing = [
-            cap
-            for cap in required_capabilities
-            if not has_capability(backend_type, cap)
-        ]
+        required_caps: list[str] = []
+        invalid_capability = False
+        for cap in required_capabilities:
+            if type(cap) is str:
+                if cap not in required_caps:
+                    required_caps.append(cap)
+            else:
+                invalid_capability = True
+        missing = invalid_capability or any(
+            not has_capability(backend_type, cap) for cap in required_caps
+        )
         if missing:
-            capable = sorted(
-                name
-                for name, descriptor in get_registry().items()
-                if name in _BUNDLED_BACKEND_TYPES
-                and all(cap in descriptor.capabilities for cap in required_capabilities)
+            capable = (
+                []
+                if invalid_capability
+                else sorted(
+                    name
+                    for name, descriptor in get_registry().items()
+                    if name in _BUNDLED_BACKEND_TYPES
+                    and all(cap in descriptor.capabilities for cap in required_caps)
+                )
             )
             selected_backend = (
                 backend_type
@@ -217,13 +245,19 @@ def resolve_backend_config(
     return backend_type, backend_settings
 
 
+def _is_unset_backend_type(value: object) -> bool:
+    """Return whether a backend-type source is absent or the empty sentinel."""
+    return value is None or (type(value) is str and value == "")
+
+
 def _adapt_backend_settings(
     settings: Any,
     backend_type: str,
     nested_settings: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Validate and merge flat/nested settings for a bundled backend model."""
-    if backend_type not in _BUNDLED_BACKEND_TYPES:
+    backend_type_name = _exact_backend_type_name(backend_type)
+    if backend_type_name is None or backend_type_name not in _BUNDLED_BACKEND_TYPES:
         # Plugins deliberately skip bundled flat-setting extraction and nested-key
         # validation.  Their declared model fields still matter to the manager:
         # a plugin may legitimately own ``retry_attempts`` or ``retry_delay``.
@@ -241,7 +275,9 @@ def _adapt_backend_settings(
 
     descriptor = get_descriptor(backend_type)
     settings_cls = _load_resolver_settings_class(descriptor)
-    if not isinstance(settings_cls, type) or not issubclass(settings_cls, BaseModel):
+    if not issubclass(type(settings_cls), type) or not issubclass(
+        cast("type[Any]", settings_cls), BaseModel
+    ):
         return _merge_connection_manager_settings(
             settings,
             {},
@@ -250,15 +286,15 @@ def _adapt_backend_settings(
         )
 
     env_prefix = settings_cls.model_config.get("env_prefix")
-    if not isinstance(env_prefix, str) or not env_prefix:
+    if type(env_prefix) is not str or not env_prefix:
         return _merge_connection_manager_settings(
             settings,
             {},
             nested_settings,
-            frozenset(settings_cls.model_fields),
+            _model_field_names(settings_cls),
         )
 
-    field_names = frozenset(settings_cls.model_fields)
+    field_names = _model_field_names(settings_cls)
     allowed_nested_names = field_names | _CONNECTION_MANAGER_SETTING_NAMES
     for setting_name in nested_settings:
         if type(setting_name) is not str or setting_name not in allowed_nested_names:
@@ -271,8 +307,8 @@ def _adapt_backend_settings(
         for field_name in field_names
     }
     flat_settings: dict[str, Any] = {}
-    if isinstance(settings, Mapping):
-        for setting_name, value in settings.items():
+    if issubclass(type(settings), Mapping):
+        for setting_name, value in cast("Mapping[str, Any]", settings).items():
             if type(setting_name) is not str:
                 continue
             normalized_name = setting_name.upper()
@@ -456,7 +492,12 @@ def _unknown_backend_setting(
         if suggestions and suggestions[0] in _SAFE_BACKEND_SETTING_HINTS
         else ""
     )
-    scope = "bundled backend" if backend_type in _BUNDLED_BACKEND_TYPES else "backend"
+    backend_type_name = _exact_backend_type_name(backend_type)
+    scope = (
+        "bundled backend"
+        if backend_type_name is not None and backend_type_name in _BUNDLED_BACKEND_TYPES
+        else "backend"
+    )
     return ConfigurationError(
         f"Unknown {scope} setting.{suggestion}",
         setting_name="backend_settings",
@@ -485,7 +526,7 @@ def _normalize_backend_type(value: object, setting_name: str) -> str:
     Raises:
         ConfigurationError: If ``value`` does not map to a registered backend.
     """
-    if isinstance(value, BackendType):
+    if type(value) is BackendType:
         return value.value
     if type(value) is not str:
         raise ConfigurationError(
