@@ -286,6 +286,37 @@ def test_T2b_connect_deadline_truncation_reports_attempts_made(mocker):
     assert fake.connect_calls == 1
 
 
+def test_T2b_deadline_truncation_emits_no_unperformed_retry(mocker):
+    """Deadline truncation must not report an on_retry for a retry that never ran."""
+    from scrapy_extension.exceptions import BackendConnectionError
+
+    retries: list[tuple[str, int]] = []
+
+    class Recorder:
+        def on_connect(self, bt: str) -> None:
+            pass
+
+        def on_disconnect(self, bt: str, reason: object) -> None:
+            pass
+
+        def on_retry(self, bt: str, attempt: int) -> None:
+            retries.append((bt, attempt))
+
+        def on_error(self, operation: str, error: BaseException) -> None:
+            pass
+
+    fake = FakeBackend(connect_failures=99)
+    m = _manager_with_backend(fake)
+    mocker.patch.object(m, "_reactor_io_timeout", return_value=0.0)
+    m.set_monitor(Recorder())  # type: ignore[arg-type]
+
+    with pytest.raises(BackendConnectionError):
+        m.connect()
+
+    assert fake.connect_calls == 1
+    assert retries == []
+
+
 def test_T5_connect_exhaustion_emits_on_error_monitor(patch_sleep_random):
     """T5: attempts exhaustion buffers an ``on_error("connect", ...)`` event."""
     from scrapy_extension.exceptions import BackendConnectionError

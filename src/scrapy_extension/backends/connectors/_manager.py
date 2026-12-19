@@ -2093,16 +2093,6 @@ class ConnectionManager:
                     "Connection attempt failed.",
                 )
                 if attempt < retry_attempts:
-                    # Record each retry while its transaction is serialized. User
-                    # callbacks are dispatched only after ``_connect_lock`` is released;
-                    # ``attempt`` here is the 0-based just-failed index, so the public
-                    # retry number is 1-based.
-                    monitor_events.append(
-                        (
-                            "on_retry",
-                            (str(self._backend_type_for_operations()), attempt + 1),
-                        )
-                    )
                     remaining = retry_deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -2122,6 +2112,17 @@ class ConnectionManager:
                                 backend_type=str(self._backend_type_for_operations()),
                             )
                         break
+                    # Record the retry only after the backoff completes and the
+                    # next attempt will actually start. User callbacks are
+                    # dispatched only after ``_connect_lock`` is released;
+                    # ``attempt`` here is the 0-based just-failed index, so the
+                    # public retry number is 1-based.
+                    monitor_events.append(
+                        (
+                            "on_retry",
+                            (str(self._backend_type_for_operations()), attempt + 1),
+                        )
+                    )
                 continue
 
             _log_diagnostic(
