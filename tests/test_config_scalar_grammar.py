@@ -23,6 +23,7 @@ from scrapy_extension.settings import (
     Settings,
     SqsSettings,
 )
+from tests._package_frames import is_package_frame
 
 _BUNDLED_BOOL_FIELDS: tuple[tuple[type[Any], str, str], ...] = (
     (Settings, "dedup_strict", "SCRAPY_DEDUP_STRICT"),
@@ -291,7 +292,7 @@ def test_model_validate_redacts_rejected_scalar_without_mutating_input() -> None
     assert marker not in repr(error.__dict__)
     assert marker not in "".join(traceback.format_exception(error))
     for frame, _ in traceback.walk_tb(error.__traceback__):
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
 
 
@@ -314,7 +315,7 @@ def test_model_validate_redacts_pydantic_input_for_rejected_scalar() -> None:
     assert marker not in error.json()
     assert marker not in "".join(traceback.format_exception(error))
     for frame, _ in traceback.walk_tb(error.__traceback__):
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
 
 

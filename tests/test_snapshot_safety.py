@@ -35,6 +35,7 @@ from scrapy_extension.settings import (
     ElasticSearchSettings,
     MemcachedSettings,
 )
+from tests._package_frames import is_package_frame
 from tests._trace_subprocess import run_trace_probe_in_subprocess
 
 _KEY = "queue:snapshot:v3:0::1:q"
@@ -97,7 +98,7 @@ def _assert_public_error_graph_isolated(error: BaseException) -> None:
         trace = current.__traceback__
         while trace is not None:
             frame = trace.tb_frame
-            if "/src/scrapy_extension/" in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 assert _MARKER not in repr(frame.f_locals)
             trace = trace.tb_next
 
@@ -125,7 +126,7 @@ def _assert_package_frame_payloads_cleared(error: BaseException) -> None:
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             for name, value in frame.f_locals.items():
                 if name != "self":
                     _assert_no_owned_payload(value, set())

@@ -22,6 +22,7 @@ from scrapy_extension.storage.strategies import (
     create_storage_strategy,
 )
 from scrapy_extension.storage.strategies import batched as batched_module
+from tests._package_frames import is_package_frame
 
 
 class _ExceptionContextHandler(logging.Handler):
@@ -83,7 +84,7 @@ def _assert_batched_error_graph_is_redacted(
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert_value_is_redacted(frame.f_locals)
         trace = trace.tb_next
 

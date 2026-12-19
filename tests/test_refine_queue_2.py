@@ -26,6 +26,7 @@ from scrapy_extension.queue.snapshot import (
     SnapshotRepository,
     SnapshotRepositoryError,
 )
+from tests._package_frames import is_package_frame
 
 _LEGACY_SNAPSHOT_KEY = "queue:snapshot:q"
 _SNAPSHOT_KEY = "queue:snapshot:v3:0::1:q"
@@ -39,7 +40,7 @@ def _assert_package_frames_clear(error: BaseException, marker: str) -> None:
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             inspected += 1
             assert marker not in repr(frame.f_locals)
         trace = trace.tb_next

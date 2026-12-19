@@ -11,6 +11,7 @@ import pytest
 from pydantic import SecretStr
 
 from scrapy_extension.exceptions import BackendConnectionError, ConfigurationError
+from tests._package_frames import is_package_frame
 
 _MARKER = "direct-backend-config-redaction-marker"
 
@@ -35,7 +36,7 @@ def _assert_package_traceback_is_redacted(error: BaseException, marker: str) -> 
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             locals_snapshot = frame.f_locals
             assert marker not in repr(locals_snapshot)
             for local in locals_snapshot.values():

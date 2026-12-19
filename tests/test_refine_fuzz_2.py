@@ -95,6 +95,7 @@ from scrapy_extension.settings import (
     Settings,
     SqsSettings,
 )
+from tests._package_frames import is_package_frame
 
 
 def _hyp(max_examples: int) -> settings:
@@ -186,8 +187,7 @@ def _assert_no_marker_in_package_frames(error: BaseException, marker: str) -> No
     tb = error.__traceback__
     while tb is not None:
         frame = tb.tb_frame
-        filename = Path(frame.f_code.co_filename).as_posix()
-        if "/src/scrapy_extension/" in filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
             assert not _graph_contains(frame.f_locals, marker)
         tb = tb.tb_next
@@ -1353,8 +1353,7 @@ def _assert_frame_reprs_clean(error: BaseException, marker: str) -> None:
     tb = error.__traceback__
     while tb is not None:
         frame = tb.tb_frame
-        filename = Path(frame.f_code.co_filename).as_posix()
-        if "/src/scrapy_extension/" in filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
         tb = tb.tb_next
 

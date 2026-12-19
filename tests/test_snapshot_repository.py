@@ -19,6 +19,7 @@ from scrapy_extension.queue.snapshot import (
     SnapshotRepository,
     SnapshotRepositoryError,
 )
+from tests._package_frames import is_package_frame
 
 _KEY = "queue:snapshot:v3:0::1:q"
 _SECRET_MARKER = "snapshot-buffer-private-marker"
@@ -59,7 +60,7 @@ def _assert_package_frames_cleared(error: BaseException) -> None:
     current = error.__traceback__
     while current is not None:
         frame = current.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             for name, value in frame.f_locals.items():
                 # Repository ownership intentionally reaches backend state. The
                 # terminal boundary must instead remove secret operation locals.

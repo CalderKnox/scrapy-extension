@@ -11,6 +11,7 @@ from redis.exceptions import RedisError
 from scrapy_extension.backends.redis import RedisBackend
 from scrapy_extension.exceptions import QueueError
 from scrapy_extension.settings import RedisSettings
+from tests._package_frames import is_package_frame
 
 _MARKER = "round44-redis-queue-private-marker"
 
@@ -74,7 +75,7 @@ def _assert_terminal_queue_error_is_redacted(error: QueueError, marker: str) -> 
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             for value in frame.f_locals.values():
                 _assert_value_graph_is_redacted(value, marker)
         trace = trace.tb_next

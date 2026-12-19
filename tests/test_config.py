@@ -13,6 +13,7 @@ from scrapy_extension.settings import (
     RedisSettings,
     Settings,
 )
+from tests._package_frames import is_package_frame
 
 
 def _assert_package_traceback_locals_are_redacted(
@@ -23,7 +24,7 @@ def _assert_package_traceback_locals_are_redacted(
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
         trace = trace.tb_next
 

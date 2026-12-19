@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 
 import scrapy_extension.queue.snapshot as snapshot_module
+from tests._package_frames import is_package_frame
 
 _KEY = "queue:snapshot:v3:0::1:q"
 _SCHEMA = "scrapy-extension.queue-strategy-snapshot"
@@ -192,7 +193,7 @@ def test_marker_helper_control_interruption_clears_payload_locals(
     inspected = 0
     while traceback is not None:
         frame = traceback.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             inspected += 1
             assert marker.decode() not in repr(frame.f_locals)
         traceback = traceback.tb_next

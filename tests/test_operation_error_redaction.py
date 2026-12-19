@@ -41,6 +41,7 @@ from scrapy_extension.exceptions import (
     StorageError,
 )
 from scrapy_extension.settings import PulsarSettings, SqsSettings
+from tests._package_frames import is_package_frame
 
 _MARKER = "round42a-private-marker"
 _FORWARDED_MARKER = "round43b-forwarded-private-marker"
@@ -103,7 +104,7 @@ def _assert_operation_error_is_redacted(error: BaseException, marker: str) -> No
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
             for value in frame.f_locals.values():
                 _assert_value_is_redacted(value, marker)

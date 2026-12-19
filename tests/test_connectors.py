@@ -19,6 +19,7 @@ from scrapy_extension.exceptions import (
     ConfigurationError,
     QueueError,
 )
+from tests._package_frames import is_package_frame
 
 # Expected concrete class name per BackendType. Asserting ``type(backend).__name__``
 # (in addition to ``backend.backend_type``) catches a case block wiring the WRONG
@@ -47,7 +48,7 @@ def _assert_package_traceback_locals_are_redacted(
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             locals_snapshot = frame.f_locals
             assert marker not in repr(locals_snapshot)
             for local in locals_snapshot.values():

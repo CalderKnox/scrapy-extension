@@ -29,11 +29,11 @@ from scrapy_extension.utils._config import (
 )
 from scrapy_extension.utils.identity import resolve_identity_template
 from scrapy_extension.utils.reactor import defer_to_thread_ordered
+from tests._package_frames import is_package_frame
 
 pytestmark = pytest.mark.unit
 
 _MARKER = "AKIAABCDEFGHIJKLMNOP"
-_PACKAGE_SOURCE_MARKER = "/src/scrapy_extension/"
 
 
 def _chain(error: BaseException) -> list[BaseException]:
@@ -58,7 +58,7 @@ def _package_frame_leaks(error: BaseException, marker: str) -> list[str]:
         trace = current.__traceback__
         while trace is not None:
             frame = trace.tb_frame
-            if _PACKAGE_SOURCE_MARKER in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 rendered = repr(frame.f_locals)
                 if marker in rendered:
                     leaks.append(f"{frame.f_code.co_filename}:{frame.f_code.co_name}")

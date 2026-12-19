@@ -36,6 +36,7 @@ from scrapy_extension.exceptions.base import (
     _redact_setting_value,
     _secret_text,
 )
+from tests._package_frames import is_package_frame
 
 
 def _exception_library_graph(error: BaseException) -> list[object]:
@@ -43,7 +44,7 @@ def _exception_library_graph(error: BaseException) -> list[object]:
     roots: list[object] = [error]
     trace = error.__traceback__
     while trace is not None:
-        if "/src/scrapy_extension/" in trace.tb_frame.f_code.co_filename:
+        if is_package_frame(trace.tb_frame.f_code.co_filename):
             roots.append(dict(trace.tb_frame.f_locals))
         trace = trace.tb_next
 

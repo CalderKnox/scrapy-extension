@@ -28,6 +28,7 @@ from scrapy_extension.exceptions import (
 )
 from scrapy_extension.queue.strategies.base import QueueStrategy, _BoundQueueAckToken
 from scrapy_extension.schedule.scheduler import BackendScheduler
+from tests._package_frames import is_package_frame
 
 
 class _Settings:
@@ -467,7 +468,7 @@ def test_later_manager_revalidates_mutated_flags_with_static_redaction(
     assert marker not in "".join(traceback.format_exception(error))
     trace = error.__traceback__
     while trace is not None:
-        if "/src/scrapy_extension/" in trace.tb_frame.f_code.co_filename:
+        if is_package_frame(trace.tb_frame.f_code.co_filename):
             for value in trace.tb_frame.f_locals.values():
                 _assert_value_graph_is_redacted(value, marker)
         trace = trace.tb_next
@@ -1585,7 +1586,7 @@ def _assert_terminal_queue_error_is_redacted(error: QueueError, marker: str) -> 
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             for value in frame.f_locals.values():
                 _assert_value_graph_is_redacted(value, marker)
         trace = trace.tb_next

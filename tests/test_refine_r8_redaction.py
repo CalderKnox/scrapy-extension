@@ -46,9 +46,9 @@ from scrapy_extension.exceptions.base import (
     _redact_setting_value,
     _secret_text,
 )
+from tests._package_frames import is_package_frame
 
 _REDACTED = "***REDACTED***"
-_PACKAGE_SOURCE_MARKER = "/src/scrapy_extension/"
 
 
 def _graph_contains(root: object, marker: str) -> bool:
@@ -123,7 +123,7 @@ def _package_frame_locals(error: BaseException) -> list[tuple[str, dict[str, obj
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if _PACKAGE_SOURCE_MARKER in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             frames.append((frame.f_code.co_name, dict(frame.f_locals)))
         trace = trace.tb_next
     return frames

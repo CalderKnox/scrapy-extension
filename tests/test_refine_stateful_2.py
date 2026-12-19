@@ -53,6 +53,7 @@ from scrapy_extension.pipeline.pipeline import BackendPipeline
 from scrapy_extension.queue.queue import BackendQueue
 from scrapy_extension.settings import KafkaSettings, RedisSettings, Settings
 from scrapy_extension.storage.strategies import StorageStrategy
+from tests._package_frames import is_package_frame
 
 _STATE_SETTINGS = settings(
     max_examples=70,
@@ -1595,7 +1596,7 @@ class _SettingsMachine(RuleBasedStateMachine):
         trace = error.__traceback__
         while trace is not None:
             frame = trace.tb_frame
-            if "/src/scrapy_extension/" in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 assert marker not in repr(frame.f_locals)
             trace = trace.tb_next
 

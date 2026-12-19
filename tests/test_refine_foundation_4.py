@@ -16,6 +16,7 @@ from scrapy_extension.exceptions import (
 from scrapy_extension.settings import MemcachedSettings, Settings
 from scrapy_extension.settings._redacted import RedactedBaseSettings
 from scrapy_extension.settings.memcached import validate_memcached_timeout
+from tests._package_frames import is_package_frame
 
 _REDACTED = "***REDACTED***"
 
@@ -26,7 +27,7 @@ def _package_frame_locals(error: BaseException) -> list[tuple[str, dict[str, obj
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             frames.append((frame.f_code.co_name, dict(frame.f_locals)))
         trace = trace.tb_next
     return frames

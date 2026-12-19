@@ -34,6 +34,7 @@ from scrapy_extension.backends.base import (
     _safe_diagnostic_value,
     _validate_ttl,
 )
+from tests._package_frames import is_package_frame
 
 _MARKER = "round8-secret-marker"
 
@@ -118,7 +119,7 @@ def _package_frames_with_marker(error: BaseException, marker: str) -> list[str]:
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             if marker in repr(frame.f_locals):
                 leaked.append(frame.f_code.co_name)
         trace = trace.tb_next

@@ -47,11 +47,11 @@ from scrapy_extension.queue.strategies.throttle import ThrottleQueueStrategy
 from scrapy_extension.queue.strategies.time_wheel import TimeWheelQueueStrategy
 from scrapy_extension.queue.strategies.work_stealing import WorkStealingQueueStrategy
 from scrapy_extension.storage.strategies.batched import BatchedStorageStrategy
+from tests._package_frames import is_package_frame
 
 pytestmark = pytest.mark.unit
 
 _MARKER = "AKIAABCDEFGHIJKLMNOP"
-_PACKAGE_SOURCE_MARKER = "/src/scrapy_extension/"
 _MANAGER = type("Manager", (), {"backend_type": "redis"})()
 
 
@@ -157,7 +157,7 @@ def _package_frame_leaks(error: BaseException, marker: str) -> list[str]:
         trace = _base_attr(current, "__traceback__")
         while trace is not None:
             frame = trace.tb_frame
-            if _PACKAGE_SOURCE_MARKER in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 try:
                     rendered = repr(frame.f_locals)
                 except BaseException:

@@ -25,6 +25,7 @@ from scrapy_extension.exceptions import (
 from scrapy_extension.pipeline.pipeline import BackendPipeline
 from scrapy_extension.storage.strategies import BatchedStorageStrategy
 from scrapy_extension.storage.strategies import batched as batched_module
+from tests._package_frames import is_package_frame
 
 
 def _assert_pipeline_value_is_redacted(
@@ -76,7 +77,7 @@ def _assert_pipeline_public_error_is_redacted(
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             _assert_pipeline_value_is_redacted(frame.f_locals, marker)
         trace = trace.tb_next
 

@@ -13,6 +13,7 @@ from scrapy_extension.exceptions import SerializationError
 from scrapy_extension.exceptions._redaction import serialization_error_boundary
 from scrapy_extension.pipeline.pipeline import BackendPipeline
 from scrapy_extension.queue.queue import BackendQueue
+from tests._package_frames import is_package_frame
 
 _MARKER = "round45-serialization-private-marker"
 
@@ -62,7 +63,7 @@ def _assert_terminal_error_is_redacted(error: BaseException, marker: str) -> Non
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             _assert_value_graph_is_redacted(frame.f_locals, marker)
         trace = trace.tb_next
 

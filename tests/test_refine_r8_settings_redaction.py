@@ -25,13 +25,14 @@ from scrapy_extension.settings._redacted import (
     _settings_message_is_safe,
     _trusted_settings_fields,
 )
+from tests._package_frames import is_package_frame
 
 pytestmark = pytest.mark.unit
 
 
 def _assert_marker_not_in_package_frames(error: BaseException, marker: str) -> None:
     for frame, _ in traceback.walk_tb(error.__traceback__):
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
 
 

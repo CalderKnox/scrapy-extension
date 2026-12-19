@@ -75,6 +75,7 @@ from scrapy_extension.settings import (
     RocketMQSettings,
     SqsSettings,
 )
+from tests._package_frames import is_package_frame
 
 _BACKENDS: dict[str, tuple[type[Any], type[Any]]] = {
     "redis": (RedisBackend, RedisSettings),
@@ -202,7 +203,7 @@ def _assert_redacted_terminal_error(error: BaseException, marker: str) -> None:
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
         trace = trace.tb_next
 

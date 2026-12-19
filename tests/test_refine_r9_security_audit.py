@@ -60,13 +60,13 @@ from scrapy_extension.utils._config import (
 )
 from scrapy_extension.utils.identity import resolve_identity_template
 from scrapy_extension.utils.reactor import defer_to_thread_ordered
+from tests._package_frames import is_package_frame
 
 pytestmark = pytest.mark.unit
 
 # Credential-shaped AWS access-key id: recognised by the exception redaction
 # regexes, so any surviving copy is unambiguously a redaction gap.
 _MARKER = "AKIAABCDEFGHIJKLMNOP"
-_PACKAGE_SOURCE_MARKER = "/src/scrapy_extension/"
 
 
 def _base_attr(error: BaseException, name: str) -> Any:
@@ -152,7 +152,7 @@ def _package_frame_leaks(
         trace = _base_attr(current, "__traceback__")
         while trace is not None:
             frame = trace.tb_frame
-            if _PACKAGE_SOURCE_MARKER in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 try:
                     rendered = repr(frame.f_locals)
                 except BaseException:

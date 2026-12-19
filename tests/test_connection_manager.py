@@ -32,6 +32,7 @@ from scrapy_extension.exceptions import (
     ConfigurationError,
     QueueError,
 )
+from tests._package_frames import is_package_frame
 
 
 def _assert_package_traceback_locals_are_redacted(
@@ -42,7 +43,7 @@ def _assert_package_traceback_locals_are_redacted(
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             locals_snapshot = frame.f_locals
             assert marker not in repr(locals_snapshot)
             for local in locals_snapshot.values():
@@ -2516,7 +2517,7 @@ def _assert_durable_push_error_is_redacted(error: BaseException, marker: str) ->
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
             for value in frame.f_locals.values():
                 _assert_durable_value_is_redacted(value, marker)

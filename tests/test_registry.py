@@ -36,6 +36,7 @@ from scrapy_extension.backends.registry import (
     has_capability,
 )
 from scrapy_extension.exceptions import ConfigurationError
+from tests._package_frames import is_package_frame
 
 # ---------------------------------------------------------------------------
 # Module-level registration callables.
@@ -192,7 +193,7 @@ def _assert_redacted_error(error: BaseException, *markers: str) -> None:
         trace = error.__traceback__
         while trace is not None:
             frame = trace.tb_frame
-            if "/src/scrapy_extension/" in frame.f_code.co_filename:
+            if is_package_frame(frame.f_code.co_filename):
                 locals_snapshot = frame.f_locals
                 assert marker not in repr(locals_snapshot)
                 for local in locals_snapshot.values():

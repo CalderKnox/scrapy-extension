@@ -26,6 +26,7 @@ from scrapy_extension.backends.base import (
 from scrapy_extension.backends.circuit_breaker import CircuitBreaker
 from scrapy_extension.backends.connectors import ConnectionManager
 from scrapy_extension.exceptions import BackendConnectionError, ConfigurationError
+from tests._package_frames import is_package_frame
 
 _MARKER = "AKIA-R9-CONNECTORS-SECRET-MARKER"
 
@@ -156,7 +157,7 @@ def _assert_clean_error(error: BaseException, marker: str) -> None:
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
-        if "/src/scrapy_extension/" in frame.f_code.co_filename:
+        if is_package_frame(frame.f_code.co_filename):
             assert marker not in repr(frame.f_locals)
         trace = trace.tb_next
 

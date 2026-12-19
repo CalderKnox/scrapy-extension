@@ -19,6 +19,7 @@ from scrapy_extension.backends.mongodb import (
 )
 from scrapy_extension.exceptions import QueueError
 from scrapy_extension.settings import MongoDBSettings
+from tests._package_frames import is_package_frame
 
 _QUEUE = "jobs"
 _MARKER = "mongodb-private-poison-marker"
@@ -335,7 +336,7 @@ def test_push_rebuilds_bson_encoding_failures_without_document_graph(
     assert marker not in "".join(traceback.format_exception(error))
     trace = error.__traceback__
     while trace is not None:
-        if "/src/scrapy_extension/" in trace.tb_frame.f_code.co_filename:
+        if is_package_frame(trace.tb_frame.f_code.co_filename):
             assert marker not in repr(trace.tb_frame.f_locals)
         trace = trace.tb_next
 
