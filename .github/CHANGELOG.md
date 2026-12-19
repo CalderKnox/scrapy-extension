@@ -30,6 +30,8 @@ capability selection.
 
 ### Changed
 
+- MongoDB write-concern settings retain their documented distinction: `w`
+  accepts surrounding whitespace, while `w_timeout_ms` rejects surrounding whitespace.
 - Configuration and component settings share one canonical scalar grammar and
   consistently validate transport, TLS, timeout, and backend-specific policies.
 - Elasticsearch mappings, queue-name limits, quarantine behavior, and delete
