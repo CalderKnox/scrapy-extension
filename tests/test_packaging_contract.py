@@ -25,6 +25,28 @@ _REQUIRED_SOURCE_ENTRIES = {
     "uv.lock",
 }
 _REQUIRED_EXCLUDES = {
+    "**/.coverage",
+    "**/.benchmarks/**",
+    "**/.hypothesis/**",
+    "**/.ruff_cache/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.crt",
+    "**/*.cer",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/.secrets/**",
+    "**/credentials/**",
+    "**/secrets/**",
+    "**/local-settings.*",
+    "**/aidlc/**",
+    "**/.aidlc/**",
+    "**/.vscode/**",
+    "**/htmlcov/**",
+    "**/.packaging-canary*/**",
     "**/.claude/**",
     "**/.claude-flow/**",
     "**/.codegraph/**",
@@ -178,6 +200,65 @@ def _ci_manifest_guard_pattern() -> re.Pattern[str]:
     match = re.search(r"forbidden='([^']+)'", run)
     assert match is not None, "manifest guard regex not found"
     return re.compile(match.group(1), re.IGNORECASE)
+
+
+def _release_manifest_guard_pattern() -> re.Pattern[str]:
+    workflow = yaml.safe_load(
+        (_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    run = next(
+        step["run"]
+        for step in workflow["jobs"]["build"]["steps"]
+        if "forbidden='" in str(step.get("run", ""))
+    )
+    match = re.search(r"forbidden='([^']+)'", run)
+    assert match is not None, "release manifest guard regex not found"
+    return re.compile(match.group(1), re.IGNORECASE)
+
+
+def _sample_for_source_exclude(pattern: str) -> str:
+    tail = pattern
+    if tail.startswith("./"):
+        tail = tail[2:]
+    elif tail.startswith("**/"):
+        tail = "nested/" + tail[3:]
+    tail = tail.replace("**", "nested")
+
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token == "*":
+            return "sample"
+        if token.startswith("[") and token.endswith("]"):
+            return token[1].lower()
+        return token
+
+    sample = re.sub(r"\*+|\[[^\]]+\]", replace_token, tail)
+    if sample.endswith(".dbsample"):
+        sample = sample[: -len("sample")]
+    return f"scrapy_extension-0.1.0/{sample}"
+
+
+def test_every_source_exclude_is_enforced_by_manifest_guards() -> None:
+    tool = _pyproject()["tool"]
+    assert isinstance(tool, dict)
+    uv = tool["uv"]
+    assert isinstance(uv, dict)
+    build = uv["build-backend"]
+    assert isinstance(build, dict)
+    excludes = build["source-exclude"]
+    assert isinstance(excludes, list)
+
+    ci_guard = _ci_manifest_guard_pattern()
+    release_guard = _release_manifest_guard_pattern()
+    assert ci_guard.pattern == release_guard.pattern
+    misses: list[str] = []
+    for pattern in excludes:
+        sample = _sample_for_source_exclude(pattern)
+        if not ci_guard.search(sample):
+            misses.append(f"{pattern} -> {sample}")
+    assert not misses, "manifest guard misses source-exclude samples: " + ", ".join(
+        misses
+    )
 
 
 def test_ci_manifest_guard_rejects_forbidden_and_allows_package_files() -> None:

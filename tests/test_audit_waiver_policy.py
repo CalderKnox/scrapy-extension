@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -28,8 +28,11 @@ def _policy_checkout(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_checked_in_waiver_matches_lock_and_fixture_before_expiry() -> None:
-    assert validate_waivers(_ROOT, today=date(2026, 12, 30)) == ["PYSEC-2017-83"]
+def test_checked_in_waiver_matches_lock_and_fixture_while_current() -> None:
+    # Use the same clock as the CI check so an expired checked-in waiver
+    # fails the unit suite instead of staying hidden behind a pinned date.
+    today = datetime.now(UTC).date()
+    assert validate_waivers(_ROOT, today=today) == ["PYSEC-2017-83"]
 
 
 def test_waiver_fails_on_expiry_date() -> None:
