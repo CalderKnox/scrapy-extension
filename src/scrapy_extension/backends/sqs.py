@@ -30,7 +30,7 @@ import re
 import threading
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
@@ -186,7 +186,7 @@ def _length_prefixed_digest(
     digest = hashlib.blake2s(digest_size=digest_size)
     digest.update(domain)
     for part in (prefix, queue_name):
-        encoded = part.encode("utf-8")
+        encoded = part.encode("utf-8", "surrogatepass")
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
     return digest.hexdigest()
@@ -285,38 +285,46 @@ class _SqsQueueLifecycle:
         self.epoch = 0
 
     @contextmanager
-    def operation(self) -> Iterator[int]:
+    def operation(self) -> Generator[int, None, None]:
         """Enter a normal operation, waiting only for a destructive clear."""
-        with self._condition:
-            while self._clearing:
-                self._condition.wait()
-            self._active_operations += 1
-            epoch = self.epoch
+        acquired = False
+        epoch = 0
         try:
+            with self._condition:
+                while self._clearing:
+                    self._condition.wait()
+                self._active_operations += 1
+                acquired = True
+                epoch = self.epoch
             yield epoch
         finally:
-            with self._condition:
-                self._active_operations -= 1
-                if self._active_operations == 0:
-                    self._condition.notify_all()
+            if acquired:
+                with self._condition:
+                    self._active_operations -= 1
+                    if self._active_operations == 0:
+                        self._condition.notify_all()
 
     @contextmanager
-    def destructive_operation(self) -> Iterator[int]:
+    def destructive_operation(self) -> Generator[int, None, None]:
         """Exclude normal operations, advance the epoch, and hold the barrier."""
-        with self._condition:
-            while self._clearing:
-                self._condition.wait()
-            self._clearing = True
-            while self._active_operations:
-                self._condition.wait()
-            self.epoch += 1
-            epoch = self.epoch
+        acquired = False
+        epoch = 0
         try:
+            with self._condition:
+                while self._clearing:
+                    self._condition.wait()
+                self._clearing = True
+                acquired = True
+                while self._active_operations:
+                    self._condition.wait()
+                self.epoch += 1
+                epoch = self.epoch
             yield epoch
         finally:
-            with self._condition:
-                self._clearing = False
-                self._condition.notify_all()
+            if acquired:
+                with self._condition:
+                    self._clearing = False
+                    self._condition.notify_all()
 
 
 class _SqsAckToken:
@@ -498,8 +506,6 @@ class SqsBackend(Backend, QueueBackend):
         # operations use only the generation captured by a lease.
         self._client: Any = None
         self._queue_urls: dict[str, str] = {}
-        self._queue_lifecycles: dict[str, _SqsQueueLifecycle] = {}
-        self._queue_lifecycles_lock = threading.Lock()
         self._in_flight: set[_SqsAckToken] = set()
         self._in_flight_lock = threading.Lock()
         # R14-E: one-shot guard for the in-flight-set-overflow warning.
@@ -627,8 +633,6 @@ class SqsBackend(Backend, QueueBackend):
                         self._generation = generation
                         self._client = candidate
                         self._queue_urls = generation.queue_urls
-                        self._queue_lifecycles = generation.queue_lifecycles
-                        self._queue_lifecycles_lock = generation.cache_lock
                     self._generation_condition.notify_all()
             except BaseException as error:
                 # ``session.client`` has already opened the candidate by the time a
@@ -695,7 +699,7 @@ class SqsBackend(Backend, QueueBackend):
                 pass
 
     @contextmanager
-    def _disconnect_barrier(self) -> Iterator[bool]:
+    def _disconnect_barrier(self) -> Generator[bool, None, None]:
         """Own teardown without allowing same-thread lifecycle deadlocks."""
         current_thread = threading.get_ident()
         with self._generation_condition:
@@ -759,8 +763,6 @@ class SqsBackend(Backend, QueueBackend):
                     self._generation = None
                 self._client = None
                 self._queue_urls = {}
-                self._queue_lifecycles = {}
-                self._queue_lifecycles_lock = threading.Lock()
                 while generation is not None and generation.active_leases:
                     try:
                         self._generation_condition.wait()
@@ -796,7 +798,7 @@ class SqsBackend(Backend, QueueBackend):
         *,
         generation_key: object | None = None,
         queue_name: str | None = None,
-    ) -> Iterator[_SqsClientGeneration | None]:
+    ) -> Generator[_SqsClientGeneration | None, None, None]:
         """Lease one complete generation, or return None for a retired token."""
         with self._generation_condition:
             generation = self._generation
@@ -982,13 +984,6 @@ class SqsBackend(Backend, QueueBackend):
                 queue_name=queue_name,
                 operation=operation,
             ) from error
-
-    def _queue_lifecycle(self, queue_url: str) -> _SqsQueueLifecycle:
-        """Return the stable lifecycle state for a physical SQS queue URL."""
-        with self._lease_generation("resolve_queue_lifecycle") as generation:
-            if generation is None:  # pragma: no cover - non-token lease is required
-                raise AssertionError("current SQS generation lease returned None")
-            return self._queue_lifecycle_for_generation(generation, queue_url)
 
     @staticmethod
     def _queue_lifecycle_for_generation(

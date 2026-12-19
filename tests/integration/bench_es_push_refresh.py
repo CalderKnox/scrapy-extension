@@ -10,7 +10,7 @@ per-push budget.
 
 Run (requires the compose ES broker up):
     SCRAPY_TEST_INTEGRATION=1 \
-    SCRAPY_TEST_ES_HOSTS=http://localhost:9200 uv run python \
+    SCRAPY_TEST_ES_HOSTS=http://localhost:9200 uv run --no-sync python \
         tests/integration/bench_es_push_refresh.py
 """
 

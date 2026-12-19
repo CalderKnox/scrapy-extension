@@ -11,7 +11,7 @@ import unicodedata
 from enum import Enum
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import Literal, NoReturn, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
@@ -20,6 +20,7 @@ from typing_extensions import Self
 from scrapy_extension.exceptions import configuration_error_boundary
 from scrapy_extension.exceptions.base import ConfigurationError
 from scrapy_extension.settings._endpoint_validation import (
+    _is_legacy_numeric_ipv4,
     has_invalid_percent_escape,
     parse_endpoint_port,
 )
@@ -63,11 +64,37 @@ _MONGODB_RESERVED_COLLECTION_ERROR = (
 )
 
 
+def _parse_mongodb_canonical_int(value: object) -> int | None:
+    """Parse canonical unsigned ASCII decimal text for write-concern fields."""
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return None
+    if len(text) > 1 and text[0] == "0":
+        return None
+    try:
+        return int(text, 10)
+    except ValueError:
+        return None
+
+
 @configuration_error_boundary(
     _MONGODB_CONFIGURATION_ERROR,
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_collection_domains(
+    queue_collection: object,
+    set_collection: object,
+    storage_collection: object,
+) -> tuple[str, str, str]:
+    """Public sanitized boundary for collection-domain validation."""
+    return _validate_mongodb_collection_domains(
+        queue_collection, set_collection, storage_collection
+    )
+
+
+def _validate_mongodb_collection_domains(
     queue_collection: object,
     set_collection: object,
     storage_collection: object,
@@ -126,10 +153,17 @@ def validate_mongodb_collection_domains(
 def validate_mongodb_write_concern(
     w: object, w_timeout_ms: object
 ) -> tuple[int | str, int | None]:
+    """Public sanitized boundary for write-concern validation."""
+    return _validate_mongodb_write_concern(w, w_timeout_ms)
+
+
+def _validate_mongodb_write_concern(
+    w: object, w_timeout_ms: object
+) -> tuple[int | str, int | None]:
     """Return a write concern whose completion confirms server acknowledgement."""
     normalized_w: int | str
     normalized_timeout: int | None
-    if isinstance(w, bool):
+    if type(w) is bool:
         raise ConfigurationError(
             "MongoDB w must be a positive integer or 'majority', not a boolean.",
             setting_name="w",
@@ -146,18 +180,12 @@ def validate_mongodb_write_concern(
         if candidate == "majority":
             normalized_w = candidate
         else:
-            numeric_w: int | None = None
-            invalid_w = False
-            try:
-                numeric_w = int(candidate, 10)
-            except ValueError:
-                invalid_w = True
-            if invalid_w:
+            numeric_w = _parse_mongodb_canonical_int(candidate)
+            if numeric_w is None:
                 raise ConfigurationError(
                     "MongoDB w must be a positive integer or 'majority'.",
                     setting_name="w",
                 )
-            assert numeric_w is not None
             if numeric_w < 1:
                 raise ConfigurationError(
                     "MongoDB mutations require an acknowledged write concern (w >= 1).",
@@ -172,7 +200,7 @@ def validate_mongodb_write_concern(
 
     if w_timeout_ms is None:
         normalized_timeout = None
-    elif isinstance(w_timeout_ms, bool):
+    elif type(w_timeout_ms) is bool:
         raise ConfigurationError(
             "MongoDB w_timeout_ms must be a non-negative integer or None.",
             setting_name="w_timeout_ms",
@@ -185,19 +213,8 @@ def validate_mongodb_write_concern(
             )
         normalized_timeout = w_timeout_ms
     elif type(w_timeout_ms) is str:
-        normalized_timeout = None
-        invalid_timeout = False
-        try:
-            normalized_timeout = int(w_timeout_ms.strip(), 10)
-        except ValueError:
-            invalid_timeout = True
-        if invalid_timeout:
-            raise ConfigurationError(
-                "MongoDB w_timeout_ms must be a non-negative integer or None.",
-                setting_name="w_timeout_ms",
-            )
-        assert normalized_timeout is not None
-        if normalized_timeout < 0:
+        normalized_timeout = _parse_mongodb_canonical_int(w_timeout_ms)
+        if normalized_timeout is None:
             raise ConfigurationError(
                 "MongoDB w_timeout_ms must be a non-negative integer or None.",
                 setting_name="w_timeout_ms",
@@ -272,6 +289,11 @@ _LOCAL_PLAINTEXT_BLOCKED_TOPOLOGY_OPTIONS: frozenset[str] = frozenset(
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_uri(value: object) -> str:
+    """Public sanitized boundary for MongoDB URI validation."""
+    return _validate_mongodb_uri(value)
+
+
+def _validate_mongodb_uri(value: object) -> str:
     """Require a safe MongoDB URI before it reaches the driver.
 
     MongoDB connection strings are later given verbatim to PyMongo.  Validate
@@ -281,7 +303,7 @@ def validate_mongodb_uri(value: object) -> str:
     if (
         type(value) is not str
         or not value
-        or not value.lower().startswith(_VALID_MONGO_SCHEMES)
+        or not value.startswith(_VALID_MONGO_SCHEMES)
     ):
         raise ConfigurationError(
             "uri must start with 'mongodb://' or 'mongodb+srv://'.",
@@ -322,6 +344,23 @@ def validate_mongodb_uri(value: object) -> str:
             setting_name="uri",
         )
     _validate_mongodb_uri_authority(parsed.scheme, parsed.netloc)
+    if parsed.path and parsed.path != "/":
+        raw_database = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+        decoded_database = unquote_plus(raw_database)
+        if any(character in decoded_database for character in '/ "$') or any(
+            unicodedata.category(character).startswith("C")
+            for character in decoded_database
+        ):
+            raise ConfigurationError("MongoDB URI is malformed.", setting_name="uri")
+    if parsed.query:
+        if "&" in parsed.query and ";" in parsed.query:
+            raise ConfigurationError("MongoDB URI is malformed.", setting_name="uri")
+        for segment in parsed.query.replace(";", "&").split("&"):
+            key, separator, _value = segment.partition("=")
+            if not separator or not key:
+                raise ConfigurationError(
+                    "MongoDB URI is malformed.", setting_name="uri"
+                )
     # PyMongo accepts both '&' and ';' separators. Keeping blank values avoids
     # a policy bypass such as ``?tlsInsecure=``.
     option_names = {name for name, _value in _mongodb_uri_option_pairs(parsed.query)}
@@ -351,6 +390,11 @@ def validate_mongodb_uri(value: object) -> str:
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_database(value: object) -> str:
+    """Public sanitized boundary for database-name validation."""
+    return _validate_mongodb_database(value)
+
+
+def _validate_mongodb_database(value: object) -> str:
     """Validate the MongoDB database-name grammar and 63-byte wire limit."""
     if type(value) is not str or not value:
         raise ConfigurationError(
@@ -385,6 +429,11 @@ def validate_mongodb_database(value: object) -> str:
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_auth_source(value: object) -> str:
+    """Public sanitized boundary for auth-source validation."""
+    return _validate_mongodb_auth_source(value)
+
+
+def _validate_mongodb_auth_source(value: object) -> str:
     """Require a concrete authentication source before calling PyMongo."""
     if type(value) is not str or not value.strip():
         raise ConfigurationError(
@@ -399,6 +448,11 @@ def validate_mongodb_auth_source(value: object) -> str:
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_replica_set_name(value: object) -> str | None:
+    """Public sanitized boundary for replica-set name validation."""
+    return _validate_mongodb_replica_set_name(value)
+
+
+def _validate_mongodb_replica_set_name(value: object) -> str | None:
     """Require a concrete optional replica-set name for the driver kwarg."""
     if value is None:
         return None
@@ -432,10 +486,16 @@ def _normalize_mongodb_seed_host(host: str, setting_name: str) -> str:
         pass
 
     hostname = host[:-1] if host.endswith(".") else host
+    try:
+        ip_address(hostname)
+        canonical_ip_address = True
+    except ValueError:
+        canonical_ip_address = False
     labels = hostname.split(".")
     if (
         not hostname
         or len(hostname) > 253
+        or (_is_legacy_numeric_ipv4(hostname) and not canonical_ip_address)
         or any(
             not label
             or len(label) > 63
@@ -525,6 +585,13 @@ def _parse_mongodb_seed_endpoint(value: object, setting_name: str) -> tuple[str,
     _MONGODB_CONFIGURATION_FIELD_NAMES,
 )
 def validate_mongodb_seed_endpoints(
+    value: object, setting_name: str
+) -> tuple[str, ...]:
+    """Public sanitized boundary for seed endpoint validation."""
+    return _validate_mongodb_seed_endpoints(value, setting_name)
+
+
+def _validate_mongodb_seed_endpoints(
     value: object, setting_name: str
 ) -> tuple[str, ...]:
     """Validate and normalize a list of URI-safe replica/mongos seeds."""
@@ -625,6 +692,18 @@ def validate_mongodb_authentication(
     auth_mechanism: object,
     auth_source: object = "admin",
 ) -> bool:
+    """Public sanitized boundary for authentication validation."""
+    return _validate_mongodb_authentication(
+        username, password, auth_mechanism, auth_source
+    )
+
+
+def _validate_mongodb_authentication(
+    username: object,
+    password: object,
+    auth_mechanism: object,
+    auth_source: object = "admin",
+) -> bool:
     """Validate mechanism-specific authentication before driver construction."""
     if username is not None and (type(username) is not str or not username.strip()):
         raise ConfigurationError(
@@ -645,7 +724,7 @@ def validate_mongodb_authentication(
             "MongoDB auth_mechanism is unsupported.",
             setting_name="auth_mechanism",
         )
-    normalized_auth_source = validate_mongodb_auth_source(auth_source)
+    normalized_auth_source = _validate_mongodb_auth_source(auth_source)
     username_set = username is not None
     password_set = password_text is not None
 
@@ -734,7 +813,7 @@ def is_mongodb_direct_loopback_uri(uri: object) -> bool:
     for name, option_value in _mongodb_uri_option_pairs(parsed.query):
         if name in _LOCAL_PLAINTEXT_BLOCKED_TOPOLOGY_OPTIONS:
             return False
-        if name == "directconnection" and option_value.strip().lower() != "true":
+        if name == "directconnection" and option_value != "true":
             return False
     return True
 
@@ -798,14 +877,50 @@ def validate_mongodb_transport_security(
     tls_cert_file: object = None,
     tls_key_file: object = None,
 ) -> None:
+    """Public sanitized boundary for transport-security validation."""
+    _validate_mongodb_transport_security(
+        mode=mode,
+        uri=uri,
+        replica_set_members=replica_set_members,
+        mongos_routers=mongos_routers,
+        tls_enabled=tls_enabled,
+        tls_allow_invalid_certificates=tls_allow_invalid_certificates,
+        username=username,
+        password=password,
+        auth_mechanism=auth_mechanism,
+        auth_source=auth_source,
+        allow_remote_plaintext=allow_remote_plaintext,
+        tls_ca_file=tls_ca_file,
+        tls_cert_file=tls_cert_file,
+        tls_key_file=tls_key_file,
+    )
+
+
+def _validate_mongodb_transport_security(
+    *,
+    mode: MongoDBMode,
+    uri: str,
+    replica_set_members: object,
+    mongos_routers: object,
+    tls_enabled: object,
+    tls_allow_invalid_certificates: object,
+    username: object,
+    password: object,
+    auth_mechanism: object,
+    auth_source: object = "admin",
+    allow_remote_plaintext: object = False,
+    tls_ca_file: object = None,
+    tls_cert_file: object = None,
+    tls_key_file: object = None,
+) -> None:
     """Require verified TLS for remote authenticated MongoDB connections."""
     if type(mode) is not MongoDBMode:
         raise ConfigurationError("MongoDB mode is unsupported.", setting_name="mode")
-    normalized_uri = validate_mongodb_uri(uri)
-    normalized_replica_set_members = validate_mongodb_seed_endpoints(
+    normalized_uri = _validate_mongodb_uri(uri)
+    normalized_replica_set_members = _validate_mongodb_seed_endpoints(
         replica_set_members, "replica_set_members"
     )
-    normalized_mongos_routers = validate_mongodb_seed_endpoints(
+    normalized_mongos_routers = _validate_mongodb_seed_endpoints(
         mongos_routers, "mongos_routers"
     )
     if type(tls_enabled) is not bool:
@@ -849,6 +964,12 @@ def validate_mongodb_transport_security(
         ("tls_cert_file", tls_cert_file),
         ("tls_key_file", tls_key_file),
     )
+    for setting_name, value in tls_intent:
+        if value is not None and (type(value) is not str or not value.strip()):
+            raise ConfigurationError(
+                "MongoDB TLS certificate paths must be non-empty when set.",
+                setting_name=setting_name,
+            )
     if not sdk_tls_enabled:
         ignored_setting = next(
             (name for name, value in tls_intent if value is not None), None
@@ -863,11 +984,18 @@ def validate_mongodb_transport_security(
                 "tls_allow_invalid_certificates requires an SDK TLS mode.",
                 setting_name="tls_allow_invalid_certificates",
             )
+    if sdk_tls_enabled and tls_cert_file is not None and tls_key_file is not None:
+        raise ConfigurationError(
+            "MongoDB TLS uses a single combined certificate+key file "
+            "(tlsCertificateKeyFile); set tls_cert_file OR tls_key_file, "
+            "not both -- setting both silently drops the key.",
+            setting_name="tls_key_file",
+        )
     local_standalone_plaintext = (
         mode is MongoDBMode.STANDALONE
         and is_mongodb_direct_loopback_uri(normalized_uri)
     )
-    authenticated = validate_mongodb_authentication(
+    authenticated = _validate_mongodb_authentication(
         username, password, auth_mechanism, auth_source
     )
     if authenticated and not effective_tls and not local_standalone_plaintext:
@@ -1080,33 +1208,33 @@ class MongoDBSettings(RedactedBaseSettings):
     @classmethod
     def _normalize_write_concern(cls, value: object) -> int | str:
         """Normalize numeric environment text and reject bool before coercion."""
-        normalized, _timeout = validate_mongodb_write_concern(value, None)
+        normalized, _timeout = _validate_mongodb_write_concern(value, None)
         return normalized
 
     @field_validator("w_timeout_ms", mode="before")
     @classmethod
     def _reject_invalid_write_timeout(cls, value: object) -> int | None:
         """Reject booleans and negatives before pydantic can coerce them."""
-        _w, normalized = validate_mongodb_write_concern(1, value)
+        _w, normalized = _validate_mongodb_write_concern(1, value)
         return normalized
 
     @model_validator(mode="after")
     def _validate_write_concern(self) -> Self:
         """Require a server-acknowledged public mutation boundary."""
-        validate_mongodb_write_concern(self.w, self.w_timeout_ms)
+        _validate_mongodb_write_concern(self.w, self.w_timeout_ms)
         return self
 
     @field_validator("database", mode="before")
     @classmethod
     def _reject_blank_database(cls, value: str) -> str:
         """Keep construction and connection-time database checks identical."""
-        return validate_mongodb_database(value)
+        return _validate_mongodb_database(value)
 
     @field_validator("auth_source", mode="after")
     @classmethod
     def _reject_blank_auth_source(cls, value: str) -> str:
         """Keep construction and connection-time auth-source checks identical."""
-        return validate_mongodb_auth_source(value)
+        return _validate_mongodb_auth_source(value)
 
     @field_validator("username", mode="after")
     @classmethod
@@ -1154,24 +1282,24 @@ class MongoDBSettings(RedactedBaseSettings):
     @classmethod
     def _validate_replica_set_members(cls, value: list[str]) -> list[str]:
         """Allow only URI-safe replica-set seed endpoints."""
-        return list(validate_mongodb_seed_endpoints(value, "replica_set_members"))
+        return list(_validate_mongodb_seed_endpoints(value, "replica_set_members"))
 
     @field_validator("mongos_routers", mode="after")
     @classmethod
     def _validate_mongos_routers(cls, value: list[str]) -> list[str]:
         """Allow only URI-safe mongos seed endpoints."""
-        return list(validate_mongodb_seed_endpoints(value, "mongos_routers"))
+        return list(_validate_mongodb_seed_endpoints(value, "mongos_routers"))
 
     @field_validator("replica_set_name", mode="after")
     @classmethod
     def _validate_replica_set_name(cls, value: str | None) -> str | None:
         """Validate the optional driver ``replicaSet`` kwarg at construction."""
-        return validate_mongodb_replica_set_name(value)
+        return _validate_mongodb_replica_set_name(value)
 
     @model_validator(mode="after")
     def _validate_collection_domains(self) -> Self:
         """Keep queue, set, and storage documents in isolated collections."""
-        validate_mongodb_collection_domains(
+        _validate_mongodb_collection_domains(
             self.queue_collection,
             self.set_collection,
             self.storage_collection,
@@ -1181,7 +1309,7 @@ class MongoDBSettings(RedactedBaseSettings):
     @model_validator(mode="after")
     def _validate_authentication_and_transport_security(self) -> Self:
         """Require coherent authentication and verified remote transport."""
-        validate_mongodb_transport_security(
+        _validate_mongodb_transport_security(
             mode=self.mode,
             uri=self.uri,
             replica_set_members=self.replica_set_members,
@@ -1197,17 +1325,6 @@ class MongoDBSettings(RedactedBaseSettings):
             tls_cert_file=self.tls_cert_file,
             tls_key_file=self.tls_key_file,
         )
-        if (
-            (self.tls_enabled or self.mode is MongoDBMode.ATLAS)
-            and self.tls_cert_file is not None
-            and self.tls_key_file is not None
-        ):
-            raise ConfigurationError(
-                "MongoDB TLS uses a single combined certificate+key file "
-                "(tlsCertificateKeyFile); set tls_cert_file OR tls_key_file, "
-                "not both -- setting both silently drops the key.",
-                setting_name="tls_key_file",
-            )
         return self
 
     @field_validator("uri", mode="before")
@@ -1224,7 +1341,7 @@ class MongoDBSettings(RedactedBaseSettings):
         Raises:
             ConfigurationError: if ``uri`` does not start with a valid scheme.
         """
-        return validate_mongodb_uri(v)
+        return _validate_mongodb_uri(v)
 
     @model_validator(mode="after")
     def _validate_mode_requirements(self) -> Self:

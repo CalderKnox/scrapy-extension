@@ -15,7 +15,7 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -135,6 +135,40 @@ _MONGODB_QUEUE_POP_ERROR = "MongoDB queue pop failed."
 _MONGODB_QUEUE_LENGTH_ERROR = "MongoDB queue length read failed."
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
+_CLEANUP_ATTEMPTS = 3
+
+
+def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
+    """Run one idempotent cleanup action, retrying bounded control interrupts."""
+    pending: BaseException | None = None
+    for _ in range(_CLEANUP_ATTEMPTS):
+        try:
+            action()
+        except BaseException as error:
+            if pending is None:
+                pending = error
+        else:
+            return pending
+    return pending
+
+
+def _release_lease_token(
+    condition: threading.Condition,
+    tokens: set[object],
+    token: object,
+) -> None:
+    """Discard one lease token idempotently and wake teardown waiters."""
+
+    def release() -> None:
+        with condition:
+            tokens.discard(token)
+            condition.notify_all()
+
+    pending = _run_bounded_cleanup(release)
+    if pending is not None:
+        raise pending
+
+
 # MongoDB's ``number`` query alias excludes booleans. Decimal128 bounds retain
 # every finite BSON numeric value while excluding NaN and both infinities.
 _MONGODB_MAX_FINITE_PRIORITY = Decimal128("9.999999999999999999999999999999999E+6144")
@@ -178,18 +212,18 @@ def _validate_pop_arguments(
 def _validate_queue_push_arguments(
     _backend: object,
     queue_name: str,
-    _item: bytes,
+    item: bytes,
     priority: float = 0.0,
 ) -> None:
     """Reject priorities whose negated stored form is not a finite BSON number."""
     _validate_key_name(queue_name, "queue_name")
+    del item
     valid_priority = False
-    if not isinstance(priority, bool):
-        if isinstance(priority, int):
-            stored_priority = -priority
-            valid_priority = _BSON_INT64_MIN <= stored_priority <= _BSON_INT64_MAX
-        elif isinstance(priority, float):
-            valid_priority = math.isfinite(-priority)
+    if type(priority) is int:
+        stored_priority = -priority
+        valid_priority = _BSON_INT64_MIN <= stored_priority <= _BSON_INT64_MAX
+    elif type(priority) is float:
+        valid_priority = math.isfinite(-priority)
     if not valid_priority:
         raise ValueError("priority must be a finite non-boolean number")
 
@@ -382,11 +416,16 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         self._generation_condition = threading.Condition(self._connection_lock)
         self._lease_local = threading.local()
         self._generation: _MongoDBGeneration | None = None
-        self._active_leases = 0
+        self._lease_tokens: set[object] = set()
         self._connecting = False
         self._connect_owner: int | None = None
         self._disconnecting = False
         self._disconnect_owner: int | None = None
+
+    @property
+    def _active_leases(self) -> int:
+        """Return the number of operations currently holding a generation lease."""
+        return len(self._lease_tokens)
 
     @backend_connection_error_boundary(
         "Failed to connect to MongoDB.",
@@ -440,32 +479,78 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         )
                     self._generation_condition.wait()
                     continue
-                self._connecting = True
-                self._connect_owner = current_thread
+                # Reset diagnostic caches before claiming the startup fence so a
+                # cache-refresh failure cannot strand the fence in the claimed state.
                 self._refresh_connection_cache()
+                try:
+                    self._connecting = True
+                    self._connect_owner = current_thread
+                except BaseException:
+                    _run_bounded_cleanup(
+                        lambda: self._clear_connect_fence(current_thread)
+                    )
+                    raise
                 break
 
         try:
             generation, snapshot, client_kwargs = self._connect()
         except BaseException:
+            _run_bounded_cleanup(lambda: self._clear_connect_fence(current_thread))
+            raise
+
+        published = False
+        try:
             with self._generation_condition:
+                previous_mirrors = (
+                    self._generation,
+                    self._client,
+                    self._db,
+                    self._queue_collection,
+                    self._set_collection,
+                    self._storage_collection,
+                    self._client_kwargs,
+                    self._read_preference,
+                )
+                try:
+                    # Install every mirror before ``_client``; the ``_client``
+                    # assignment is the single ownership commit point gating admission
+                    # and teardown. An interruption before it restores the previous
+                    # mirrors and the unpublished client is closed below; one at/after
+                    # it preserves the complete live graph.
+                    self._generation = generation
+                    self._db = generation.database
+                    self._queue_collection = generation.queue_collection
+                    self._set_collection = generation.set_collection
+                    self._storage_collection = generation.storage_collection
+                    self._client_kwargs = client_kwargs.copy()
+                    self._read_preference = snapshot.read_preference
+                    self._client = generation.client
+                    published = True
+                except BaseException:
+                    if self._client is generation.client:
+                        published = True
+                    else:
+                        (
+                            self._generation,
+                            self._client,
+                            self._db,
+                            self._queue_collection,
+                            self._set_collection,
+                            self._storage_collection,
+                            self._client_kwargs,
+                            self._read_preference,
+                        ) = previous_mirrors
+                    raise
                 self._connecting = False
                 self._connect_owner = None
                 self._generation_condition.notify_all()
+        except BaseException:
+            # Publication interrupted by a process-control exception must still
+            # release the startup fence so peers are not wedged behind ``_connecting``.
+            _run_bounded_cleanup(lambda: self._clear_connect_fence(current_thread))
+            if not published:
+                self._close_client(generation.client, suppress_process_control=True)
             raise
-
-        with self._generation_condition:
-            self._generation = generation
-            self._client = generation.client
-            self._db = generation.database
-            self._queue_collection = generation.queue_collection
-            self._set_collection = generation.set_collection
-            self._storage_collection = generation.storage_collection
-            self._client_kwargs = client_kwargs.copy()
-            self._read_preference = snapshot.read_preference
-            self._connecting = False
-            self._connect_owner = None
-            self._generation_condition.notify_all()
 
         # Diagnostics are callbacks too, so run them after publication and after
         # releasing the lifecycle lock. They cannot roll back a complete graph.
@@ -479,6 +564,15 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         with self._connection_lock:
             self._client_kwargs = None
             self._read_preference = None
+
+    def _clear_connect_fence(self, owner: int) -> None:
+        """Release this thread's startup fence and wake lifecycle waiters."""
+        with self._generation_condition:
+            if self._connect_owner not in (None, owner):
+                return
+            self._connect_owner = None
+            self._connecting = False
+            self._generation_condition.notify_all()
 
     @staticmethod
     def _validated_snapshot_int(value: object, setting_name: str, minimum: int) -> int:
@@ -886,26 +980,6 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             kwargs["authSource"] = snapshot.auth_source
         return kwargs
 
-    def _compute_read_preference(self) -> str | None:
-        """Compute read preference string for MongoDB.
-
-        Returns:
-            Read preference string or None for default.
-        """
-        read_preference = getattr(self.config, "read_preference", None)
-        if read_preference is None:
-            return None
-        return self._validated_read_preference(read_preference)
-
-    def _get_read_preference(self) -> str | None:
-        """Get cached read preference string for MongoDB.
-
-        Returns:
-            Read preference string or None for default.
-        """
-        with self._connection_lock:
-            return self._read_preference
-
     def _initialize_candidate_generation(
         self,
         client: MongoClient[dict[str, Any]],
@@ -1177,52 +1251,60 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         return generation
 
     @contextlib.contextmanager
-    def _lease_generation(self, operation: str) -> Iterator[_MongoDBGeneration]:
+    def _lease_generation(
+        self, operation: str
+    ) -> Generator[_MongoDBGeneration, None, None]:
         """Admit an operation to one pinned graph until its final SDK call exits."""
-        with self._generation_condition:
-            if self._disconnecting:
-                raise BackendConnectionError(
-                    f"Cannot {operation} while MongoDB is disconnecting.",
-                    backend_type="mongodb",
-                )
-            self._assert_connected()
-            generation = self._current_generation_locked()
-            self._active_leases += 1
+        token = object()
         previous_depth = int(getattr(self._lease_local, "depth", 0))
-        self._lease_local.depth = previous_depth + 1
         try:
+            with self._generation_condition:
+                if self._disconnecting:
+                    raise BackendConnectionError(
+                        f"Cannot {operation} while MongoDB is disconnecting.",
+                        backend_type="mongodb",
+                    )
+                self._assert_connected()
+                generation = self._current_generation_locked()
+                self._lease_tokens.add(token)
+            self._lease_local.depth = previous_depth + 1
             yield generation
         finally:
             try:
-                with self._generation_condition:
-                    self._active_leases -= 1
-                    if self._active_leases == 0:
-                        self._generation_condition.notify_all()
+                _release_lease_token(
+                    self._generation_condition,
+                    self._lease_tokens,
+                    token,
+                )
             finally:
                 self._lease_local.depth = previous_depth
 
     @contextlib.contextmanager
     def _lease_existing_client(
         self,
-    ) -> Iterator[MongoClient[dict[str, Any]] | None]:
+    ) -> Generator[MongoClient[dict[str, Any]] | None, None, None]:
         """Lease the current client for a health check without connecting."""
-        with self._generation_condition:
-            client = None if self._disconnecting else self._client
-            if client is not None:
-                self._active_leases += 1
+        token = object()
         previous_depth = int(getattr(self._lease_local, "depth", 0))
-        if client is not None:
-            self._lease_local.depth = previous_depth + 1
+        client: MongoClient[dict[str, Any]] | None = None
         try:
+            with self._generation_condition:
+                client = None if self._disconnecting else self._client
+                if client is not None:
+                    self._lease_tokens.add(token)
+            if client is not None:
+                self._lease_local.depth = previous_depth + 1
             yield client
         finally:
-            if client is not None:
-                try:
-                    with self._generation_condition:
-                        self._active_leases -= 1
-                        if self._active_leases == 0:
-                            self._generation_condition.notify_all()
-                finally:
+            try:
+                if client is not None:
+                    _release_lease_token(
+                        self._generation_condition,
+                        self._lease_tokens,
+                        token,
+                    )
+            finally:
+                if client is not None:
                     self._lease_local.depth = previous_depth
 
     def disconnect(self) -> None:
@@ -1237,37 +1319,39 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         client: MongoClient[dict[str, Any]] | None = None
         close_failed = False
         pending_interrupt: BaseException | None = None
-        with self._generation_condition:
-            while self._disconnecting or self._connecting:
-                if self._disconnect_owner == current_thread:
-                    raise BackendConnectionError(
-                        "Cannot disconnect MongoDB re-entrantly.",
-                        backend_type="mongodb",
-                    )
-                if self._connect_owner == current_thread:
-                    raise BackendConnectionError(
-                        "Cannot disconnect MongoDB re-entrantly during connect.",
-                        backend_type="mongodb",
-                    )
-                self._generation_condition.wait()
-            self._disconnecting = True
-            self._disconnect_owner = current_thread
-            while self._active_leases:
-                try:
-                    self._generation_condition.wait()
-                except BaseException as error:
-                    if pending_interrupt is None:
-                        pending_interrupt = error
-            generation = self._generation
-            client = generation.client if generation is not None else self._client
-            self._generation = None
-            self._client = None
-            self._db = None
-            self._queue_collection = None
-            self._set_collection = None
-            self._storage_collection = None
-
+        owns_barrier = False
         try:
+            with self._generation_condition:
+                while self._disconnecting or self._connecting:
+                    if self._disconnect_owner == current_thread:
+                        raise BackendConnectionError(
+                            "Cannot disconnect MongoDB re-entrantly.",
+                            backend_type="mongodb",
+                        )
+                    if self._connect_owner == current_thread:
+                        raise BackendConnectionError(
+                            "Cannot disconnect MongoDB re-entrantly during connect.",
+                            backend_type="mongodb",
+                        )
+                    self._generation_condition.wait()
+                owns_barrier = True
+                self._disconnect_owner = current_thread
+                self._disconnecting = True
+                while self._active_leases:
+                    try:
+                        self._generation_condition.wait()
+                    except BaseException as error:
+                        if pending_interrupt is None:
+                            pending_interrupt = error
+                generation = self._generation
+                client = generation.client if generation is not None else self._client
+                self._generation = None
+                self._client = None
+                self._db = None
+                self._queue_collection = None
+                self._set_collection = None
+                self._storage_collection = None
+
             if client is not None:
                 try:
                     client.close()
@@ -1277,10 +1361,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     if pending_interrupt is None:
                         pending_interrupt = error
         finally:
-            with self._generation_condition:
-                self._disconnecting = False
-                self._disconnect_owner = None
-                self._generation_condition.notify_all()
+            if owns_barrier:
+
+                def clear_barrier() -> None:
+                    with self._generation_condition:
+                        if self._disconnect_owner == current_thread:
+                            self._disconnecting = False
+                            self._disconnect_owner = None
+                            self._generation_condition.notify_all()
+
+                cleanup_error = _run_bounded_cleanup(clear_barrier)
+                if cleanup_error is not None and pending_interrupt is None:
+                    pending_interrupt = cleanup_error
         if close_failed:
             self._log_cleanup_diagnostic()
         if pending_interrupt is not None:
@@ -1493,11 +1585,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 generation.set_collection.insert_one(doc)
         except DuplicateKeyError:
             return False
-        except PyMongoError as e:
-            # R-dupe-1 (option b): wrap operational PyMongoError so BackendDupeFilter's
-            # graceful-degradation arm catches it (degrade to not-seen) instead of
-            # crashing the crawl. DuplicateKeyError (the "already existed" signal)
-            # stays first so it still returns False.
+        except (PyMongoError, BSONError) as e:
+            # R-dupe-1 (option b): wrap operational driver/encoding failures so
+            # BackendDupeFilter's graceful-degradation arm catches
+            # BackendConnectionError (degrade to not-seen) instead of crashing the
+            # crawl. DuplicateKeyError (the "already existed" signal) stays first
+            # so it still returns False. DocumentTooLarge is a BSONError, not a
+            # PyMongoError, so both families must be classified here.
             raise BackendConnectionError(
                 f"MongoDB set add failed for {set_name!r}: {e}", backend_type="mongodb"
             ) from e
@@ -1660,28 +1754,41 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             "key": key,
             "data": data,
         }
-        if ttl is not None:
-            doc["expireAt"] = datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
 
         try:
+            if ttl is not None:
+                doc["expireAt"] = datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
             with self._lease_generation("store") as generation:
                 generation.storage_collection.replace_one(
                     {"key": key},
                     doc,
                     upsert=True,
                 )
-        except PyMongoError as e:
+        except (PyMongoError, BSONError, OverflowError) as e:
             msg = f"Failed to store key {key!r} in MongoDB: {e}"
             raise StorageError(msg, operation="store", key=key) from e
 
     @staticmethod
-    def _remaining_storage_ttl(document: dict[str, Any]) -> float | None:
-        """Return seconds until ``document`` expires, or None without a TTL."""
+    def _remaining_storage_ttl(
+        document: dict[str, Any], key: str, operation: str
+    ) -> float | None:
+        """Return seconds until ``document`` expires, or None without a TTL.
+
+        A persisted ``expireAt`` that is not a date is corrupt storage metadata,
+        not the permanent-value sentinel: fail with a typed
+        :class:`StorageError` instead of leaking a datetime ``TypeError``.
+        """
         raw_expiry = document.get("expireAt")
         if raw_expiry is None:
             return None
+        if not isinstance(raw_expiry, datetime):
+            raise StorageError(
+                f"Corrupt MongoDB storage expiry for key {key!r}",
+                operation=operation,
+                key=key,
+            )
 
-        expire_at = cast(datetime, raw_expiry)
+        expire_at = raw_expiry
         # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
         # the client opts into tz-aware decoding.
         if expire_at.tzinfo is None:
@@ -1693,9 +1800,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         storage_collection: Collection[dict[str, Any]],
         document: dict[str, Any],
         key: str,
+        operation: str,
     ) -> bool:
         """Conditionally reap an expired snapshot on its pinned collection."""
-        remaining = self._remaining_storage_ttl(document)
+        remaining = self._remaining_storage_ttl(document, key, operation)
         if remaining is None or remaining > 0:
             return False
 
@@ -1747,16 +1855,22 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 storage_collection = generation.storage_collection
                 result = storage_collection.find_one({"key": key})
                 if result and self._lazy_reap_expired_storage(
-                    storage_collection, result, key
+                    storage_collection, result, key, "retrieve"
                 ):
                     return None
         except PyMongoError as e:
             msg = f"Failed to retrieve key {key!r} from MongoDB: {e}"
             raise StorageError(msg, operation="retrieve", key=key) from e
-        if result:
-            # storage doc stores ``data`` as bytes; cast narrows the Any from pymongo.
-            return cast(bytes, result.get("data"))
-        return None
+        if not result:
+            return None
+        data = result.get("data")
+        if not isinstance(data, (bytes, bytearray)):
+            raise StorageError(
+                f"Corrupt MongoDB storage document for key {key!r}",
+                operation="retrieve",
+                key=key,
+            )
+        return bytes(data)
 
     @storage_operation_error_boundary(
         "delete",
@@ -1813,7 +1927,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     {"key": key}, {"_id": 1, "expireAt": 1}
                 )
                 if result and self._lazy_reap_expired_storage(
-                    storage_collection, result, key
+                    storage_collection, result, key, "exists"
                 ):
                     return False
         except PyMongoError as e:
@@ -1847,11 +1961,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = storage_collection.find_one({"key": key}, {"expireAt": 1})
                 if result is None:
                     return None
-                remaining = self._remaining_storage_ttl(result)
+                remaining = self._remaining_storage_ttl(result, key, "ttl")
                 if remaining is None:
                     return None
                 if remaining <= 0:
-                    self._lazy_reap_expired_storage(storage_collection, result, key)
+                    self._lazy_reap_expired_storage(
+                        storage_collection, result, key, "ttl"
+                    )
                     return None
                 return max(0, int(remaining))
         except PyMongoError as e:

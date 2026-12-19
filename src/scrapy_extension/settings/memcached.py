@@ -69,7 +69,7 @@ def validate_memcached_connection(
         raise ConfigurationError(
             "Memcached port must be between 1 and 65535.", setting_name="port"
         )
-    if not isinstance(allow_remote_plaintext, bool):
+    if type(allow_remote_plaintext) is not bool:
         raise ConfigurationError(
             "allow_remote_plaintext must be a boolean.",
             setting_name="allow_remote_plaintext",
@@ -91,7 +91,12 @@ def validate_memcached_timeout(
     """Return one finite, positive, bounded Memcached socket timeout."""
     if type(value) not in (int, float):
         raise ConfigurationError(_MEMCACHED_TIMEOUT_ERROR, setting_name=setting_name)
-    timeout = float(cast("int | float", value))
+    try:
+        timeout = float(cast("int | float", value))
+    except (OverflowError, TypeError, ValueError):
+        raise ConfigurationError(
+            _MEMCACHED_TIMEOUT_ERROR, setting_name=setting_name
+        ) from None
     if not isfinite(timeout) or not 0 < timeout <= _MEMCACHED_MAX_TIMEOUT_SECONDS:
         raise ConfigurationError(_MEMCACHED_TIMEOUT_ERROR, setting_name=setting_name)
     return timeout
@@ -99,7 +104,7 @@ def validate_memcached_timeout(
 
 def validate_memcached_flush_policy(allow_flush_all: object) -> bool:
     """Require an explicit boolean for the destructive server-wide permission."""
-    if not isinstance(allow_flush_all, bool):
+    if type(allow_flush_all) is not bool:
         raise ConfigurationError(
             "allow_flush_all must be a boolean.",
             setting_name="allow_flush_all",

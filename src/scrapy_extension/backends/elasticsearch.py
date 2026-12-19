@@ -10,7 +10,7 @@ import logging
 import math
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -110,6 +110,170 @@ _ELASTICSEARCH_STORAGE_CLEAR_ERROR = "ElasticSearch storage clear failed."
 _ELASTICSEARCH_MUTATION_VIEW_ERROR = (
     "ElasticSearch mutation client does not share the root transport."
 )
+_ELASTICSEARCH_QUEUE_POP_MAX_ATTEMPTS = 3
+_ELASTICSEARCH_QUEUE_POISON_QUARANTINE_LIMIT = 32
+# Elasticsearch dynamically maps strings as ``text`` with a ``keyword``
+# subfield whose default ``ignore_above`` is 256. Longer values are absent from
+# the keyword index, so term/prefix queries on queue_name/set_name/key silently
+# stop matching. Storage keys are also used directly as ``_id`` (512-byte
+# limit), and set document IDs embed set_name plus a 64-character digest.
+# Reject oversize logical names before I/O with a static diagnostic instead of
+# accepting writes that later become invisible or unqueryable.
+_ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES = 256
+_CLEANUP_ATTEMPTS = 3
+
+
+def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
+    """Run one idempotent cleanup action, retrying bounded control interrupts."""
+    pending: BaseException | None = None
+    for _ in range(_CLEANUP_ATTEMPTS):
+        try:
+            action()
+        except BaseException as error:
+            if pending is None:
+                pending = error
+        else:
+            return pending
+    return pending
+
+
+def _release_lease_token(
+    condition: threading.Condition,
+    tokens: set[object],
+    token: object,
+) -> None:
+    """Discard one lease token idempotently and wake teardown waiters."""
+
+    def release() -> None:
+        with condition:
+            tokens.discard(token)
+            condition.notify_all()
+
+    pending = _run_bounded_cleanup(release)
+    if pending is not None:
+        raise pending
+
+
+def _logical_name_field_mapping() -> dict[str, Any]:
+    """Return an explicit text+keyword mapping for a logical name field.
+
+    Explicit mappings prevent dynamic field mapping from classifying a
+    numeric-looking or date-looking logical name as a numeric/date field (which
+    would not have the ``.keyword`` subfield every exact-match query targets).
+    """
+    return {
+        "type": "text",
+        "fields": {
+            "keyword": {
+                "type": "keyword",
+                "ignore_above": _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES,
+            }
+        },
+    }
+
+
+_ELASTICSEARCH_QUEUE_INDEX_MAPPING: dict[str, Any] = {
+    "properties": {
+        "queue_name": _logical_name_field_mapping(),
+        "priority": {"type": "double"},
+        "created_at": {"type": "date"},
+    }
+}
+_ELASTICSEARCH_SET_INDEX_MAPPING: dict[str, Any] = {
+    "properties": {
+        "set_name": _logical_name_field_mapping(),
+        "created_at": {"type": "date"},
+    }
+}
+_ELASTICSEARCH_STORAGE_INDEX_MAPPING: dict[str, Any] = {
+    "properties": {
+        "key": _logical_name_field_mapping(),
+        "expireAt": {"type": "date"},
+    }
+}
+_ELASTICSEARCH_LOGICAL_NAME_FIELDS: frozenset[str] = frozenset(
+    {"queue_name", "set_name", "key"}
+)
+_ELASTICSEARCH_FLOATING_TYPES: frozenset[str] = frozenset(
+    {"double", "float", "half_float", "scaled_float"}
+)
+
+
+def _mapping_drift_fields(
+    properties: Mapping[str, Any], expected_properties: Mapping[str, Any]
+) -> list[str]:
+    """Return fields whose existing index mapping cannot serve exact queries.
+
+    Explicit mappings only apply when an index is first created. An index
+    created by an older release used dynamic mapping; a numeric-looking logical
+    name can become a numeric field (no ``keyword`` subfield), and a short
+    ``ignore_above`` can hide valid names from term/prefix queries. Report the
+    incompatible fields without mutating the existing index.
+    """
+    drifted: list[str] = []
+    for field, expected in expected_properties.items():
+        actual = properties.get(field)
+        if actual is None:
+            if field in _ELASTICSEARCH_LOGICAL_NAME_FIELDS:
+                drifted.append(field)
+            continue
+        if not isinstance(actual, Mapping):
+            drifted.append(field)
+            continue
+        expected_type = expected.get("type")
+        actual_type = actual.get("type")
+        if expected_type == "double":
+            if actual_type not in _ELASTICSEARCH_FLOATING_TYPES:
+                drifted.append(field)
+            continue
+        if expected_type == "date":
+            if actual_type not in ("date", "date_nanos"):
+                drifted.append(field)
+            continue
+        if actual_type != expected_type:
+            drifted.append(field)
+            continue
+        keyword = actual.get("fields")
+        keyword_mapping = (
+            keyword.get("keyword") if isinstance(keyword, Mapping) else None
+        )
+        if (
+            not isinstance(keyword_mapping, Mapping)
+            or keyword_mapping.get("type") != "keyword"
+        ):
+            drifted.append(field)
+            continue
+        ignore_above = keyword_mapping.get("ignore_above")
+        if ignore_above is not None and (
+            isinstance(ignore_above, bool)
+            or not isinstance(ignore_above, int)
+            or ignore_above < _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES
+        ):
+            drifted.append(field)
+    return drifted
+
+
+def _index_mapping_properties(
+    response: object, index_name: str
+) -> Mapping[str, Any] | None:
+    """Extract ``properties`` from a get-mapping response, or None if unknown."""
+    try:
+        response_body = _response_mapping(response)
+    except _ElasticSearchResponseError:
+        return None
+    entry = response_body.get(index_name)
+    if not isinstance(entry, Mapping):
+        if "properties" in response_body or "mappings" in response_body:
+            entry = response_body
+        else:
+            return None
+    mappings = entry.get("mappings", entry)
+    if not isinstance(mappings, Mapping):
+        return None
+    properties = mappings.get("properties", {})
+    if not isinstance(properties, Mapping):
+        return None
+    return properties
 
 
 class _ElasticSearchResponseError(Exception):
@@ -341,6 +505,16 @@ def _validate_delete_by_query_response(response: object) -> None:
             raise _ElasticSearchResponseError
 
 
+def _validate_elasticsearch_name(name: str, field_name: str) -> None:
+    """Validate one logical ElasticSearch name against grammar and byte limit."""
+    _validate_key_name(name, field_name)
+    if len(name.encode("utf-8")) > _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES:
+        raise ValueError(
+            f"Invalid {field_name}: ElasticSearch logical names must be at most "
+            f"{_ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES} UTF-8 bytes."
+        )
+
+
 def _validate_queue_name_argument(
     _backend: object,
     queue_name: str,
@@ -348,7 +522,26 @@ def _validate_queue_name_argument(
     **_kwargs: Any,
 ) -> None:
     """Validate a direct ElasticSearch queue name before terminal handling."""
-    _validate_key_name(queue_name, "queue_name")
+    _validate_elasticsearch_name(queue_name, "queue_name")
+
+
+def _validate_queue_push_arguments(
+    _backend: object,
+    queue_name: str,
+    item: bytes,
+    priority: float = 0.0,
+) -> None:
+    """Validate queue push inputs before the queue error boundary and I/O."""
+    _validate_elasticsearch_name(queue_name, "queue_name")
+    del item
+    valid_priority = False
+    if type(priority) in (int, float):
+        try:
+            valid_priority = math.isfinite(float(priority))
+        except (OverflowError, ValueError):
+            valid_priority = False
+    if not valid_priority:
+        raise ValueError("priority must be a finite non-boolean number")
 
 
 def _validate_pop_arguments(
@@ -359,7 +552,7 @@ def _validate_pop_arguments(
     **_kwargs: Any,
 ) -> None:
     """Reject a malformed timeout even though ElasticSearch does not block on it."""
-    _validate_key_name(queue_name, "queue_name")
+    _validate_elasticsearch_name(queue_name, "queue_name")
     normalize_pop_timeout(timeout)
 
 
@@ -370,7 +563,7 @@ def _validate_set_name_argument(
     **_kwargs: Any,
 ) -> None:
     """Validate a direct ElasticSearch set name before terminal handling."""
-    _validate_key_name(set_name, "set_name")
+    _validate_elasticsearch_name(set_name, "set_name")
 
 
 def _validate_storage_key_argument(
@@ -380,7 +573,7 @@ def _validate_storage_key_argument(
     **_kwargs: Any,
 ) -> None:
     """Validate a direct ElasticSearch storage key before terminal handling."""
-    _validate_key_name(key, "key")
+    _validate_elasticsearch_name(key, "key")
 
 
 def _validate_store_arguments(
@@ -391,7 +584,7 @@ def _validate_store_arguments(
 ) -> None:
     """Validate storage write arguments before implementation frames exist."""
     del data
-    _validate_key_name(key, "key")
+    _validate_elasticsearch_name(key, "key")
     _validate_ttl(ttl)
 
 
@@ -401,7 +594,7 @@ def _validate_storage_prefix_argument(
 ) -> None:
     """Validate an optional ElasticSearch storage prefix outside the boundary."""
     if prefix is not None:
-        _validate_key_name(prefix, "prefix")
+        _validate_elasticsearch_name(prefix, "prefix")
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,15 +634,21 @@ def _b64decode(data: str) -> bytes:
     return base64.b64decode(data.encode("ascii"), validate=True)
 
 
-def _decode_queue_hit(hit: object) -> tuple[str, int, int, bytes]:
-    """Validate and decode one queue hit without exposing corrupt fields."""
+def _decode_queue_hit(hit: object) -> tuple[str, int, int, bytes | None]:
+    """Validate one queue hit without exposing corrupt fields.
+
+    A malformed hit identity or response shape raises :class:`QueueError`
+    because no exact document version is identified for a safe conditional
+    delete.  A structurally identified hit whose payload cannot be decoded
+    returns ``None`` for the payload instead, allowing :meth:`pop` to
+    quarantine that exact document version and continue to the next record.
+    """
     if not isinstance(hit, Mapping):
         raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
 
     document_id = hit.get("_id")
     sequence_number = hit.get("_seq_no")
     primary_term = hit.get("_primary_term")
-    source = hit.get("_source")
     if (
         not isinstance(document_id, str)
         or not document_id
@@ -457,17 +656,19 @@ def _decode_queue_hit(hit: object) -> tuple[str, int, int, bytes]:
         or isinstance(sequence_number, bool)
         or not isinstance(primary_term, int)
         or isinstance(primary_term, bool)
-        or not isinstance(source, Mapping)
     ):
         raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
 
+    source = hit.get("_source")
+    if not isinstance(source, Mapping):
+        return document_id, sequence_number, primary_term, None
     item = source.get("item")
     if not isinstance(item, str):
-        raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop")
+        return document_id, sequence_number, primary_term, None
     try:
         decoded_item = _b64decode(item)
     except (UnicodeEncodeError, binascii.Error, ValueError):
-        raise QueueError(_ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop") from None
+        return document_id, sequence_number, primary_term, None
     return document_id, sequence_number, primary_term, decoded_item
 
 
@@ -494,11 +695,16 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         self._disconnecting = False
         self._disconnect_owner: int | None = None
         self._generation: _ElasticSearchGeneration | None = None
-        self._active_leases = 0
+        self._lease_tokens: set[object] = set()
         # Compatibility mirrors for diagnostics and older private test injection.
         # Internal operations use only the authoritative leased generation.
         self._client: Elasticsearch | None = None
         self._connection_snapshot: _ElasticSearchConnectionSnapshot | None = None
+
+    @property
+    def _active_leases(self) -> int:
+        """Return the number of operations currently holding a generation lease."""
+        return len(self._lease_tokens)
 
     @staticmethod
     def _build_generation(
@@ -667,6 +873,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         with self._lifecycle_lock:
             owns_startup = False
+            primary_error: BaseException | None = None
             try:
                 with self._generation_condition:
                     if self._connect_owner == current_thread:
@@ -686,9 +893,11 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                             "Another Elasticsearch connection startup is in progress.",
                             backend_type="elasticsearch",
                         )
+                    # Arm cleanup before touching either fence field so a control
+                    # exception between the assignments cannot strand startup.
+                    owns_startup = True
                     self._connecting = True
                     self._connect_owner = current_thread
-                    owns_startup = True
                     injected_client = self._client
                     injected_snapshot = self._connection_snapshot
 
@@ -813,22 +1022,25 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     self._log_failed_connect_cleanup_diagnostic()
                 if startup_error is not None:
                     raise startup_error
+            except BaseException as error:
+                primary_error = error
+                raise
             finally:
                 if owns_startup:
-                    with self._generation_condition:
-                        self._connecting = False
-                        self._connect_owner = None
-                        try:
-                            self._generation_condition.notify_all()
-                        except BaseException:
-                            # Notification is bookkeeping after any publication
-                            # commit. Retry once without replacing the original
-                            # control-flow exception.
-                            try:
-                                self._generation_condition.notify_all()
-                            except BaseException:
-                                pass
-                            raise
+                    cleanup_error = _run_bounded_cleanup(
+                        lambda: self._clear_startup_fence(current_thread)
+                    )
+                    if cleanup_error is not None and primary_error is None:
+                        raise cleanup_error
+
+    def _clear_startup_fence(self, owner: int) -> None:
+        """Release this thread's connect startup fence and wake waiters."""
+        with self._generation_condition:
+            if self._connect_owner not in (None, owner):
+                return
+            self._connect_owner = None
+            self._connecting = False
+            self._generation_condition.notify_all()
 
     def _preserve_published_generation(
         self, generation: _ElasticSearchGeneration | None
@@ -913,16 +1125,6 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 except BaseException:
                     pass
 
-    def _discard_client(self) -> None:
-        """Detach and best-effort close a compatibility-injected client."""
-        with self._generation_condition:
-            generation = self._generation
-            client = generation.client if generation is not None else self._client
-            self._generation = None
-            self._client = None
-            self._connection_snapshot = None
-        self._discard_candidate(client)
-
     def _ensure_indices(
         self,
         snapshot: _ElasticSearchConnectionSnapshot | None = None,
@@ -949,13 +1151,14 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         snapshot = (
             snapshot or self._connection_snapshot or self._capture_connection_snapshot()
         )
-        for name in (
-            snapshot.queue_index,
-            snapshot.set_index,
-            snapshot.storage_index,
-        ):
+        indices = (
+            (snapshot.queue_index, _ELASTICSEARCH_QUEUE_INDEX_MAPPING),
+            (snapshot.set_index, _ELASTICSEARCH_SET_INDEX_MAPPING),
+            (snapshot.storage_index, _ELASTICSEARCH_STORAGE_INDEX_MAPPING),
+        )
+        for name, mappings in indices:
             try:
-                response = active_client.indices.create(index=name)
+                response = active_client.indices.create(index=name, mappings=mappings)
                 _validate_index_create_response(response, expected_index=name)
             except RequestError as e:
                 # HTTP 400 resource_already_exists_exception = idempotent success
@@ -964,102 +1167,158 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 # diagnostic text: only the structured server error type is trusted.
                 if not _api_error_has_type(e, "resource_already_exists_exception"):
                     raise
+                self._warn_existing_index_mapping_drift(active_client, name, mappings)
+
+    @staticmethod
+    def _warn_existing_index_mapping_drift(
+        active_client: Elasticsearch,
+        index_name: str,
+        expected_mappings: Mapping[str, Any],
+    ) -> None:
+        """Emit one best-effort warning when an existing index mapping drifted."""
+        get_mapping = getattr(
+            getattr(active_client, "indices", None), "get_mapping", None
+        )
+        if not callable(get_mapping):
+            return
+        try:
+            response = get_mapping(index=index_name)
+        except Exception:
+            # Mapping inspection is diagnostic only; a cluster that cannot
+            # answer it must not turn an idempotent index setup into a failure.
+            return
+        properties = _index_mapping_properties(response, index_name)
+        if properties is None:
+            return
+        expected = expected_mappings.get("properties")
+        if not isinstance(expected, Mapping):
+            return
+        drifted = _mapping_drift_fields(properties, expected)
+        if not drifted:
+            return
+        try:
+            logger.warning(
+                "ElasticSearch index %s has a legacy mapping that lacks the "
+                "explicit logical-name fields for exact-match queries "
+                "(fields: %s); recreate or reindex the index to adopt the "
+                "current mapping.",
+                index_name,
+                ", ".join(drifted),
+            )
+        except BaseException:
+            # Diagnostics are callbacks too; they must not fail startup.
+            pass
 
     @contextlib.contextmanager
-    def _lease_generation(self, operation: str) -> Iterator[_ElasticSearchGeneration]:
+    def _lease_generation(
+        self, operation: str
+    ) -> Generator[_ElasticSearchGeneration, None, None]:
         """Lease one complete generation, lazily connecting in the same epoch."""
         current_thread = threading.get_ident()
-        with self._generation_condition:
-            if self._connect_owner == current_thread and self._generation is None:
-                raise BackendConnectionError(
-                    f"Cannot {operation} while Elasticsearch connect is in progress.",
-                    backend_type="elasticsearch",
-                )
-            if self._disconnecting:
-                raise BackendConnectionError(
-                    f"Cannot {operation} while Elasticsearch is disconnecting.",
-                    backend_type="elasticsearch",
-                )
-            generation = self._generation
-            request_epoch = self._lifecycle_epoch
-            if generation is not None:
-                self._active_leases += 1
-                leased = True
-            else:
-                leased = False
+        token = object()
+        previous_depth = int(getattr(self._lease_local, "depth", 0))
+        generation: _ElasticSearchGeneration | None = None
+        try:
+            with self._generation_condition:
+                if self._connect_owner == current_thread and self._generation is None:
+                    raise BackendConnectionError(
+                        f"Cannot {operation} while Elasticsearch connect is in progress.",
+                        backend_type="elasticsearch",
+                    )
+                if self._disconnecting:
+                    raise BackendConnectionError(
+                        f"Cannot {operation} while Elasticsearch is disconnecting.",
+                        backend_type="elasticsearch",
+                    )
+                candidate = self._generation
+                request_epoch = self._lifecycle_epoch
+                if candidate is not None:
+                    generation = candidate
+                    self._lease_tokens.add(token)
+                    leased = True
+                else:
+                    leased = False
 
-        if not leased:
-            # Serialize the epoch check with lifecycle changes. Without this guard,
-            # a pre-disconnect operation could wait behind disconnect, reconnect a
-            # replacement generation after teardown, and then fail its stale check.
-            with self._lifecycle_lock:
+            if not leased:
+                # Serialize the epoch check with lifecycle changes. Without this guard,
+                # a pre-disconnect operation could wait behind disconnect, reconnect a
+                # replacement generation after teardown, and then fail its stale check.
+                with self._lifecycle_lock:
+                    with self._generation_condition:
+                        if (
+                            request_epoch != self._lifecycle_epoch
+                            or self._disconnecting
+                        ):
+                            raise BackendConnectionError(
+                                f"Elasticsearch connection changed while starting {operation}.",
+                                backend_type="elasticsearch",
+                            )
+                    self.connect()
                 with self._generation_condition:
-                    if request_epoch != self._lifecycle_epoch or self._disconnecting:
+                    candidate = self._generation
+                    if (
+                        request_epoch != self._lifecycle_epoch
+                        or self._disconnecting
+                        or candidate is None
+                    ):
                         raise BackendConnectionError(
                             f"Elasticsearch connection changed while starting {operation}.",
                             backend_type="elasticsearch",
                         )
-                self.connect()
-            with self._generation_condition:
-                generation = self._generation
-                if (
-                    request_epoch != self._lifecycle_epoch
-                    or self._disconnecting
-                    or generation is None
-                ):
-                    raise BackendConnectionError(
-                        f"Elasticsearch connection changed while starting {operation}.",
-                        backend_type="elasticsearch",
-                    )
-                self._active_leases += 1
+                    generation = candidate
+                    self._lease_tokens.add(token)
 
-        assert generation is not None
-        previous_depth = int(getattr(self._lease_local, "depth", 0))
-        self._lease_local.depth = previous_depth + 1
-        try:
+            assert generation is not None
+            self._lease_local.depth = previous_depth + 1
             yield generation
         finally:
             try:
-                with self._generation_condition:
-                    self._active_leases -= 1
-                    if self._active_leases == 0:
-                        self._generation_condition.notify_all()
+                if generation is not None:
+                    _release_lease_token(
+                        self._generation_condition,
+                        self._lease_tokens,
+                        token,
+                    )
             finally:
                 self._lease_local.depth = previous_depth
 
     @contextlib.contextmanager
     def _lease_existing_generation(
         self,
-    ) -> Iterator[_ElasticSearchGeneration | None]:
+    ) -> Generator[_ElasticSearchGeneration | None, None, None]:
         """Lease the current generation for a non-connecting health operation."""
-        with self._generation_condition:
-            generation = None if self._disconnecting else self._generation
-            if (
-                generation is None
-                and not self._disconnecting
-                and self._client is not None
-            ):
-                snapshot = (
-                    self._connection_snapshot or self._capture_connection_snapshot()
-                )
-                generation = self._build_generation(self._client, snapshot)
-                self._generation = generation
-                self._connection_snapshot = snapshot
-            if generation is not None:
-                self._active_leases += 1
+        token = object()
         previous_depth = int(getattr(self._lease_local, "depth", 0))
-        if generation is not None:
-            self._lease_local.depth = previous_depth + 1
+        generation: _ElasticSearchGeneration | None = None
         try:
+            with self._generation_condition:
+                generation = None if self._disconnecting else self._generation
+                if (
+                    generation is None
+                    and not self._disconnecting
+                    and self._client is not None
+                ):
+                    snapshot = (
+                        self._connection_snapshot or self._capture_connection_snapshot()
+                    )
+                    generation = self._build_generation(self._client, snapshot)
+                    self._generation = generation
+                    self._connection_snapshot = snapshot
+                if generation is not None:
+                    self._lease_tokens.add(token)
+            if generation is not None:
+                self._lease_local.depth = previous_depth + 1
             yield generation
         finally:
-            if generation is not None:
-                try:
-                    with self._generation_condition:
-                        self._active_leases -= 1
-                        if self._active_leases == 0:
-                            self._generation_condition.notify_all()
-                finally:
+            try:
+                if generation is not None:
+                    _release_lease_token(
+                        self._generation_condition,
+                        self._lease_tokens,
+                        token,
+                    )
+            finally:
+                if generation is not None:
                     self._lease_local.depth = previous_depth
 
     def disconnect(self) -> None:
@@ -1116,10 +1375,16 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         pending_interrupt = error
             finally:
                 if owns_barrier:
-                    with self._generation_condition:
-                        self._disconnecting = False
-                        self._disconnect_owner = None
-                        self._generation_condition.notify_all()
+
+                    def clear_barrier() -> None:
+                        with self._generation_condition:
+                            self._disconnecting = False
+                            self._disconnect_owner = None
+                            self._generation_condition.notify_all()
+
+                    cleanup_error = _run_bounded_cleanup(clear_barrier)
+                    if cleanup_error is not None and pending_interrupt is None:
+                        pending_interrupt = cleanup_error
 
         if pending_interrupt is not None:
             raise pending_interrupt
@@ -1130,7 +1395,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             if generation is None:
                 return False
             try:
-                return bool(generation.client.ping())
+                return True if generation.client.ping() else False
             except Exception:
                 return False
 
@@ -1174,7 +1439,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     @queue_operation_error_boundary(
         "push",
         _ELASTICSEARCH_QUEUE_PUSH_ERROR,
-        validator=_validate_queue_name_argument,
+        validator=_validate_queue_push_arguments,
         handled_exception_types=(
             QueueError,
             QueueOutcomeIndeterminateError,
@@ -1187,18 +1452,21 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Args:
             queue_name: Name of the queue.
             item: Item to push (bytes).
-            priority: Priority value (lower = more urgent).
+            priority: Priority value (higher = more urgent).
 
         Raises:
             QueueError: If the push operation fails.
             ValueError: If queue_name contains invalid characters.
         """
-        _validate_key_name(queue_name, "queue_name")
+        _validate_elasticsearch_name(queue_name, "queue_name")
         document_id = uuid.uuid4().hex
         doc = {
             "queue_name": queue_name,
             "item": _b64encode(item),
-            "priority": -priority,
+            # Serialize as a JSON float regardless of whether the caller passed
+            # an int or float so a dynamically mapped index maps ``priority`` as
+            # double rather than long and never truncates fractional values.
+            "priority": -float(priority),
             "created_at": datetime.now(tz=timezone.utc).isoformat(),
         }
         try:
@@ -1249,22 +1517,30 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         the winner deleted the hit). Neither is proof the queue is empty;
         we retry the search to find the next available item.
 
+        A structurally identified hit whose payload is corrupt (for example a
+        missing, non-string, or invalid-Base64 ``_source.item``) is
+        conditionally deleted using the same optimistic-lock fields and the
+        search continues, so one malformed record cannot permanently stall the
+        queue. Malformed hit identities still fail closed without deleting.
+
         Args:
             queue_name: Name of the queue.
             timeout: Seconds to wait (unused for ElasticSearch, blocking not supported).
 
         Returns:
             The popped item, or None if queue is empty (or all attempts lost
-            the race to concurrent consumers).
+            the race to concurrent consumers, or the bounded poison-quarantine
+            budget was exhausted).
 
         Raises:
             QueueError: If the pop operation fails (non-conflict transport error).
             ValueError: If queue_name contains invalid characters.
         """
-        _validate_key_name(queue_name, "queue_name")
-        max_attempts = 3
+        _validate_elasticsearch_name(queue_name, "queue_name")
+        conflicts_remaining = _ELASTICSEARCH_QUEUE_POP_MAX_ATTEMPTS
+        quarantines_remaining = _ELASTICSEARCH_QUEUE_POISON_QUARANTINE_LIMIT
         with self._lease_generation("pop") as generation:
-            for _attempt in range(max_attempts):
+            while conflicts_remaining > 0 and quarantines_remaining > 0:
                 try:
                     # Force one refresh before searching so recent pushes AND deletes
                     # from prior pops are visible. Forced ``indices.refresh`` is ms-scale
@@ -1298,6 +1574,15 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     document_id, sequence_number, primary_term, item = (
                         _decode_queue_hit(hits[0])
                     )
+                    if item is None:
+                        quarantines_remaining -= 1
+                        self._quarantine_queue_hit(
+                            generation,
+                            document_id,
+                            sequence_number,
+                            primary_term,
+                        )
+                        continue
                     try:
                         # No ``refresh`` on delete — the NEXT pop's pre-search refresh
                         # (above) flushes this delete, so the search won't re-find the doc.
@@ -1319,6 +1604,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         # the document is still present with a new version, and
                         # HTTP 404 when the winner already deleted it. Neither
                         # is proof the queue is empty — retry the search.
+                        conflicts_remaining -= 1
                         continue
                     except (TransportError, _ElasticSearchResponseError):
                         raise QueueOutcomeIndeterminateError(
@@ -1341,6 +1627,49 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         str(e), queue_name=queue_name, operation="pop"
                     ) from e
         return None
+
+    @staticmethod
+    def _quarantine_queue_hit(
+        generation: _ElasticSearchGeneration,
+        document_id: str,
+        sequence_number: int,
+        primary_term: int,
+    ) -> None:
+        """Conditionally remove a structurally identified corrupt queue record.
+
+        The delete reuses the pop's optimistic-lock condition, so it can only
+        remove the exact document version observed by the search. A conflict or
+        not-found means a concurrent writer already changed or removed it; the
+        caller's next search observes the authoritative state. Response loss or
+        a malformed delete acknowledgement remains an indeterminate outcome and
+        is never silently retried.
+        """
+        try:
+            response = generation.mutation_client.delete(
+                index=generation.snapshot.queue_index,
+                id=document_id,
+                if_seq_no=sequence_number,
+                if_primary_term=primary_term,
+            )
+            removed = _validate_delete_response(
+                response,
+                expected_index=generation.snapshot.queue_index,
+                expected_id=document_id,
+            )
+        except (ConflictError, NotFoundError):
+            return
+        except (TransportError, _ElasticSearchResponseError):
+            raise QueueOutcomeIndeterminateError(
+                _ELASTICSEARCH_QUEUE_POP_ERROR, operation="pop"
+            ) from None
+        if not removed:
+            return
+        try:
+            logger.debug("Quarantined malformed ElasticSearch queue record.")
+        except BaseException:
+            # The corrupt record is already removed; a diagnostic handler
+            # failure must not turn that recovered pop into a failure.
+            pass
 
     @queue_operation_error_boundary(
         "pop",
@@ -1381,7 +1710,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             QueueError: If the operation fails.
             ValueError: If queue_name contains invalid characters.
         """
-        _validate_key_name(queue_name, "queue_name")
+        _validate_elasticsearch_name(queue_name, "queue_name")
         try:
             with self._lease_generation("queue_len") as generation:
                 return self._count(
@@ -1419,7 +1748,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If queue_name contains invalid characters.
             QueueError: If the delete-by-query request fails.
         """
-        _validate_key_name(queue_name, "queue_name")
+        _validate_elasticsearch_name(queue_name, "queue_name")
         try:
             with self._lease_generation("clear_queue") as generation:
                 self._delete_by_term(
@@ -1475,7 +1804,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Raises:
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        _validate_elasticsearch_name(set_name, "set_name")
         doc_id = self._set_doc_id(set_name, item)
         doc = {
             "set_name": set_name,
@@ -1545,7 +1874,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Raises:
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        _validate_elasticsearch_name(set_name, "set_name")
         try:
             with self._lease_generation("remove") as generation:
                 return self._delete_by_id_on_generation(
@@ -1588,7 +1917,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Raises:
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        _validate_elasticsearch_name(set_name, "set_name")
         try:
             with self._lease_generation("contains") as generation:
                 response = generation.client.exists(
@@ -1631,7 +1960,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Raises:
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        _validate_elasticsearch_name(set_name, "set_name")
         try:
             with self._lease_generation("set_len") as generation:
                 return self._count(
@@ -1670,7 +1999,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If set_name contains invalid characters.
             BackendConnectionError: If the delete-by-query request fails.
         """
-        _validate_key_name(set_name, "set_name")
+        _validate_elasticsearch_name(set_name, "set_name")
         try:
             with self._lease_generation("clear_set") as generation:
                 self._delete_by_term(
@@ -1706,14 +2035,14 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If key contains invalid characters.
             StorageError: If the write request fails.
         """
-        _validate_key_name(key, "key")
+        _validate_elasticsearch_name(key, "key")
         _validate_ttl(ttl)
         doc: dict[str, Any] = {"key": key, "data": _b64encode(data)}
-        if ttl is not None:
-            doc["expireAt"] = (
-                datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
-            ).isoformat()
         try:
+            if ttl is not None:
+                doc["expireAt"] = (
+                    datetime.now(tz=timezone.utc) + timedelta(seconds=ttl)
+                ).isoformat()
             with self._lease_generation("store") as generation:
                 response = generation.mutation_client.index(
                     index=generation.snapshot.storage_index, id=key, document=doc
@@ -1724,6 +2053,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     expected_index=generation.snapshot.storage_index,
                     expected_id=key,
                 )
+        except OverflowError:
+            raise StorageError(
+                _ELASTICSEARCH_STORAGE_STORE_ERROR, operation="store", key=key
+            ) from None
         except (TransportError, _ElasticSearchResponseError):
             raise StorageOutcomeIndeterminateError(
                 _ELASTICSEARCH_STORAGE_STORE_ERROR, operation="store"
@@ -1875,7 +2208,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If key contains invalid characters.
             StorageError: If the read request fails.
         """
-        _validate_key_name(key, "key")
+        _validate_elasticsearch_name(key, "key")
         try:
             with self._lease_generation("retrieve") as generation:
                 try:
@@ -1911,7 +2244,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If key contains invalid characters.
             StorageError: If the delete request fails.
         """
-        _validate_key_name(key, "key")
+        _validate_elasticsearch_name(key, "key")
         try:
             with self._lease_generation("delete") as generation:
                 return self._delete_by_id_on_generation(
@@ -1950,7 +2283,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             StorageError: On a transport failure (was previously a raw
                 ``TransportError`` with no typed wrapper).
         """
-        _validate_key_name(key, "key")
+        _validate_elasticsearch_name(key, "key")
         try:
             with self._lease_generation("exists") as generation:
                 try:
@@ -1985,7 +2318,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If key contains invalid characters.
             StorageError: If the read request fails.
         """
-        _validate_key_name(key, "key")
+        _validate_elasticsearch_name(key, "key")
         try:
             with self._lease_generation("ttl") as generation:
                 try:
@@ -2024,7 +2357,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             StorageError: If the delete-by-query request fails.
         """
         if prefix is not None:
-            _validate_key_name(prefix, "prefix")
+            _validate_elasticsearch_name(prefix, "prefix")
         # R-es-keyword: target the ``.keyword`` subfield, not the analyzed ``key``
         # text field. ``key`` is dynamically mapped as text (standard analyzer); a
         # ``prefix`` query on the analyzed field matches tokens, not the full key

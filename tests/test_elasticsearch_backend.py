@@ -511,54 +511,15 @@ class TestQueue:
                 },
                 id="non-integer-primary-term",
             ),
-            pytest.param(
-                {
-                    "_id": "1",
-                    "_seq_no": 42,
-                    "_primary_term": 1,
-                    "_source": [],
-                },
-                id="source-not-mapping",
-            ),
-            pytest.param(
-                {
-                    "_id": "1",
-                    "_seq_no": 42,
-                    "_primary_term": 1,
-                    "_source": {},
-                },
-                id="missing-item",
-            ),
-            pytest.param(
-                {
-                    "_id": "1",
-                    "_seq_no": 42,
-                    "_primary_term": 1,
-                    "_source": {"item": b"aXRlbQ=="},
-                },
-                id="item-not-string",
-            ),
-            pytest.param(
-                {
-                    "_id": "1",
-                    "_seq_no": 42,
-                    "_primary_term": 1,
-                    "_source": {"item": "not base64!"},
-                },
-                id="invalid-base64",
-            ),
-            pytest.param(
-                {
-                    "_id": "1",
-                    "_seq_no": 42,
-                    "_primary_term": 1,
-                    "_source": {"item": "\N{SNOWMAN}"},
-                },
-                id="non-ascii-item",
-            ),
         ],
     )
-    def test_pop_rejects_malformed_hit_before_delete(self, mocker, hit):
+    def test_pop_rejects_malformed_hit_identity_before_delete(self, mocker, hit):
+        """A hit without a safe conditional-delete identity still fails closed.
+
+        Validly identified hits with undecodable payloads are quarantined by
+        the optimistic-lock delete instead; those cases are covered in
+        ``tests/test_refine_datastore_backends.py``.
+        """
         b = _mock_backend(mocker)
         b._client.search.return_value = _search_response([hit])
 

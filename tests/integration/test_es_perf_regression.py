@@ -26,7 +26,7 @@ import pytest
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        not os.environ.get("SCRAPY_TEST_INTEGRATION"),
+        os.environ.get("SCRAPY_TEST_INTEGRATION") != "1",
         reason="integration opt-in: set SCRAPY_TEST_INTEGRATION=1",
     ),
     pytest.mark.skipif(
@@ -72,10 +72,13 @@ def test_push_does_not_regress_to_wait_for_latency(es_backend):  # type: ignore[
     """
     queue = f"perf-{uuid.uuid4().hex}"
     per_push: list[float] = []
-    for i in range(_N):
-        t0 = time.monotonic()
-        es_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
-        per_push.append(time.monotonic() - t0)
+    try:
+        for i in range(_N):
+            t0 = time.monotonic()
+            es_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
+            per_push.append(time.monotonic() - t0)
+    finally:
+        es_backend.clear_queue(queue)
 
     mean_ms = statistics.mean(per_push) * 1000
     max_ms = max(per_push) * 1000

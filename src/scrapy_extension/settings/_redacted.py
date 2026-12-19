@@ -19,7 +19,10 @@ from pydantic_settings import (
 from typing_extensions import Self
 
 from scrapy_extension.exceptions import sanitize_configuration_error
-from scrapy_extension.exceptions.base import ConfigurationError
+from scrapy_extension.exceptions.base import (
+    ConfigurationError,
+    _register_trusted_static_messages,
+)
 from scrapy_extension.settings._aws import _AWS_SAFE_CONFIGURATION_MESSAGES
 from scrapy_extension.settings._broker_endpoints import (
     KAFKA_BROKER_ENDPOINTS_ERROR,
@@ -61,6 +64,12 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
             "client overrides anyway, and is not recommended."
         ),
         "Kafka TLS connections require ssl_check_hostname=True.",
+        "Kafka TLS setting 'ssl_cafile' cannot be blank.",
+        "Kafka TLS setting 'ssl_certfile' cannot be blank.",
+        "Kafka TLS setting 'ssl_keyfile' cannot be blank.",
+        "Kafka TLS setting 'ssl_cafile' requires a TLS security_protocol (SSL or SASL_SSL).",
+        "Kafka TLS setting 'ssl_certfile' requires a TLS security_protocol (SSL or SASL_SSL).",
+        "Kafka TLS setting 'ssl_keyfile' requires a TLS security_protocol (SSL or SASL_SSL).",
         "Kafka TLS client authentication requires both certificate and key files.",
         KAFKA_BROKER_ENDPOINTS_ERROR,
         "min_pool_size must be <= max_pool_size — an inverted pair makes the connection pool unable to satisfy any checkout (deadlock under load).",
@@ -68,6 +77,7 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
         "MongoDB REPLICA_SET mode requires 'replica_set_name' to be set, or a uri that already carries a '?replicaSet=...' query.",
         "MongoDB TLS uses a single combined certificate+key file (tlsCertificateKeyFile); set tls_cert_file OR tls_key_file, not both -- setting both silently drops the key.",
         "MongoDB TLS certificate settings require tls_enabled=True or mode='atlas'.",
+        "MongoDB TLS certificate paths must be non-empty when set.",
         "Pulsar cluster service_url must use a single scheme followed by a comma-separated endpoint list.",
         "Redis SENTINEL mode requires 'sentinel_master_name' to be set. No endpoint or credential values are included in this error.",
         "Redis SENTINEL mode requires 'sentinels' to be set. No endpoint or credential values are included in this error.",
@@ -126,10 +136,13 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
         "allow_insecure_connection applies only to pulsar+ssl://.",
         "ca_certs is unsupported in CLOUD mode because this backend does not pass it to the SDK.",
         "ca_certs requires every standalone Elasticsearch host to use https://.",
+        "Elasticsearch TLS setting 'ca_certs' cannot be blank.",
+        "Elasticsearch TLS setting 'ca_certs' requires verify_certs=True.",
         "GSSAPI uses ambient Kerberos credentials; sasl_username and sasl_password would be ignored.",
         "Kafka CONFLUENT mode requires a real Confluent Cloud endpoint: set 'confluent_bootstrap_servers' (e.g. pkc-xxx.us-east-1.aws.confluent.cloud:9092) or override 'bootstrap_servers' with a real endpoint. An empty, whitespace, or localhost:9092 (the STANDALONE default) value cannot reach Confluent Cloud.",
         "Kafka QueueBackend requires acks=1 or acks='all'; acks=0 cannot confirm broker acceptance.",
         "Kafka acks must be 1 or 'all', not a boolean.",
+        "Kafka acks must be 1 or 'all'.",
         "Kafka group_id must be a non-empty string.",
         (
             "KafkaBackend requires enable_auto_commit=False because queue "
@@ -222,6 +235,9 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
         "RabbitMQ TLS setting 'ssl_cafile' cannot be blank.",
         "RabbitMQ TLS setting 'ssl_certfile' cannot be blank.",
         "RabbitMQ TLS setting 'ssl_keyfile' cannot be blank.",
+        "RabbitMQ TLS setting 'ssl_cafile' requires ssl_enabled=True.",
+        "RabbitMQ TLS setting 'ssl_certfile' requires ssl_enabled=True.",
+        "RabbitMQ TLS setting 'ssl_keyfile' requires ssl_enabled=True.",
         "RabbitMQ URL must include a host.",
         "RabbitMQ URL must contain a valid DNS or IP host.",
         "RabbitMQ URL must not contain a query or fragment.",
@@ -351,6 +367,11 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
     }
     | _AWS_SAFE_CONFIGURATION_MESSAGES
 )
+# These fixed diagnostics are package-authored text.  Trusting them by exact
+# value keeps their documentation URLs intact through ConfigurationError's
+# heuristic message redaction, so the allowlist check below can still
+# recognise them at the settings boundary.
+_register_trusted_static_messages(_SAFE_SETTINGS_CONFIGURATION_MESSAGES)
 # R141-F15: the Redis address validator appends an ``enumerate()`` position
 # (`` at index {n}``) to its otherwise-static message, so those variants
 # cannot be enumerated exactly. They are matched with anchored patterns whose
@@ -362,7 +383,7 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"Redis setting "
         r"'(?:cluster_startup_nodes|replicas|sentinels)' "
-        r"contains an invalid address at index \d+\."
+        r"contains an invalid address at index (?:0|[1-9][0-9]*)\."
     ),
 )
 
@@ -397,15 +418,22 @@ _TRUSTED_SETTINGS_CLASSES: frozenset[tuple[str, str]] = frozenset(
 
 
 def _safe_location(value: object, field_names: frozenset[str]) -> tuple[str | int, ...]:
-    """Keep a verified top-level field location without retaining raw keys."""
-    if not isinstance(value, (list, tuple)) or not value:
+    """Keep a verified top-level field location without retaining raw keys.
+
+    Pydantic locations are trusted only as exact built-in containers holding
+    exact built-in ``str``/``int`` path components.  Subclasses can override
+    protocol methods (``__hash__``/``__eq__``/``__repr__``); probing them from
+    the redaction rebuild would execute untrusted code or leak diagnostics.
+    """
+    if type(value) not in (list, tuple) or not value:
         return ("configuration",)
-    first = value[0]
-    if not isinstance(first, str) or first not in field_names:
+    container = cast("list[object] | tuple[object, ...]", value)
+    first = container[0]
+    if type(first) is not str or first not in field_names:
         return ("configuration",)
     location: list[str | int] = [first]
-    for part in value[1:]:
-        location.append(part if isinstance(part, int) else "value")
+    for part in container[1:]:
+        location.append(part if type(part) is int else "value")
     return tuple(location)
 
 
@@ -414,16 +442,21 @@ def _redacted_validation_error(
 ) -> ValidationError:
     """Rebuild a typed Pydantic error without input or validator diagnostics."""
     safe_lines: list[InitErrorDetails] = []
-    for detail in error.errors():
-        location = detail.get("loc") if isinstance(detail, Mapping) else None
-        safe_lines.append(
-            {
-                "type": "value_error",
-                "loc": _safe_location(location, field_names),
-                "input": None,
-                "ctx": {"error": ValueError("Invalid configuration value.")},
-            }
-        )
+    if type(error) is ValidationError:
+        try:
+            details = error.errors()
+            for detail in details:
+                location = detail.get("loc") if type(detail) is dict else None
+                safe_lines.append(
+                    {
+                        "type": "value_error",
+                        "loc": _safe_location(location, field_names),
+                        "input": None,
+                        "ctx": {"error": ValueError("Invalid configuration value.")},
+                    }
+                )
+        except Exception:  # noqa: BLE001 - malformed core error metadata fails closed
+            safe_lines.clear()
     if not safe_lines:
         safe_lines.append(
             {
@@ -455,7 +488,7 @@ def _trusted_settings_fields(
         fields = settings_type.model_fields
     except Exception:  # noqa: BLE001 - third-party metadata is not trusted
         return None
-    return fields if isinstance(fields, Mapping) else None
+    return fields if type(fields) is dict else None
 
 
 def _trusted_settings_field_names(instance: BaseSettings) -> frozenset[str]:
@@ -477,7 +510,7 @@ def _secret_annotation_kind(
     if annotation is SecretBytes:
         return SecretBytes, False
     args = get_args(annotation)
-    if len(args) != 2 or type(None) not in args:
+    if len(args) != 2 or not any(arg is type(None) for arg in args):
         return None
     inner = args[0] if args[1] is type(None) else args[1]
     while get_origin(inner) is Annotated:
@@ -493,15 +526,15 @@ def _scalar_annotation_kind(annotation: object) -> tuple[type[object], bool] | N
     """Identify exact scalar and optional-scalar annotations, including Annotated."""
     while get_origin(annotation) is Annotated:
         annotation = get_args(annotation)[0]
-    if annotation in (bool, int, float):
+    if annotation is bool or annotation is int or annotation is float:
         return annotation, False
     args = get_args(annotation)
-    if len(args) != 2 or type(None) not in args:
+    if len(args) != 2 or not any(arg is type(None) for arg in args):
         return None
     inner = args[0] if args[1] is type(None) else args[1]
     while get_origin(inner) is Annotated:
         inner = get_args(inner)[0]
-    if inner in (bool, int, float):
+    if inner is bool or inner is int or inner is float:
         return inner, True
     return None
 
@@ -546,6 +579,8 @@ def _raise_invalid_bundled_scalar(
     settings_type: type[BaseSettings],
     field_name: str,
     scalar_type: type[object],
+    *,
+    field_scoped: bool = False,
 ) -> NoReturn:
     """Raise the established typed, redacted error for one invalid scalar."""
     if (
@@ -562,6 +597,22 @@ def _raise_invalid_bundled_scalar(
         and settings_type.__module__ == "scrapy_extension.settings.base"
         and settings_type.__qualname__ == "Settings"
     ):
+        if field_scoped:
+            raise ValidationError.from_exception_data(
+                "Settings",
+                [
+                    {
+                        "type": "value_error",
+                        "loc": (field_name,),
+                        "input": None,
+                        "ctx": {
+                            "error": ValueError(
+                                "Bundled numeric setting has an invalid value."
+                            )
+                        },
+                    }
+                ],
+            )
         raise ValueError("Bundled numeric setting has an invalid value.")
     raise ConfigurationError(
         "Bundled scalar setting has an invalid value.",
@@ -600,7 +651,10 @@ def _normalize_bundled_environment_scalar(
         if _canonical_unsigned_decimal(text) or (
             negative_allowed and _canonical_negative_decimal(text)
         ):
-            return int(text)
+            try:
+                return int(text, 10)
+            except ValueError:
+                pass
     elif scalar_type is float and _canonical_float_text(text):
         normalized_float = float(text)
         if math.isfinite(normalized_float):
@@ -626,10 +680,15 @@ def _enforce_bundled_programmatic_scalar(
     if scalar_type is int and type(value) is int:
         return value
     if scalar_type is float and type(value) in (int, float):
-        normalized_float = float(cast("int | float", value))
+        try:
+            normalized_float = float(cast("int | float", value))
+        except (OverflowError, TypeError, ValueError):
+            normalized_float = math.inf
         if math.isfinite(normalized_float):
             return normalized_float
-    _raise_invalid_bundled_scalar(settings_type, field_name, scalar_type)
+    _raise_invalid_bundled_scalar(
+        settings_type, field_name, scalar_type, field_scoped=True
+    )
 
 
 class _CanonicalScalarEnvironmentSource(PydanticBaseSettingsSource):
@@ -652,24 +711,96 @@ class _CanonicalScalarEnvironmentSource(PydanticBaseSettingsSource):
         _sync_wrapped_source_state(
             self._source, self.current_state, self.settings_sources_data
         )
-        values = self._source()
+        values = _call_wrapped_source_skipping_shadowed(
+            self._source, self.current_state
+        )
         fields = _trusted_settings_fields(self.settings_cls)
-        if fields is None or not isinstance(values, Mapping):
+        if fields is None or not issubclass(type(values), Mapping):
             return values
-        normalized = dict(values)
+        normalized = dict(cast("Mapping[str, Any]", values))
         for field_name, field in fields.items():
             if (
                 type(field_name) is str
                 and field_name in normalized
                 and field_name not in self.current_state
             ):
-                normalized[field_name] = _normalize_bundled_environment_scalar(
-                    self.settings_cls,
-                    field_name,
-                    getattr(field, "annotation", None),
-                    normalized[field_name],
-                )
+                try:
+                    normalized[field_name] = _normalize_bundled_environment_scalar(
+                        self.settings_cls,
+                        field_name,
+                        getattr(field, "annotation", None),
+                        normalized[field_name],
+                    )
+                except ValueError:
+                    # Float and base-Settings integer grammar failures surface
+                    # through Pydantic as field-level ValidationErrors for direct
+                    # construction, but a source-raised ValueError would lose its
+                    # field attribution in model_validate/__init__. Convert it to
+                    # the typed settings error so setting_name stays actionable.
+                    raise ConfigurationError(
+                        "Bundled scalar setting has an invalid value.",
+                        setting_name=field_name,
+                    ) from None
         return normalized
+
+
+def _call_wrapped_source_skipping_shadowed(
+    source: PydanticBaseSettingsSource,
+    current_state: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read a source without parsing fields already supplied by higher sources.
+
+    pydantic-settings merges sources after calling each one, so a malformed
+    lower-priority complex value raises while that source is read even when a
+    higher-priority source has already provided the field. Skipping the field
+    lookup/preparation for shadowed keys keeps source precedence uniform for
+    JSON-decoded complex fields as well as scalar text. The built-in
+    environment-style sources are ordinary objects; any delegate that refuses
+    temporary instance method wrappers falls back to an unmodified call.
+    """
+    shadowed = frozenset(current_state)
+    if not shadowed:
+        return source()
+    state = getattr(source, "__dict__", None)
+    original_get = getattr(source, "get_field_value", None)
+    original_prepare = getattr(source, "prepare_field_value", None)
+    if (
+        type(state) is not dict
+        or not callable(original_get)
+        or not callable(original_prepare)
+    ):
+        return source()
+
+    def _get_field_value(field: Any, field_name: str) -> tuple[Any, str, bool]:
+        if field_name in shadowed:
+            return None, field_name, False
+        return original_get(field, field_name)
+
+    def _prepare_field_value(
+        field_name: str,
+        field: Any,
+        value: Any,
+        value_is_complex: bool,
+    ) -> Any:
+        if field_name in shadowed:
+            return None
+        return original_prepare(field_name, field, value, value_is_complex)
+
+    previous = {
+        name: state[name]
+        for name in ("get_field_value", "prepare_field_value")
+        if name in state
+    }
+    try:
+        state["get_field_value"] = _get_field_value
+        state["prepare_field_value"] = _prepare_field_value
+        return source()
+    finally:
+        for name in ("get_field_value", "prepare_field_value"):
+            if name in previous:
+                state[name] = previous[name]
+            else:
+                state.pop(name, None)
 
 
 def _sync_wrapped_source_state(
@@ -700,6 +831,102 @@ def _sync_wrapped_source_state(
         setter(value)
 
 
+def _sanitize_settings_failure(
+    cls: type[BaseSettings],
+    *,
+    validation_error: ValidationError | None,
+    source_error: SettingsError | None,
+    configuration_error: ConfigurationError | None,
+    unexpected_failure: bool,
+) -> ValidationError | ConfigurationError:
+    """Build the redacted replacement for one failed settings validation."""
+    fields = _trusted_settings_fields(cls)
+    field_names = (
+        frozenset(name for name in fields if type(name) is str)
+        if fields is not None
+        else frozenset()
+    )
+    if validation_error is not None:
+        return _redacted_validation_error(validation_error, field_names)
+    if source_error is not None:
+        return ConfigurationError(
+            "Settings source contains an invalid configuration value.",
+            setting_name="settings",
+        )
+    if configuration_error is not None:
+        if type(configuration_error) is ConfigurationError:
+            original_message = (
+                configuration_error.args[0] if configuration_error.args else None
+            )
+            sanitized_error = sanitize_configuration_error(
+                configuration_error,
+                field_names | _SAFE_SETTINGS_ERROR_NAMES,
+                message=(
+                    original_message
+                    if (
+                        field_names
+                        and type(original_message) is str
+                        and _settings_message_is_safe(original_message)
+                    )
+                    else "Settings contain an invalid configuration value."
+                ),
+                fallback_setting_name="settings",
+            )
+            del original_message
+            return sanitized_error
+        return ConfigurationError(
+            "Settings contain an invalid configuration value.",
+            setting_name="settings",
+        )
+    assert unexpected_failure
+    return ConfigurationError(
+        "Settings contain an invalid configuration value.",
+        setting_name="settings",
+    )
+
+
+def _from_attributes_enabled(
+    settings_type: type[BaseSettings],
+    from_attributes: bool | None,
+) -> bool:
+    """Return whether ``model_validate`` will read attributes from its input."""
+    if from_attributes is True:
+        return True
+    if from_attributes is not None:
+        return False
+    config = getattr(settings_type, "model_config", None)
+    return type(config) is dict and config.get("from_attributes") is True
+
+
+def _enforce_bundled_attribute_scalars(
+    settings_type: type[BaseSettings],
+    fields: Mapping[str, Any],
+    source: object,
+) -> None:
+    """Apply the programmatic scalar grammar to ``from_attributes`` inputs.
+
+    Pydantic invokes a before model validator with the source object (not a
+    mapping) for ``from_attributes=True``, which bypasses the mapping branch
+    of :meth:`RedactedBaseSettings._enforce_bundled_scalar_grammar`.  Reading
+    only the trusted scalar fields preserves the same exact-type contract.
+    """
+    if issubclass(type(source), Mapping):
+        return
+    for field_name, field in fields.items():
+        if type(field_name) is not str:
+            continue
+        annotation = getattr(field, "annotation", None)
+        if _scalar_annotation_kind(annotation) is None:
+            continue
+        try:
+            value = getattr(source, field_name)
+        except AttributeError:
+            continue
+        _enforce_bundled_programmatic_scalar(
+            settings_type, field_name, annotation, value
+        )
+
+
 class RedactedBaseSettings(BaseSettings):
     """Base settings that retain typed errors without retaining raw input.
 
@@ -725,7 +952,7 @@ class RedactedBaseSettings(BaseSettings):
             init_settings,
             _CanonicalScalarEnvironmentSource(settings_cls, env_settings),
             _CanonicalScalarEnvironmentSource(settings_cls, dotenv_settings),
-            file_secret_settings,
+            _CanonicalScalarEnvironmentSource(settings_cls, file_secret_settings),
         )
 
     @model_validator(mode="before")
@@ -733,9 +960,9 @@ class RedactedBaseSettings(BaseSettings):
     def _enforce_bundled_scalar_grammar(cls, values: object) -> object:
         """Require exact programmatic scalars after settings sources merge."""
         fields = _trusted_settings_fields(cls)
-        if fields is None or not isinstance(values, Mapping):
+        if fields is None or not issubclass(type(values), Mapping):
             return values
-        normalized = dict(values)
+        normalized = dict(cast("Mapping[str, Any]", values))
         for field_name, field in fields.items():
             if type(field_name) is str and field_name in normalized:
                 normalized[field_name] = _enforce_bundled_programmatic_scalar(
@@ -764,6 +991,9 @@ class RedactedBaseSettings(BaseSettings):
         configuration_error: ConfigurationError | None = None
         unexpected_failure = False
         try:
+            fields = _trusted_settings_fields(cls)
+            if fields is not None and _from_attributes_enabled(cls, from_attributes):
+                _enforce_bundled_attribute_scalars(cls, fields, obj)
             validated: Self = super().model_validate(
                 obj,
                 strict=strict,
@@ -775,60 +1005,31 @@ class RedactedBaseSettings(BaseSettings):
             )
             return validated
         except ValidationError as error:
-            validation_error = error
+            if type(error) is ValidationError:
+                validation_error = error
+            else:
+                # A validator/source can raise a ValidationError subclass whose
+                # attribute access is hostile; only the exact core type is safe
+                # to inspect while rebuilding a redacted error.
+                unexpected_failure = True
         except SettingsError as error:
             source_error = error
         except ConfigurationError as error:
             configuration_error = error
         except Exception:  # noqa: BLE001 - settings inputs are untrusted
             unexpected_failure = True
+        except BaseException:
+            del obj
+            del context
+            raise
 
-        fields = _trusted_settings_fields(cls)
-        field_names = (
-            frozenset(name for name in fields if type(name) is str)
-            if fields is not None
-            else frozenset()
+        sanitized_error = _sanitize_settings_failure(
+            cls,
+            validation_error=validation_error,
+            source_error=source_error,
+            configuration_error=configuration_error,
+            unexpected_failure=unexpected_failure,
         )
-        if validation_error is not None:
-            sanitized_error: ValidationError | ConfigurationError = (
-                _redacted_validation_error(validation_error, field_names)
-            )
-        elif source_error is not None:
-            sanitized_error = ConfigurationError(
-                "Settings source contains an invalid configuration value.",
-                setting_name="settings",
-            )
-        elif configuration_error is not None:
-            if type(configuration_error) is ConfigurationError:
-                original_message = (
-                    configuration_error.args[0] if configuration_error.args else None
-                )
-                sanitized_error = sanitize_configuration_error(
-                    configuration_error,
-                    field_names | _SAFE_SETTINGS_ERROR_NAMES,
-                    message=(
-                        original_message
-                        if (
-                            field_names
-                            and type(original_message) is str
-                            and _settings_message_is_safe(original_message)
-                        )
-                        else "Settings contain an invalid configuration value."
-                    ),
-                    fallback_setting_name="settings",
-                )
-                del original_message
-            else:
-                sanitized_error = ConfigurationError(
-                    "Settings contain an invalid configuration value.",
-                    setting_name="settings",
-                )
-        else:
-            assert unexpected_failure
-            sanitized_error = ConfigurationError(
-                "Settings contain an invalid configuration value.",
-                setting_name="settings",
-            )
 
         # Never mutate caller-owned input to achieve redaction. Releasing these
         # references and the caught error is sufficient because the replacement
@@ -840,11 +1041,129 @@ class RedactedBaseSettings(BaseSettings):
         del configuration_error
         raise sanitized_error
 
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: str | bytes | bytearray,
+        *,
+        strict: bool | None = None,
+        extra: ExtraValues | None = None,
+        context: Any | None = None,
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        """Validate JSON without retaining rejected input in the error graph.
+
+        Pydantic raises JSON syntax and non-object errors before the
+        pydantic-settings ``__init__`` boundary runs, so those failures would
+        otherwise retain the raw JSON document in ``errors()``/``json()`` and
+        in this frame.  Rebuild them like :meth:`model_validate`.
+        """
+        validation_error: ValidationError | None = None
+        source_error: SettingsError | None = None
+        configuration_error: ConfigurationError | None = None
+        unexpected_failure = False
+        try:
+            validated: Self = super().model_validate_json(
+                json_data,
+                strict=strict,
+                extra=extra,
+                context=context,
+                by_alias=by_alias,
+                by_name=by_name,
+            )
+            return validated
+        except ValidationError as error:
+            if type(error) is ValidationError:
+                validation_error = error
+            else:
+                unexpected_failure = True
+        except SettingsError as error:
+            source_error = error
+        except ConfigurationError as error:
+            configuration_error = error
+        except Exception:  # noqa: BLE001 - settings inputs are untrusted
+            unexpected_failure = True
+        except BaseException:
+            del json_data
+            del context
+            raise
+
+        sanitized_error = _sanitize_settings_failure(
+            cls,
+            validation_error=validation_error,
+            source_error=source_error,
+            configuration_error=configuration_error,
+            unexpected_failure=unexpected_failure,
+        )
+        del json_data
+        del context
+        del validation_error
+        del source_error
+        del configuration_error
+        raise sanitized_error
+
+    @classmethod
+    def model_validate_strings(
+        cls,
+        obj: Any,
+        *,
+        strict: bool | None = None,
+        extra: ExtraValues | None = None,
+        context: Any | None = None,
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        """Validate string data without retaining rejected input in the error graph."""
+        validation_error: ValidationError | None = None
+        source_error: SettingsError | None = None
+        configuration_error: ConfigurationError | None = None
+        unexpected_failure = False
+        try:
+            validated: Self = super().model_validate_strings(
+                obj,
+                strict=strict,
+                extra=extra,
+                context=context,
+                by_alias=by_alias,
+                by_name=by_name,
+            )
+            return validated
+        except ValidationError as error:
+            if type(error) is ValidationError:
+                validation_error = error
+            else:
+                unexpected_failure = True
+        except SettingsError as error:
+            source_error = error
+        except ConfigurationError as error:
+            configuration_error = error
+        except Exception:  # noqa: BLE001 - settings inputs are untrusted
+            unexpected_failure = True
+        except BaseException:
+            del obj
+            del context
+            raise
+
+        sanitized_error = _sanitize_settings_failure(
+            cls,
+            validation_error=validation_error,
+            source_error=source_error,
+            configuration_error=configuration_error,
+            unexpected_failure=unexpected_failure,
+        )
+        del obj
+        del context
+        del validation_error
+        del source_error
+        del configuration_error
+        raise sanitized_error
+
     def __setattr__(self, name: str, value: Any) -> None:
         """Wrap exact secret fields before publishing an assigned value."""
         try:
             fields = type(self).model_fields
-            field = fields.get(name) if isinstance(fields, Mapping) else None
+            field = fields.get(name) if issubclass(type(fields), Mapping) else None
             secret = _secret_annotation_kind(
                 getattr(field, "annotation", None) if field is not None else None
             )
@@ -885,13 +1204,22 @@ class RedactedBaseSettings(BaseSettings):
         try:
             super().__init__(**values)
         except ValidationError as error:
-            validation_error = error
+            if type(error) is ValidationError:
+                validation_error = error
+            else:
+                # See model_validate: do not introspect a hostile ValidationError
+                # subclass raised by a settings source or validator.
+                unexpected_failure = True
         except SettingsError as error:
             source_error = error
         except ConfigurationError as error:
             configuration_error = error
         except Exception:  # noqa: BLE001 - settings inputs and sources are untrusted
             unexpected_failure = True
+        except BaseException:
+            del values
+            del self
+            raise
         if source_error is not None:
             # The exception traceback retains this frame. Drop raw input and the
             # source error before raising so frame-local introspection cannot reach

@@ -34,7 +34,7 @@ import os
 import threading
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import pytest
 
@@ -69,9 +69,11 @@ def _settings_from_url(url: str, *, namespace: str):  # type: ignore[no-untyped-
         db=int(db_raw),
         # urlparse returns '' (not None) for a password-only URL like
         # redis://:secret@host — coerce to None so redis-py doesn't AUTH with
-        # an empty username (treated differently from no-username).
-        username=parsed.username or None,
-        password=SecretStr(parsed.password) if parsed.password else None,
+        # an empty username (treated differently from no-username). Both
+        # userinfo components are percent-encoded per RFC 3986 and must be
+        # decoded before reaching redis-py.
+        username=unquote(parsed.username) if parsed.username else None,
+        password=(SecretStr(unquote(parsed.password)) if parsed.password else None),
         socket_timeout=5.0,
         socket_connect_timeout=5.0,
         namespace=namespace,
@@ -131,21 +133,27 @@ def test_same_priority_fifo(redis_backend, unique_prefix):
     """
     queue = f"{unique_prefix}:fifo"
     items = [b"first", b"second", b"third"]
-    for item in items:
-        redis_backend.push(queue, item, priority=5.0)
+    try:
+        for item in items:
+            redis_backend.push(queue, item, priority=5.0)
 
-    popped = [redis_backend.pop(queue, timeout=0.0) for _ in items]
-    assert popped == items
+        popped = [redis_backend.pop(queue, timeout=0.0) for _ in items]
+        assert popped == items
+    finally:
+        redis_backend.clear_queue(queue)
 
 
 def test_priority_ordering(redis_backend, unique_prefix):
     """Higher priority pops first (ZPOPMIN on score)."""
     queue = f"{unique_prefix}:prio"
-    redis_backend.push(queue, b"low", priority=1.0)
-    redis_backend.push(queue, b"high", priority=10.0)
-    redis_backend.push(queue, b"mid", priority=5.0)
+    try:
+        redis_backend.push(queue, b"low", priority=1.0)
+        redis_backend.push(queue, b"high", priority=10.0)
+        redis_backend.push(queue, b"mid", priority=5.0)
 
-    assert redis_backend.pop(queue, timeout=0.0) == b"high"
+        assert redis_backend.pop(queue, timeout=0.0) == b"high"
+    finally:
+        redis_backend.clear_queue(queue)
 
 
 def test_set_add_duplicate_contract(redis_backend, unique_prefix):
@@ -158,10 +166,13 @@ def test_set_add_duplicate_contract(redis_backend, unique_prefix):
     key = f"{unique_prefix}:set"
     fingerprint = b"request-fingerprint-abc"
 
-    assert redis_backend.add(key, fingerprint) is True
-    assert redis_backend.contains(key, fingerprint) is True
-    assert redis_backend.add(key, fingerprint) is False  # duplicate
-    assert redis_backend.set_len(key) == 1
+    try:
+        assert redis_backend.add(key, fingerprint) is True
+        assert redis_backend.contains(key, fingerprint) is True
+        assert redis_backend.add(key, fingerprint) is False  # duplicate
+        assert redis_backend.set_len(key) == 1
+    finally:
+        redis_backend.clear_set(key)
 
 
 def test_storage_contract(redis_backend, unique_prefix):
@@ -174,14 +185,17 @@ def test_storage_contract(redis_backend, unique_prefix):
     key = f"{unique_prefix}:kv"
     payload = b'{"item": 1, "ts": "2026-06-18"}'
 
-    assert redis_backend.exists(key) is False
-    redis_backend.store(key, payload)
-    assert redis_backend.exists(key) is True
-    assert redis_backend.retrieve(key) == payload
+    try:
+        assert redis_backend.exists(key) is False
+        redis_backend.store(key, payload)
+        assert redis_backend.exists(key) is True
+        assert redis_backend.retrieve(key) == payload
 
-    assert redis_backend.delete(key) is True
-    assert redis_backend.retrieve(key) is None
-    assert redis_backend.exists(key) is False
+        assert redis_backend.delete(key) is True
+        assert redis_backend.retrieve(key) is None
+        assert redis_backend.exists(key) is False
+    finally:
+        redis_backend.delete(key)
 
 
 def test_ttl_contract(redis_backend, unique_prefix):
@@ -193,13 +207,17 @@ def test_ttl_contract(redis_backend, unique_prefix):
     with_ttl = f"{unique_prefix}:ttl"
     no_ttl = f"{unique_prefix}:persistent"
 
-    redis_backend.store(with_ttl, b"x", ttl=300)
-    redis_backend.store(no_ttl, b"y")  # persisted, no expiry
+    try:
+        redis_backend.store(with_ttl, b"x", ttl=300)
+        redis_backend.store(no_ttl, b"y")  # persisted, no expiry
 
-    remaining = redis_backend.ttl(with_ttl)
-    assert isinstance(remaining, int)
-    assert 0 < remaining <= 300
-    assert redis_backend.ttl(no_ttl) is None  # no TTL set → None, not -1
+        remaining = redis_backend.ttl(with_ttl)
+        assert isinstance(remaining, int)
+        assert 0 < remaining <= 300
+        assert redis_backend.ttl(no_ttl) is None  # no TTL set → None, not -1
+    finally:
+        redis_backend.delete(with_ttl)
+        redis_backend.delete(no_ttl)
 
 
 def test_same_logical_name_coexists_across_domains(redis_backend, unique_prefix):

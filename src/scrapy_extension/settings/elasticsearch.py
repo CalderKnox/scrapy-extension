@@ -7,6 +7,7 @@ ElasticSearch backend connections.
 from __future__ import annotations
 
 import re
+import unicodedata
 from enum import Enum
 from ipaddress import IPv6Address
 from urllib.parse import urlsplit
@@ -180,6 +181,24 @@ class ElasticSearchSettings(RedactedBaseSettings):
         """Accept canonical environment booleans but reject truthy lookalikes."""
         return normalize_allow_remote_plaintext(value)
 
+    @field_validator("ca_certs", mode="before")
+    @classmethod
+    def _reject_blank_ca_certs(cls, value: object) -> object:
+        """Reject blank CA bundle paths before the backend drops them.
+
+        The client builder applies ``ca_certs`` by truthiness, so an empty
+        templated environment value (``SCRAPY_ELASTICSEARCH_CA_CERTS=""``)
+        would otherwise vanish and a private-CA pin silently would not apply.
+        """
+        if value is None:
+            return None
+        if type(value) is not str or not value.strip():
+            raise ConfigurationError(
+                "Elasticsearch TLS setting 'ca_certs' cannot be blank.",
+                setting_name="ca_certs",
+            )
+        return value
+
     @model_validator(mode="after")
     def _validate_hosts_scheme(self) -> Self:
         """Validate structurally safe standalone Elasticsearch endpoints.
@@ -223,7 +242,11 @@ class ElasticSearchSettings(RedactedBaseSettings):
             # controls such as newlines. Do not include the host in an error because
             # URL userinfo/query strings may contain credentials.
             if any(
-                char.isspace() or ord(char) < 32 or ord(char) == 127 for char in host
+                char.isspace()
+                or ord(char) < 32
+                or ord(char) == 127
+                or unicodedata.category(char).startswith("C")
+                for char in host
             ):
                 raise ConfigurationError(
                     "hosts entries must not contain whitespace or control characters.",
@@ -234,10 +257,11 @@ class ElasticSearchSettings(RedactedBaseSettings):
                 parsed = urlsplit(host)
                 # Accessing .port validates the numeric port, including out-of-range
                 # values, without imposing a port on deployments that use a proxy.
-                _ = parsed.port
+                parsed_port = parsed.port
             except ValueError:
+                parsed_port = None
                 invalid_authority = True
-            if invalid_authority:
+            if invalid_authority or parsed_port == 0 or parsed.netloc.endswith(":"):
                 raise ConfigurationError(
                     "each hosts entry must contain a valid network authority.",
                     setting_name="hosts",
@@ -250,6 +274,10 @@ class ElasticSearchSettings(RedactedBaseSettings):
                 or parsed.password is not None
                 or parsed.query
                 or parsed.fragment
+                or "?" in host
+                or "#" in host
+                or not parsed.hostname.isascii()
+                or "\\" in parsed.hostname
                 or not _has_safe_host_percent_encoding(parsed.netloc, parsed.hostname)
             ):
                 raise ConfigurationError(
@@ -370,7 +398,7 @@ class ElasticSearchSettings(RedactedBaseSettings):
                     "cloud_id must be a string when explicitly configured.",
                     setting_name="cloud_id",
                 )
-            if not self.cloud_id:
+            if not self.cloud_id or not self.cloud_id.strip():
                 raise ConfigurationError(
                     "ElasticSearch CLOUD mode requires 'cloud_id' to be set.",
                     setting_name="cloud_id",
@@ -472,6 +500,12 @@ class ElasticSearchSettings(RedactedBaseSettings):
             raise ConfigurationError(
                 "ca_certs requires every standalone Elasticsearch host to use https://.",
                 setting_name="ca_certs",
+            )
+        if not self.verify_certs and self.ca_certs is not None:
+            ca_setting_name = "ca_certs"
+            raise ConfigurationError(
+                f"Elasticsearch TLS setting '{ca_setting_name}' requires verify_certs=True.",
+                setting_name=ca_setting_name,
             )
         if not self.verify_certs and not any(
             parsed.scheme.lower() == "https" for parsed in parsed_hosts

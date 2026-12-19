@@ -94,7 +94,7 @@ def normalize_redis_host(host: object, *, setting_name: str = "host") -> str:
     dns_name = candidate[:-1] if candidate.endswith(".") else candidate
     labels = dns_name.split(".")
     legacy_numeric_labels = all(
-        label.isdigit() or re.fullmatch(r"0[xX][0-9A-Fa-f]+", label) for label in labels
+        label.isdigit() or re.fullmatch(r"0[xX][0-9A-Fa-f]*", label) for label in labels
     )
     if (
         not dns_name
@@ -226,18 +226,28 @@ def validate_redis_tls(
         )
 
 
-def _credential_has_content(value: str | SecretStr | None) -> bool:
+def _credential_has_content(value: object) -> bool:
     """Return whether an authentication credential has non-whitespace content.
 
     redis-py gates AUTH on bare truthiness, so a whitespace-only credential is
     truthy and would be handed to the server verbatim. Authentication intent is
     therefore decided on stripped text, not the mere presence of a value.
+
+    Only exact built-in credential types are inspected without side effects.
+    A caller-controlled wrapper/subclass is treated as authentication intent
+    (fail closed) instead of invoking overridden protocol methods.
     """
     if value is None:
         return False
-    if isinstance(value, SecretStr):
-        return bool(value.get_secret_value().strip())
-    return bool(value.strip())
+    if type(value) is SecretStr:
+        try:
+            raw = value.get_secret_value()
+        except BaseException:
+            return True
+        return type(raw) is str and bool(raw.strip())
+    if type(value) is str:
+        return bool(value.strip())
+    return True
 
 
 def validate_redis_transport_security(
@@ -570,9 +580,9 @@ class RedisSettings(RedactedBaseSettings):
     @classmethod
     def _reject_ghost_masters_field(cls, values: Any) -> Any:
         """Reject the historical doc-only field without retaining its value."""
-        if isinstance(values, Mapping):
+        if issubclass(type(values), Mapping):
             for key in values:
-                if isinstance(key, str) and key.casefold() == "masters":
+                if issubclass(type(key), str) and str.casefold(key) == "masters":
                     raise ConfigurationError(
                         (
                             "Redis setting 'masters' is unsupported; use "
@@ -620,6 +630,11 @@ class RedisSettings(RedactedBaseSettings):
         None is allowed (credential unset). ``setting_value`` is intentionally
         omitted (secret — never surface in errors).
         """
+        if value is not None and type(value) is not SecretStr:
+            raise ConfigurationError(
+                "Redis 'password' must be non-empty.",
+                setting_name="password",
+            )
         if value is not None and not value.get_secret_value().strip():
             raise ConfigurationError(
                 "Redis 'password' must be non-empty.",
@@ -653,6 +668,11 @@ class RedisSettings(RedactedBaseSettings):
         None is allowed (credential unset). ``setting_value`` is intentionally
         omitted (secret — never surface in errors).
         """
+        if value is not None and type(value) is not SecretStr:
+            raise ConfigurationError(
+                "Redis 'sentinel_password' must be non-empty.",
+                setting_name="sentinel_password",
+            )
         if value is not None and not value.get_secret_value().strip():
             raise ConfigurationError(
                 "Redis 'sentinel_password' must be non-empty.",

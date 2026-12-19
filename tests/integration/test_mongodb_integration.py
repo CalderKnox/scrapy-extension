@@ -32,14 +32,13 @@ so concurrent runs and leftover data can't interfere.
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 
 import pytest
-from bson.decimal128 import Decimal128
-from bson.int64 import Int64
 
 pytestmark = [
     pytest.mark.integration,
@@ -52,22 +51,32 @@ pytestmark = [
     ),
 ]
 
+# BSON datetimes have millisecond precision and the pop sort has no further
+# tiebreak, so same-priority pushes need deliberate spacing to stay distinct.
+_FIFO_PUSH_SPACING_SECONDS = 0.005
+
+
+def _mongo_settings():  # type: ignore[no-untyped-def]
+    """Build MongoDBSettings from SCRAPY_TEST_MONGODB_URI / _DB with validation."""
+    from scrapy_extension.settings.mongodb import MongoDBSettings
+
+    uri = os.environ["SCRAPY_TEST_MONGODB_URI"]
+    db = os.environ.get("SCRAPY_TEST_MONGODB_DB")
+    if db:
+        return MongoDBSettings(
+            uri=uri,
+            server_selection_timeout_ms=5000,
+            database=db,
+        )
+    return MongoDBSettings(uri=uri, server_selection_timeout_ms=5000)
+
 
 @pytest.fixture(scope="module")
 def mongo_backend():  # type: ignore[no-untyped-def]
     """Connect a MongoDBBackend once per module; disconnect on teardown."""
     from scrapy_extension.backends.mongodb import MongoDBBackend
-    from scrapy_extension.settings.mongodb import MongoDBSettings
 
-    config = MongoDBSettings(
-        uri=os.environ["SCRAPY_TEST_MONGODB_URI"],
-        server_selection_timeout_ms=5000,
-    )
-    db = os.environ.get("SCRAPY_TEST_MONGODB_DB")
-    if db:
-        config = config.model_copy(update={"database": db})
-
-    backend = MongoDBBackend(config)
+    backend = MongoDBBackend(_mongo_settings())
     backend.connect()
     yield backend
     backend.disconnect()
@@ -89,15 +98,18 @@ def test_push_pop_round_trip_atomic(mongo_backend, unique_prefix):
     """
     queue = f"{unique_prefix}:queue"
     n = 50
-    for i in range(n):
-        mongo_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
+    try:
+        for i in range(n):
+            mongo_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
 
-    assert mongo_backend.queue_len(queue) == n
-    popped = [mongo_backend.pop(queue, timeout=0.0) for _ in range(n)]
-    assert len(popped) == n
-    assert all(item is not None for item in popped)
-    assert mongo_backend.pop(queue, timeout=0.0) is None  # drained
-    assert mongo_backend.queue_len(queue) == 0
+        assert mongo_backend.queue_len(queue) == n
+        popped = [mongo_backend.pop(queue, timeout=0.0) for _ in range(n)]
+        assert len(popped) == n
+        assert all(item is not None for item in popped)
+        assert mongo_backend.pop(queue, timeout=0.0) is None  # drained
+        assert mongo_backend.queue_len(queue) == 0
+    finally:
+        mongo_backend.clear_queue(queue)
 
 
 def test_concurrent_live_pop_has_one_winner_and_conserves_the_item(
@@ -131,28 +143,42 @@ def test_concurrent_live_pop_has_one_winner_and_conserves_the_item(
 def test_priority_ordering(mongo_backend, unique_prefix):
     """Higher priority pops first (priority negated on push, ASC sort on pop)."""
     queue = f"{unique_prefix}:prio"
-    mongo_backend.push(queue, b"low", priority=1.0)
-    mongo_backend.push(queue, b"high", priority=10.0)
-    mongo_backend.push(queue, b"mid", priority=5.0)
+    try:
+        mongo_backend.push(queue, b"low", priority=1.0)
+        mongo_backend.push(queue, b"high", priority=10.0)
+        mongo_backend.push(queue, b"mid", priority=5.0)
 
-    assert mongo_backend.pop(queue, timeout=0.0) == b"high"
+        assert mongo_backend.pop(queue, timeout=0.0) == b"high"
+    finally:
+        mongo_backend.clear_queue(queue)
 
 
 def test_same_priority_fifo(mongo_backend, unique_prefix):
-    """Same-priority items pop in insertion order (created_at ASC tiebreak)."""
+    """Same-priority items pop in insertion order (created_at ASC tiebreak).
+
+    Pushes are spaced beyond BSON datetime millisecond precision; back-to-back
+    pushes can share a timestamp, and the pop sort has no further tiebreak.
+    """
     queue = f"{unique_prefix}:fifo"
     items = [b"first", b"second", b"third"]
-    for item in items:
-        mongo_backend.push(queue, item, priority=5.0)
+    try:
+        for index, item in enumerate(items):
+            if index:
+                time.sleep(_FIFO_PUSH_SPACING_SECONDS)
+            mongo_backend.push(queue, item, priority=5.0)
 
-    popped = [mongo_backend.pop(queue, timeout=0.0) for _ in items]
-    assert popped == items
+        popped = [mongo_backend.pop(queue, timeout=0.0) for _ in items]
+        assert popped == items
+    finally:
+        mongo_backend.clear_queue(queue)
 
 
 def test_poison_records_are_durable_and_excluded_from_active_length(
     mongo_backend, unique_prefix
 ):
     """A real server enforces the strict active schema before atomic deletion."""
+    from bson.decimal128 import Decimal128
+
     queue = f"{unique_prefix}:poison"
     collection = mongo_backend._queue_collection
     assert collection is not None
@@ -226,6 +252,9 @@ def test_active_filter_accepts_all_finite_bson_numeric_types(
     mongo_backend, unique_prefix
 ):
     """Double, int32, int64, and Decimal128 priorities remain deliverable."""
+    from bson.decimal128 import Decimal128
+    from bson.int64 import Int64
+
     queue = f"{unique_prefix}:numeric-types"
     collection = mongo_backend._queue_collection
     assert collection is not None
@@ -256,9 +285,8 @@ def test_active_filter_accepts_all_finite_bson_numeric_types(
             "created_at": now + timedelta(microseconds=3),
         },
     ]
-    collection.insert_many(documents)
-
     try:
+        collection.insert_many(documents)
         assert mongo_backend.queue_len(queue) == len(documents)
         delivered = [mongo_backend.pop(queue) for _document in documents]
         assert set(delivered) == {b"double", b"int32", b"int64", b"decimal128"}
@@ -278,10 +306,13 @@ def test_set_add_duplicate_contract(mongo_backend, unique_prefix):
     key = f"{unique_prefix}:set"
     fingerprint = b"request-fingerprint-abc"
 
-    assert mongo_backend.add(key, fingerprint) is True
-    assert mongo_backend.contains(key, fingerprint) is True
-    assert mongo_backend.add(key, fingerprint) is False  # duplicate
-    assert mongo_backend.set_len(key) == 1
+    try:
+        assert mongo_backend.add(key, fingerprint) is True
+        assert mongo_backend.contains(key, fingerprint) is True
+        assert mongo_backend.add(key, fingerprint) is False  # duplicate
+        assert mongo_backend.set_len(key) == 1
+    finally:
+        mongo_backend.clear_set(key)
 
 
 def test_storage_contract(mongo_backend, unique_prefix):
@@ -289,14 +320,17 @@ def test_storage_contract(mongo_backend, unique_prefix):
     key = f"{unique_prefix}:kv"
     payload = b'{"item": 1, "ts": "2026-06-18"}'
 
-    assert mongo_backend.exists(key) is False
-    mongo_backend.store(key, payload)
-    assert mongo_backend.exists(key) is True
-    assert mongo_backend.retrieve(key) == payload
+    try:
+        assert mongo_backend.exists(key) is False
+        mongo_backend.store(key, payload)
+        assert mongo_backend.exists(key) is True
+        assert mongo_backend.retrieve(key) == payload
 
-    assert mongo_backend.delete(key) is True
-    assert mongo_backend.retrieve(key) is None
-    assert mongo_backend.exists(key) is False
+        assert mongo_backend.delete(key) is True
+        assert mongo_backend.retrieve(key) is None
+        assert mongo_backend.exists(key) is False
+    finally:
+        mongo_backend.delete(key)
 
 
 def test_ttl_contract(mongo_backend, unique_prefix):
@@ -309,10 +343,14 @@ def test_ttl_contract(mongo_backend, unique_prefix):
     with_ttl = f"{unique_prefix}:ttl"
     no_ttl = f"{unique_prefix}:persistent"
 
-    mongo_backend.store(with_ttl, b"x", ttl=300)
-    mongo_backend.store(no_ttl, b"y")  # no expireAt → persisted
+    try:
+        mongo_backend.store(with_ttl, b"x", ttl=300)
+        mongo_backend.store(no_ttl, b"y")  # no expireAt → persisted
 
-    remaining = mongo_backend.ttl(with_ttl)
-    assert isinstance(remaining, int)
-    assert 0 < remaining <= 300
-    assert mongo_backend.ttl(no_ttl) is None  # no TTL → None
+        remaining = mongo_backend.ttl(with_ttl)
+        assert isinstance(remaining, int)
+        assert 0 < remaining <= 300
+        assert mongo_backend.ttl(no_ttl) is None  # no TTL → None
+    finally:
+        mongo_backend.delete(with_ttl)
+        mongo_backend.delete(no_ttl)

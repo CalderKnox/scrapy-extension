@@ -2,14 +2,16 @@
 
 Run only against an explicitly enabled local HTTP Elasticsearch instance::
 
+    SCRAPY_TEST_INTEGRATION=1 \
     SCRAPY_TEST_ES_OUTCOME_SAFETY=1 \
     SCRAPY_TEST_ES_HOSTS=http://localhost:9200 \
-      uv run pytest tests/integration/test_elasticsearch_outcome_safety_integration.py \
+      uv run --no-sync pytest tests/integration/test_elasticsearch_outcome_safety_integration.py \
       --allow-hosts=localhost,127.0.0.1,::1
 """
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import os
 import socket
@@ -43,6 +45,12 @@ _HOP_BY_HOP_HEADERS = {
 _HEADER_NAME_CHARS = frozenset(
     "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
+
+
+def _upstream_host_header(host: str, port: int) -> str:
+    """Format an HTTP Host header, bracketing IPv6 literals."""
+    rendered_host = f"[{host}]" if ":" in host else host
+    return f"{rendered_host}:{port}"
 
 
 class _ResponseDropProxy(ThreadingHTTPServer):
@@ -112,7 +120,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             for name, value in self.headers.items()
             if name.lower() not in _HOP_BY_HOP_HEADERS
         }
-        request_headers["Host"] = f"{server.target_host}:{server.target_port}"
+        request_headers["Host"] = _upstream_host_header(
+            server.target_host, server.target_port
+        )
         request_headers["Connection"] = "close"
         request_headers["Accept-Encoding"] = "identity"
 
@@ -185,22 +195,26 @@ def response_drop_backend() -> Iterator[tuple[Any, _ResponseDropProxy]]:
     proxy = _ResponseDropProxy(target.hostname, target.port)
     thread = threading.Thread(target=proxy.serve_forever, daemon=True)
     thread.start()
-    backend = ElasticSearchBackend(
-        ElasticSearchSettings(
-            hosts=[f"http://127.0.0.1:{proxy.server_port}"],
-            request_timeout=5.0,
-            max_retries=2,
-            retry_on_timeout=True,
-        )
-    )
+    backend = None
     try:
+        backend = ElasticSearchBackend(
+            ElasticSearchSettings(
+                hosts=[f"http://127.0.0.1:{proxy.server_port}"],
+                request_timeout=5.0,
+                max_retries=2,
+                retry_on_timeout=True,
+            )
+        )
         backend.connect()
         yield backend, proxy
     finally:
-        backend.disconnect()
-        proxy.shutdown()
-        proxy.server_close()
-        thread.join(timeout=5)
+        try:
+            if backend is not None:
+                backend.disconnect()
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=5)
 
 
 def test_successful_clear_accepts_unmodified_client_response(
@@ -209,12 +223,16 @@ def test_successful_clear_accepts_unmodified_client_response(
     """Exercise the real synchronous delete-by-query response without patching it."""
     backend, _proxy = response_drop_backend
     queue_name = f"outcome-clear:{uuid.uuid4().hex}"
-    backend.push(queue_name, b"clear-me")
-    backend.client.indices.refresh(index=backend.config.queue_index)
+    try:
+        backend.push(queue_name, b"clear-me")
+        backend.client.indices.refresh(index=backend.config.queue_index)
 
-    backend.clear_queue(queue_name)
+        backend.clear_queue(queue_name)
 
-    assert backend.queue_len(queue_name) == 0
+        assert backend.queue_len(queue_name) == 0
+    finally:
+        with contextlib.suppress(Exception):
+            backend.clear_queue(queue_name)
 
 
 def test_committed_push_response_drop_is_not_replayed(
@@ -229,22 +247,25 @@ def test_committed_push_response_drop_is_not_replayed(
     starting_dropped = len(proxy.dropped_requests)
     proxy.arm(lambda method, path: method == "PUT" and queue_path in path)
 
-    with pytest.raises(QueueOutcomeIndeterminateError):
-        backend.push(queue_name, b"committed")
+    try:
+        with pytest.raises(QueueOutcomeIndeterminateError):
+            backend.push(queue_name, b"committed")
 
-    newly_dropped = proxy.dropped_requests[starting_dropped:]
-    assert len(newly_dropped) == 1
-    _method, dropped_path = newly_dropped[0]
-    document_id = unquote(urlsplit(dropped_path).path.rsplit("/", 1)[-1])
-    matching_requests = [
-        request
-        for request in proxy.requests[starting_requests:]
-        if request[0] == "PUT" and queue_path in request[1]
-    ]
-    assert len(matching_requests) == 1
-    committed = backend.client.get(index=backend.config.queue_index, id=document_id)
-    assert committed["_source"]["queue_name"] == queue_name
-    backend.clear_queue(queue_name)
+        newly_dropped = proxy.dropped_requests[starting_dropped:]
+        assert len(newly_dropped) == 1
+        _method, dropped_path = newly_dropped[0]
+        document_id = unquote(urlsplit(dropped_path).path.rsplit("/", 1)[-1])
+        matching_requests = [
+            request
+            for request in proxy.requests[starting_requests:]
+            if request[0] == "PUT" and queue_path in request[1]
+        ]
+        assert len(matching_requests) == 1
+        committed = backend.client.get(index=backend.config.queue_index, id=document_id)
+        assert committed["_source"]["queue_name"] == queue_name
+    finally:
+        with contextlib.suppress(Exception):
+            backend.clear_queue(queue_name)
 
 
 def test_committed_delete_response_drop_is_not_replayed_as_false(
@@ -254,24 +275,28 @@ def test_committed_delete_response_drop_is_not_replayed_as_false(
 
     backend, proxy = response_drop_backend
     key = f"outcome-delete:{uuid.uuid4().hex}"
-    backend.store(key, b"committed")
-    assert backend.exists(key) is True
-    delete_path = f"/{backend.config.storage_index}/_doc/"
-    starting_requests = len(proxy.requests)
-    starting_dropped = len(proxy.dropped_requests)
-    proxy.arm(lambda method, path: method == "DELETE" and delete_path in path)
+    try:
+        backend.store(key, b"committed")
+        assert backend.exists(key) is True
+        delete_path = f"/{backend.config.storage_index}/_doc/"
+        starting_requests = len(proxy.requests)
+        starting_dropped = len(proxy.dropped_requests)
+        proxy.arm(lambda method, path: method == "DELETE" and delete_path in path)
 
-    with pytest.raises(StorageOutcomeIndeterminateError):
-        backend.delete(key)
+        with pytest.raises(StorageOutcomeIndeterminateError):
+            backend.delete(key)
 
-    newly_dropped = proxy.dropped_requests[starting_dropped:]
-    assert len(newly_dropped) == 1
-    assert newly_dropped[0][0] == "DELETE"
-    assert delete_path in newly_dropped[0][1]
-    mutation_requests = [
-        request
-        for request in proxy.requests[starting_requests:]
-        if request[0] == "DELETE" and delete_path in request[1]
-    ]
-    assert len(mutation_requests) == 1
-    assert backend.exists(key) is False
+        newly_dropped = proxy.dropped_requests[starting_dropped:]
+        assert len(newly_dropped) == 1
+        assert newly_dropped[0][0] == "DELETE"
+        assert delete_path in newly_dropped[0][1]
+        mutation_requests = [
+            request
+            for request in proxy.requests[starting_requests:]
+            if request[0] == "DELETE" and delete_path in request[1]
+        ]
+        assert len(mutation_requests) == 1
+        assert backend.exists(key) is False
+    finally:
+        with contextlib.suppress(Exception):
+            backend.delete(key)

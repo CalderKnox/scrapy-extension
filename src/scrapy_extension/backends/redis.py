@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import threading
 import time
 import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -149,6 +150,39 @@ _REDIS_OPERATION_ERRORS = (
     RedisClusterException,
     ChildDeadlockedError,
 )
+_CLEANUP_ATTEMPTS = 3
+
+
+def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
+    """Run one idempotent cleanup action, retrying bounded control interrupts."""
+    pending: BaseException | None = None
+    for _ in range(_CLEANUP_ATTEMPTS):
+        try:
+            action()
+        except BaseException as error:
+            if pending is None:
+                pending = error
+        else:
+            return pending
+    return pending
+
+
+def _release_lease_token(
+    condition: threading.Condition,
+    tokens: set[object],
+    token: object,
+) -> None:
+    """Discard one lease token idempotently and wake teardown waiters."""
+
+    def release() -> None:
+        with condition:
+            tokens.discard(token)
+            condition.notify_all()
+
+    pending = _run_bounded_cleanup(release)
+    if pending is not None:
+        raise pending
+
 
 _POP_LUA = """
 local popped = redis.call('ZPOPMIN', KEYS[1])
@@ -180,6 +214,25 @@ def _validate_queue_name_argument(
 ) -> None:
     """Validate one public Redis queue name before I/O can begin."""
     _validate_key_name(queue_name, "queue_name")
+
+
+def _validate_queue_push_arguments(
+    _backend: object,
+    queue_name: str,
+    item: bytes,
+    priority: float = 0.0,
+) -> None:
+    """Validate queue push inputs before the queue error boundary and I/O."""
+    _validate_key_name(queue_name, "queue_name")
+    del item
+    valid_priority = False
+    if type(priority) in (int, float):
+        try:
+            valid_priority = math.isfinite(float(priority))
+        except (OverflowError, ValueError):
+            valid_priority = False
+    if not valid_priority:
+        raise ValueError("priority must be a finite non-boolean number")
 
 
 def _validate_pop_arguments(
@@ -297,7 +350,7 @@ class _RedisGeneration:
     sentinel: Sentinel | None
     snapshot: _RedisConnectionSnapshot
     accepting: bool = True
-    active_leases: int = 0
+    _active_lease_tokens: set[object] = field(default_factory=set)
     retired: threading.Event = field(default_factory=threading.Event)
     # Compiled Lua Script wrappers for this connection (P1-6/F8b): push/pop
     # previously constructed a fresh wrapper per operation. The generation IS
@@ -306,6 +359,11 @@ class _RedisGeneration:
     # The check-then-assign race is benign: both threads construct a valid
     # Script and one wins.
     scripts: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def active_leases(self) -> int:
+        """Return the number of operation leases currently holding this generation."""
+        return len(self._active_lease_tokens)
 
 
 class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
@@ -758,8 +816,8 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 "Cannot connect to Redis re-entrantly while building a candidate.",
                 backend_type="redis",
             )
-        self._connect_local.depth = previous_depth + 1
         try:
+            self._connect_local.depth = previous_depth + 1
             with self._connect_lock:
                 with self._generation_condition:
                     if request_epoch != self._lifecycle_epoch or self._disconnecting:
@@ -843,77 +901,92 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         self._connect_for_epoch(request_epoch)
 
     @contextlib.contextmanager
-    def _lease_generation(self, operation: str) -> Iterator[_RedisGeneration]:
+    def _lease_generation(
+        self, operation: str
+    ) -> Generator[_RedisGeneration, None, None]:
         """Lease one generation, lazily connecting once within the same epoch."""
-        with self._generation_condition:
-            if self._disconnecting:
-                raise BackendConnectionError(
-                    f"Cannot {operation} while Redis is disconnecting.",
-                    backend_type="redis",
-                )
-            generation = self._generation
-            request_epoch = self._lifecycle_epoch
-            if generation is not None and generation.accepting:
-                generation.active_leases += 1
-                leased = True
-            else:
-                leased = False
-
-        if not leased:
-            connected = self._connect_for_epoch(request_epoch)
+        token = object()
+        previous_depth = int(getattr(self._lease_local, "depth", 0))
+        generation: _RedisGeneration | None = None
+        try:
             with self._generation_condition:
-                generation = self._generation
-                if (
-                    not connected
-                    or request_epoch != self._lifecycle_epoch
-                    or self._disconnecting
-                    or generation is None
-                    or not generation.accepting
-                ):
+                if self._disconnecting:
                     raise BackendConnectionError(
-                        f"Redis connection changed while starting {operation}.",
+                        f"Cannot {operation} while Redis is disconnecting.",
                         backend_type="redis",
                     )
-                generation.active_leases += 1
+                candidate = self._generation
+                request_epoch = self._lifecycle_epoch
+                if candidate is not None and candidate.accepting:
+                    generation = candidate
+                    candidate._active_lease_tokens.add(token)
+                    leased = True
+                else:
+                    leased = False
 
-        assert generation is not None  # narrowed by either successful lease path
-        previous_depth = int(getattr(self._lease_local, "depth", 0))
-        self._lease_local.depth = previous_depth + 1
-        try:
+            if not leased:
+                connected = self._connect_for_epoch(request_epoch)
+                with self._generation_condition:
+                    candidate = self._generation
+                    if (
+                        not connected
+                        or request_epoch != self._lifecycle_epoch
+                        or self._disconnecting
+                        or candidate is None
+                        or not candidate.accepting
+                    ):
+                        raise BackendConnectionError(
+                            f"Redis connection changed while starting {operation}.",
+                            backend_type="redis",
+                        )
+                    generation = candidate
+                    candidate._active_lease_tokens.add(token)
+
+            assert generation is not None  # narrowed by either successful lease path
+            self._lease_local.depth = previous_depth + 1
             yield generation
         finally:
             try:
-                with self._generation_condition:
-                    generation.active_leases -= 1
-                    if generation.active_leases == 0:
-                        self._generation_condition.notify_all()
+                if generation is not None:
+                    _release_lease_token(
+                        self._generation_condition,
+                        generation._active_lease_tokens,
+                        token,
+                    )
             finally:
                 self._lease_local.depth = previous_depth
 
     @contextlib.contextmanager
     def _lease_existing_generation(
         self,
-    ) -> Iterator[_RedisGeneration | None]:
+    ) -> Generator[_RedisGeneration | None, None, None]:
         """Lease the current generation for a non-connecting health probe."""
-        with self._generation_condition:
-            generation = self._generation
-            if self._disconnecting or generation is None or not generation.accepting:
-                generation = None
-            else:
-                generation.active_leases += 1
+        token = object()
         previous_depth = int(getattr(self._lease_local, "depth", 0))
-        if generation is not None:
-            self._lease_local.depth = previous_depth + 1
+        generation: _RedisGeneration | None = None
         try:
+            with self._generation_condition:
+                candidate = self._generation
+                if (
+                    not self._disconnecting
+                    and candidate is not None
+                    and candidate.accepting
+                ):
+                    generation = candidate
+                    candidate._active_lease_tokens.add(token)
+            if generation is not None:
+                self._lease_local.depth = previous_depth + 1
             yield generation
         finally:
-            if generation is not None:
-                try:
-                    with self._generation_condition:
-                        generation.active_leases -= 1
-                        if generation.active_leases == 0:
-                            self._generation_condition.notify_all()
-                finally:
+            try:
+                if generation is not None:
+                    _release_lease_token(
+                        self._generation_condition,
+                        generation._active_lease_tokens,
+                        token,
+                    )
+            finally:
+                if generation is not None:
                     self._lease_local.depth = previous_depth
 
     def disconnect(self) -> None:
@@ -985,18 +1058,16 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     pending_interrupt = exc
         finally:
             if owns_barrier:
-                with self._generation_condition:
-                    self._disconnecting = False
-                    self._disconnect_owner = None
-                    try:
+
+                def clear_barrier() -> None:
+                    with self._generation_condition:
+                        self._disconnecting = False
+                        self._disconnect_owner = None
                         self._generation_condition.notify_all()
-                    except BaseException as exc:
-                        if pending_interrupt is None:
-                            pending_interrupt = exc
-                        try:
-                            self._generation_condition.notify_all()
-                        except BaseException:
-                            pass
+
+                cleanup_error = _run_bounded_cleanup(clear_barrier)
+                if cleanup_error is not None and pending_interrupt is None:
+                    pending_interrupt = cleanup_error
 
         if pending_interrupt is not None:
             raise pending_interrupt
@@ -1012,7 +1083,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 if generation is None:
                     return False
                 result = generation.client.ping()
-                return bool(result) if result is not None else False
+                return True if result else False
         except BackendConnectionError:
             # A health callback can enter a package lifecycle guard (for example,
             # re-entrant disconnect while this probe owns a generation lease).  That
@@ -1113,7 +1184,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         "push",
         "Redis queue push failed.",
         safe_messages=_REDIS_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_queue_push_arguments,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Push item to priority queue.
@@ -1350,7 +1421,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             try:
                 # redis-py's shared sync/async stubs type zcard() as ResponseT
                 # (Awaitable[Any] | int); the sync client returns int at runtime.
-                return cast(  # type: ignore[redundant-cast]
+                result = cast(  # type: ignore[redundant-cast]
                     "int", generation.client.zcard(queue_key)
                 )
             except _REDIS_OPERATION_ERRORS as e:
@@ -1361,6 +1432,13 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     queue_name=queue_name,
                     operation="queue_len",
                 ) from e
+            if type(result) is not int or result < 0:
+                raise QueueError(
+                    "Redis queue length read failed.",
+                    queue_name=queue_name,
+                    operation="queue_len",
+                )
+            return result
 
     @queue_operation_error_boundary(
         "clear_queue",
@@ -1513,7 +1591,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         with self._lease_generation("read a set length") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
-                return cast(  # type: ignore[redundant-cast]
+                result = cast(  # type: ignore[redundant-cast]
                     "int", generation.client.scard(set_key)
                 )
             except _REDIS_OPERATION_ERRORS as e:
@@ -1521,6 +1599,12 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     "Redis set length read failed.",
                     backend_type="redis",
                 ) from e
+            if type(result) is not int or result < 0:
+                raise BackendConnectionError(
+                    "Redis set length read failed.",
+                    backend_type="redis",
+                )
+            return result
 
     @set_operation_error_boundary(
         "Redis set clear failed.",
@@ -1589,6 +1673,16 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     stored = generation.client.set(storage_key, data)
             except _REDIS_OPERATION_ERRORS as e:
                 # Do not swallow: the pipeline must count and escalate storage loss.
+                raise StorageError(
+                    "Redis storage write failed.",
+                    operation="store",
+                    key=key,
+                ) from e
+            except (OverflowError, ValueError) as e:
+                # Redis encodes integer arguments as decimal text. A huge positive
+                # TTL can fail client-side (for example Python's int-to-str digit
+                # limit) before the server rejects it; keep that failure inside the
+                # typed storage error contract instead of leaking a raw ValueError.
                 raise StorageError(
                     "Redis storage write failed.",
                     operation="store",
@@ -1742,6 +1836,12 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 raise StorageError(
                     "Redis storage TTL read failed.", operation="ttl", key=key
                 ) from e
+            if type(result) is not int:
+                raise StorageError(
+                    "Redis storage TTL read returned an invalid response type.",
+                    operation="ttl",
+                    key=key,
+                )
             # -2 = no key, -1 = no TTL, >= 0 = remaining seconds.
             return None if result < 0 else result
 

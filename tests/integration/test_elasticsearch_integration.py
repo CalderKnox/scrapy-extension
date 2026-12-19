@@ -41,6 +41,7 @@ Each test uses a UUID-prefixed logical-name namespace (queue_name / set_name
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import pytest
@@ -55,6 +56,10 @@ pytestmark = [
         ),
     ),
 ]
+
+# Elasticsearch stores date fields at millisecond resolution and the pop sort
+# has no further tiebreak, so same-priority pushes need deliberate spacing.
+_FIFO_PUSH_SPACING_SECONDS = 0.005
 
 
 @pytest.fixture(scope="module")
@@ -108,39 +113,55 @@ def test_push_pop_round_trip_optimistic_lock(es_backend, unique_prefix, refresh)
     """
     queue = f"{unique_prefix}:queue"
     n = 50
-    for i in range(n):
-        es_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
+    try:
+        for i in range(n):
+            es_backend.push(queue, f"item-{i:03d}".encode(), priority=1.0)
 
-    refresh()  # make all 50 searchable before popping
-    assert es_backend.queue_len(queue) == n
-    popped = [es_backend.pop(queue, timeout=0.0) for _ in range(n)]
-    assert len(popped) == n
-    assert all(item is not None for item in popped)
-    refresh()  # let the deletes settle
-    assert es_backend.pop(queue, timeout=0.0) is None  # drained
+        refresh()  # make all 50 searchable before popping
+        assert es_backend.queue_len(queue) == n
+        popped = [es_backend.pop(queue, timeout=0.0) for _ in range(n)]
+        assert len(popped) == n
+        assert all(item is not None for item in popped)
+        refresh()  # let the deletes settle
+        assert es_backend.pop(queue, timeout=0.0) is None  # drained
+    finally:
+        es_backend.clear_queue(queue)
 
 
 def test_priority_ordering(es_backend, unique_prefix, refresh):
     """Higher priority pops first (priority negated on push, asc sort on pop)."""
     queue = f"{unique_prefix}:prio"
-    es_backend.push(queue, b"low", priority=1.0)
-    es_backend.push(queue, b"high", priority=10.0)
-    es_backend.push(queue, b"mid", priority=5.0)
+    try:
+        es_backend.push(queue, b"low", priority=1.0)
+        es_backend.push(queue, b"high", priority=10.0)
+        es_backend.push(queue, b"mid", priority=5.0)
 
-    refresh()
-    assert es_backend.pop(queue, timeout=0.0) == b"high"
+        refresh()
+        assert es_backend.pop(queue, timeout=0.0) == b"high"
+    finally:
+        es_backend.clear_queue(queue)
 
 
 def test_same_priority_fifo(es_backend, unique_prefix, refresh):
-    """Same-priority items pop in insertion order (created_at asc tiebreak)."""
+    """Same-priority items pop in insertion order (created_at asc tiebreak).
+
+    Pushes are spaced beyond Elasticsearch's millisecond date resolution;
+    back-to-back pushes can share a timestamp, and the pop sort has no further
+    tiebreak.
+    """
     queue = f"{unique_prefix}:fifo"
     items = [b"first", b"second", b"third"]
-    for item in items:
-        es_backend.push(queue, item, priority=5.0)
+    try:
+        for index, item in enumerate(items):
+            if index:
+                time.sleep(_FIFO_PUSH_SPACING_SECONDS)
+            es_backend.push(queue, item, priority=5.0)
 
-    refresh()
-    popped = [es_backend.pop(queue, timeout=0.0) for _ in items]
-    assert popped == items
+        refresh()
+        popped = [es_backend.pop(queue, timeout=0.0) for _ in items]
+        assert popped == items
+    finally:
+        es_backend.clear_queue(queue)
 
 
 def test_set_add_duplicate_contract(es_backend, unique_prefix, refresh):
@@ -153,12 +174,15 @@ def test_set_add_duplicate_contract(es_backend, unique_prefix, refresh):
     key = f"{unique_prefix}:set"
     fingerprint = b"request-fingerprint-abc"
 
-    assert es_backend.add(key, fingerprint) is True
-    refresh()
-    assert es_backend.contains(key, fingerprint) is True
-    assert es_backend.add(key, fingerprint) is False  # duplicate
-    refresh()
-    assert es_backend.set_len(key) == 1
+    try:
+        assert es_backend.add(key, fingerprint) is True
+        refresh()
+        assert es_backend.contains(key, fingerprint) is True
+        assert es_backend.add(key, fingerprint) is False  # duplicate
+        refresh()
+        assert es_backend.set_len(key) == 1
+    finally:
+        es_backend.clear_set(key)
 
 
 def test_storage_contract(es_backend, unique_prefix, refresh):
@@ -166,16 +190,19 @@ def test_storage_contract(es_backend, unique_prefix, refresh):
     key = f"{unique_prefix}:kv"
     payload = b'{"item": 1, "ts": "2026-06-18"}'
 
-    assert es_backend.exists(key) is False
-    es_backend.store(key, payload)
-    refresh()
-    assert es_backend.exists(key) is True
-    assert es_backend.retrieve(key) == payload
+    try:
+        assert es_backend.exists(key) is False
+        es_backend.store(key, payload)
+        refresh()
+        assert es_backend.exists(key) is True
+        assert es_backend.retrieve(key) == payload
 
-    assert es_backend.delete(key) is True
-    refresh()
-    assert es_backend.retrieve(key) is None
-    assert es_backend.exists(key) is False
+        assert es_backend.delete(key) is True
+        refresh()
+        assert es_backend.retrieve(key) is None
+        assert es_backend.exists(key) is False
+    finally:
+        es_backend.delete(key)
 
 
 def test_ttl_contract(es_backend, unique_prefix, refresh):
@@ -189,12 +216,16 @@ def test_ttl_contract(es_backend, unique_prefix, refresh):
     no_ttl = f"{unique_prefix}:persistent"
     missing = f"{unique_prefix}:missing"
 
-    es_backend.store(with_ttl, b"x", ttl=300)
-    es_backend.store(no_ttl, b"y")  # no expireAt → persisted
-    refresh()
+    try:
+        es_backend.store(with_ttl, b"x", ttl=300)
+        es_backend.store(no_ttl, b"y")  # no expireAt → persisted
+        refresh()
 
-    remaining = es_backend.ttl(with_ttl)
-    assert isinstance(remaining, int)
-    assert 0 < remaining <= 300
-    assert es_backend.ttl(no_ttl) is None  # no TTL → None
-    assert es_backend.ttl(missing) is None  # R48: missing → None, not -1
+        remaining = es_backend.ttl(with_ttl)
+        assert isinstance(remaining, int)
+        assert 0 < remaining <= 300
+        assert es_backend.ttl(no_ttl) is None  # no TTL → None
+        assert es_backend.ttl(missing) is None  # R48: missing → None, not -1
+    finally:
+        es_backend.delete(with_ttl)
+        es_backend.delete(no_ttl)

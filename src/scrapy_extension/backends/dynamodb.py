@@ -25,7 +25,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -150,6 +150,21 @@ _DYNAMODB_SAFE_STORAGE_MESSAGES: frozenset[str] = frozenset(
 )
 _MISSING = object()
 _DDB_USABLE_TABLE_STATUSES = frozenset({"ACTIVE", "UPDATING"})
+_CLEANUP_ATTEMPTS = 3
+
+
+def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
+    """Run one idempotent cleanup action, retrying bounded control interrupts."""
+    pending: BaseException | None = None
+    for _ in range(_CLEANUP_ATTEMPTS):
+        try:
+            action()
+        except BaseException as error:
+            if pending is None:
+                pending = error
+        else:
+            return pending
+    return pending
 
 
 def _dynamodb_connect_reentry_boundary(
@@ -165,8 +180,8 @@ def _dynamodb_connect_reentry_boundary(
                 "Cannot connect to DynamoDB re-entrantly during connect.",
                 backend_type="dynamodb",
             )
-        self._connect_local.depth = depth + 1
         try:
+            self._connect_local.depth = depth + 1
             return function(self, *args, **kwargs)
         finally:
             self._connect_local.depth = depth
@@ -566,9 +581,21 @@ class DynamoDBBackend(Backend, StorageBackend):
 
     def _publish_generation_locked(self, generation: _DynamoDBGeneration) -> None:
         """Publish one complete generation while holding ``_operation_lock``."""
-        self._generation = generation
-        self._resource = generation.resource
-        self._table = generation.table
+        previous_resource = self._resource
+        previous_table = self._table
+        try:
+            # Install mirrors first; ``_generation`` is the ownership commit
+            # point gating teardown and evidence of a live session. An
+            # interruption before it rolls the mirrors back so the unpublished
+            # candidate can be closed without leaving stale handles behind.
+            self._resource = generation.resource
+            self._table = generation.table
+            self._generation = generation
+        except BaseException:
+            if self._generation is not generation:
+                self._resource = previous_resource
+                self._table = previous_table
+            raise
 
     def _detach_generation_locked(self) -> _DynamoDBGeneration | None:
         """Detach the current generation while holding ``_operation_lock``."""
@@ -856,7 +883,7 @@ class DynamoDBBackend(Backend, StorageBackend):
                 pass
 
     @contextmanager
-    def _operation(self, operation: str) -> Iterator[None]:
+    def _operation(self, operation: str) -> Generator[None, None, None]:
         """Serialize one Resource transaction and mark its owning thread."""
         previous_depth = int(getattr(self._operation_local, "depth", 0))
         if previous_depth:
@@ -872,14 +899,14 @@ class DynamoDBBackend(Backend, StorageBackend):
                     f"Cannot run DynamoDB {operation} while disconnecting.",
                     backend_type="dynamodb",
                 )
-            self._operation_local.depth = previous_depth + 1
             try:
+                self._operation_local.depth = previous_depth + 1
                 yield
             finally:
                 self._operation_local.depth = previous_depth
 
     @contextmanager
-    def _disconnect_barrier(self) -> Iterator[bool]:
+    def _disconnect_barrier(self) -> Generator[bool, None, None]:
         """Own teardown and make driver close callbacks lifecycle-safe."""
         current_thread = threading.get_ident()
         with self._lifecycle_state_lock:
@@ -893,18 +920,25 @@ class DynamoDBBackend(Backend, StorageBackend):
                 )
         with self._disconnect_lock:
             with self._lifecycle_state_lock:
-                if self._disconnect_owner == current_thread:
-                    yield False
-                    return
-                self._disconnect_owner = current_thread
-                self._disconnecting = True
+                already_owned = self._disconnect_owner == current_thread
+            if already_owned:
+                yield False
+                return
             try:
+                with self._lifecycle_state_lock:
+                    self._disconnect_owner = current_thread
+                    self._disconnecting = True
                 yield True
             finally:
-                with self._lifecycle_state_lock:
-                    if self._disconnect_owner == current_thread:
-                        self._disconnect_owner = None
-                        self._disconnecting = False
+                cleanup_error = _run_bounded_cleanup(self._clear_disconnect_barrier)
+                if cleanup_error is not None:
+                    raise cleanup_error
+
+    def _clear_disconnect_barrier(self) -> None:
+        """Release the teardown barrier while the disconnect lock is owned."""
+        with self._lifecycle_state_lock:
+            self._disconnect_owner = None
+            self._disconnecting = False
 
     def disconnect(self) -> None:
         """Fence connect intents, drain operations, and close the retired client."""
@@ -1076,7 +1110,12 @@ class DynamoDBBackend(Backend, StorageBackend):
         }
         expire_at: int | None = None
         if ttl is not None:
-            expire_at = math.ceil(time.time() + ttl)
+            try:
+                expire_at = math.ceil(time.time() + ttl)
+            except OverflowError:
+                raise StorageError(
+                    _DYNAMODB_STORAGE_STORE_ERROR, operation="store", key=key
+                ) from None
             item["expire_at"] = expire_at
         _validate_item_size(key, data, expire_at)
         with self._operation("store"):

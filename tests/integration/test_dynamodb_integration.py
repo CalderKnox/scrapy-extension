@@ -18,7 +18,9 @@ Skipped by default. Point at LocalStack (or real AWS) via endpoint_url::
         --allow-hosts=localhost,127.0.0.1,::1
 
 The test uses a UUID-prefixed key + table namespace so concurrent runs and
-leftover data don't interfere.
+leftover data don't interfere. Non-secret ``test`` AWS credentials are
+substituted when the ambient AWS credential environment variables are unset
+(LocalStack ignores their values).
 """
 
 from __future__ import annotations
@@ -42,6 +44,8 @@ pytestmark = [
 
 def test_store_retrieve_exists_round_trip() -> None:
     """Real-broker round-trip: store → retrieve → exists → delete (storage ABC)."""
+    from pydantic import SecretStr
+
     from scrapy_extension.backends.dynamodb import DynamoDBBackend
     from scrapy_extension.settings.dynamodb import DynamoDBMode, DynamoDBSettings
 
@@ -49,6 +53,10 @@ def test_store_retrieve_exists_round_trip() -> None:
         mode=DynamoDBMode.STANDALONE,
         endpoint_url=os.environ["SCRAPY_TEST_DYNAMODB_ENDPOINT"],
         table_name=f"inttest-{uuid.uuid4().hex[:8]}",
+        aws_access_key_id=SecretStr(os.environ.get("AWS_ACCESS_KEY_ID") or "test"),
+        aws_secret_access_key=SecretStr(
+            os.environ.get("AWS_SECRET_ACCESS_KEY") or "test"
+        ),
     )
     backend = DynamoDBBackend(settings)
     backend.connect()

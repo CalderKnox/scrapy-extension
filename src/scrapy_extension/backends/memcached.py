@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -83,6 +83,10 @@ _MEMCACHED_STORAGE_CLEAR_ERROR = "Memcached storage clear failed."
 # converted to (now + ttl) so the server does not treat them as a past
 # timestamp and silently expire the item on write.
 _MEMCACHED_MAX_RELATIVE_TTL_SECONDS = 60 * 60 * 24 * 30  # 2_592_000
+# Memcached's text-protocol exptime field is unsigned 32-bit. An absolute
+# timestamp beyond this cannot be represented; reject it before I/O instead of
+# letting the server wrap or reject the command unpredictably.
+_MEMCACHED_MAX_ABSOLUTE_EXPTIME = 2**32 - 1
 _MEMCACHED_CLEAR_STORAGE_PREFIX_UNSUPPORTED_MESSAGE = (
     "Memcached flush_all does not support prefix scoping; pass "
     "prefix=None only when a server-wide flush is explicitly acceptable."
@@ -98,6 +102,21 @@ _MEMCACHED_CLEAR_STORAGE_CAPABILITY_MESSAGES: frozenset[str] = frozenset(
         _MEMCACHED_CLEAR_STORAGE_DISABLED_MESSAGE,
     }
 )
+_CLEANUP_ATTEMPTS = 3
+
+
+def _run_bounded_cleanup(action: Callable[[], None]) -> BaseException | None:
+    """Run one idempotent cleanup action, retrying bounded control interrupts."""
+    pending: BaseException | None = None
+    for _ in range(_CLEANUP_ATTEMPTS):
+        try:
+            action()
+        except BaseException as error:
+            if pending is None:
+                pending = error
+        else:
+            return pending
+    return pending
 
 
 def _memcached_connect_reentry_boundary(
@@ -113,8 +132,8 @@ def _memcached_connect_reentry_boundary(
                 "Cannot connect to Memcached re-entrantly during connect.",
                 backend_type="memcached",
             )
-        self._connect_local.depth = depth + 1
         try:
+            self._connect_local.depth = depth + 1
             return function(self, *args, **kwargs)
         finally:
             self._connect_local.depth = depth
@@ -301,7 +320,12 @@ class MemcachedBackend(Backend, StorageBackend):
         # finished thread keeps its client until disconnect (bounded by the
         # crawl's thread count, not by operations).
         self._thread_clients: dict[int, Any] = {}
-        self._operations_in_flight = 0
+        self._operation_tokens: set[object] = set()
+
+    @property
+    def _operations_in_flight(self) -> int:
+        """Return the number of Memcached transactions currently in flight."""
+        return len(self._operation_tokens)
 
     @configuration_error_boundary(
         "Memcached configuration is invalid.",
@@ -402,6 +426,7 @@ class MemcachedBackend(Backend, StorageBackend):
                 # text cannot survive through ``__cause__`` or ``__context__``.
                 raise startup_error
             published = False
+            ident = threading.get_ident()
             try:
                 with self._lifecycle_lock:
                     # A concurrent disconnect fences this private probe by advancing the
@@ -411,16 +436,27 @@ class MemcachedBackend(Backend, StorageBackend):
                         and not self._disconnecting
                     )
                     if publish:
-                        # Install the snapshot first; assigning _client last is
-                        # the mirror's ownership commit point.  An interruption
-                        # before that assignment leaves no live client to leak.
-                        self._connection_snapshot = snapshot
-                        self._client = candidate
-                        # The probe client belongs to this thread's socket; later
-                        # operations on this thread reuse it instead of paying
-                        # for a duplicate construction.
-                        self._thread_clients[threading.get_ident()] = candidate
-                        published = True
+                        # Install every mirror first; assigning ``_client`` last is the
+                        # ownership commit point. An interruption before that assignment
+                        # rolls back the mirrors so no partial generation is visible; an
+                        # interruption at/after it preserves the complete live generation.
+                        try:
+                            self._connection_snapshot = snapshot
+                            # The probe client belongs to this thread's socket; later
+                            # operations on this thread reuse it instead of paying
+                            # for a duplicate construction.
+                            self._thread_clients[ident] = candidate
+                            self._client = candidate
+                            published = True
+                        except BaseException:
+                            if self._client is candidate:
+                                published = True
+                            else:
+                                if self._connection_snapshot is snapshot:
+                                    self._connection_snapshot = None
+                                if self._thread_clients.get(ident) is candidate:
+                                    del self._thread_clients[ident]
+                            raise
             except BaseException:
                 # Publication is the ownership transfer.  If control flow is
                 # interrupted before that transfer, the private socket still belongs
@@ -452,7 +488,7 @@ class MemcachedBackend(Backend, StorageBackend):
                 pass
 
     @contextmanager
-    def _operation(self, operation: str) -> Iterator[Any]:
+    def _operation(self, operation: str) -> Generator[Any, None, None]:
         """Bind this thread's client and account the transaction for teardown."""
         previous_depth = int(getattr(self._operation_local, "depth", 0))
         if previous_depth:
@@ -460,22 +496,33 @@ class MemcachedBackend(Backend, StorageBackend):
                 f"Cannot run Memcached {operation} re-entrantly.",
                 backend_type="memcached",
             )
-        with self._lifecycle_lock:
-            if self._disconnecting:
-                raise BackendConnectionError(
-                    f"Cannot run Memcached {operation} while disconnecting.",
-                    backend_type="memcached",
-                )
-            client = self._thread_client_locked()
-            self._operations_in_flight += 1
-        self._operation_local.depth = previous_depth + 1
+        token = object()
         try:
+            with self._lifecycle_lock:
+                if self._disconnecting:
+                    raise BackendConnectionError(
+                        f"Cannot run Memcached {operation} while disconnecting.",
+                        backend_type="memcached",
+                    )
+                client = self._thread_client_locked()
+                self._operation_tokens.add(token)
+            self._operation_local.depth = previous_depth + 1
             yield client
         finally:
-            self._operation_local.depth = previous_depth
-            with self._lifecycle_lock:
-                self._operations_in_flight -= 1
-                self._operation_condition.notify_all()
+            try:
+                cleanup_error = _run_bounded_cleanup(
+                    lambda: self._release_operation_token(token)
+                )
+                if cleanup_error is not None:
+                    raise cleanup_error
+            finally:
+                self._operation_local.depth = previous_depth
+
+    def _release_operation_token(self, token: object) -> None:
+        """Remove one in-flight transaction token and wake drain waiters."""
+        with self._lifecycle_lock:
+            self._operation_tokens.discard(token)
+            self._operation_condition.notify_all()
 
     def _thread_client_locked(self) -> Any:
         """Return this thread's client for the live generation.
@@ -504,7 +551,7 @@ class MemcachedBackend(Backend, StorageBackend):
         return client
 
     @contextmanager
-    def _disconnect_barrier(self) -> Iterator[bool]:
+    def _disconnect_barrier(self) -> Generator[bool, None, None]:
         """Own teardown and make close callbacks idempotent instead of recursive."""
         current_thread = threading.get_ident()
         with self._lifecycle_lock:
@@ -518,49 +565,70 @@ class MemcachedBackend(Backend, StorageBackend):
                 )
         with self._disconnect_lock:
             with self._lifecycle_lock:
-                if self._disconnect_owner == current_thread:
-                    yield False
-                    return
-                self._disconnect_owner = current_thread
-                self._disconnecting = True
+                already_owned = self._disconnect_owner == current_thread
+            if already_owned:
+                yield False
+                return
             try:
+                with self._lifecycle_lock:
+                    self._disconnect_owner = current_thread
+                    self._disconnecting = True
                 yield True
             finally:
-                with self._lifecycle_lock:
-                    if self._disconnect_owner == current_thread:
-                        self._disconnect_owner = None
-                        self._disconnecting = False
+                cleanup_error = _run_bounded_cleanup(self._clear_disconnect_barrier)
+                if cleanup_error is not None:
+                    raise cleanup_error
+
+    def _clear_disconnect_barrier(self) -> None:
+        """Release the teardown barrier while the disconnect lock is owned."""
+        with self._lifecycle_lock:
+            self._disconnect_owner = None
+            self._disconnecting = False
 
     def disconnect(self) -> None:
         """Detach, drain, and close every Memcached client."""
         with self._disconnect_barrier() as owns_barrier:
             if not owns_barrier:
                 return
+            pending_interrupt: BaseException | None = None
             with self._lifecycle_lock:
                 self._lifecycle_generation += 1
-                # Snapshot every distinct live client once (the probe and the
-                # per-thread registry usually alias the same instances).
-                clients: list[Any] = []
+                # Snapshot every distinct live client once by identity (the probe
+                # and the per-thread registry usually alias the same instances).
+                # ``close_handles`` requires identity deduplication; teardown must
+                # not consult or depend on driver-defined equality.
+                clients_by_identity: dict[int, Any] = {}
                 for client in (self._client, *self._thread_clients.values()):
-                    if client is not None and client not in clients:
-                        clients.append(client)
+                    if client is not None:
+                        clients_by_identity[id(client)] = client
+                clients = list(clients_by_identity.values())
                 self._client = None
-                self._connection_snapshot = None
-                self._thread_clients.clear()
                 # Drain: each in-flight transaction holds its client reference;
                 # wait for the last one to leave its socket before closing.
                 # In-flight commands are bounded by socket_timeout, so this
-                # wait inherits the same bound the lock handoff had.
+                # wait inherits the same bound the lock handoff had. Keep the
+                # snapshot and thread registry intact until the drain completes
+                # so an admitted clear_storage reads the generation it was
+                # admitted under; no new operation can start because
+                # ``_disconnecting`` already fences admission.
                 while self._operations_in_flight:
-                    self._operation_condition.wait()
+                    try:
+                        self._operation_condition.wait()
+                    except BaseException as error:
+                        if pending_interrupt is None:
+                            pending_interrupt = error
+                self._connection_snapshot = None
+                self._thread_clients.clear()
             # P2-5: one shared close outcome — ordinary close failures surface
             # one static diagnostic, and a control exception is re-raised only
             # after every distinct client has been attempted.
             failed, control_error = close_handles(*clients)
             if failed:
                 _log_suppressed_cleanup_error()
-            if control_error is not None:
-                raise control_error
+            if control_error is not None and pending_interrupt is None:
+                pending_interrupt = control_error
+            if pending_interrupt is not None:
+                raise pending_interrupt
 
     def is_connected(self) -> bool:
         """Return True if the client has been created."""
@@ -609,17 +677,23 @@ class MemcachedBackend(Backend, StorageBackend):
         """
         _validate_memcached_key(key, "key")
         _validate_ttl(ttl)
+        expire = 0
+        if ttl is not None:
+            if ttl > _MEMCACHED_MAX_RELATIVE_TTL_SECONDS:
+                # Memcached reads exptime > 30 days as an absolute Unix
+                # epoch; convert the relative TTL so the item is not
+                # silently expired as a past timestamp.
+                expire = int(time.time()) + ttl
+                if expire > _MEMCACHED_MAX_ABSOLUTE_EXPTIME:
+                    raise StorageError(
+                        _MEMCACHED_STORAGE_STORE_ERROR,
+                        operation="store",
+                        key=key,
+                    )
+            else:
+                expire = ttl
         with self._operation("store") as client:
             try:
-                if ttl is None:
-                    expire = 0
-                elif ttl > _MEMCACHED_MAX_RELATIVE_TTL_SECONDS:
-                    # Memcached reads exptime > 30 days as an absolute Unix
-                    # epoch; convert the relative TTL so the item is not
-                    # silently expired as a past timestamp.
-                    expire = int(time.time()) + ttl
-                else:
-                    expire = ttl
                 stored = client.set(key, data, expire=expire)
             except Exception as e:
                 msg = f"Failed to store key {key!r} in Memcached: {e}"
