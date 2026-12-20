@@ -908,15 +908,16 @@ def test_lazy_ttl_reap_stays_on_issuing_generation(
     expiry_entered = threading.Event()
     expiry_release = threading.Event()
 
-    class BlockingExpiredItem(dict[str, Any]):
-        def get(self, key: str, default: Any = None) -> Any:
-            if key == "expire_at":
-                expiry_entered.set()
-                assert expiry_release.wait(timeout=5)
-            return super().get(key, default)
+    original_validated_expiry = backend._validated_expiry
 
+    def blocking_validated_expiry(item, operation, key):
+        expiry_entered.set()
+        assert expiry_release.wait(timeout=5)
+        return original_validated_expiry(item, operation, key)
+
+    backend._validated_expiry = blocking_validated_expiry  # type: ignore[method-assign]
     table_a.get_item.return_value = {
-        "Item": BlockingExpiredItem(pk="key", value=b"value", expire_at=1.0)
+        "Item": {"pk": "key", "value": b"value", "expire_at": 1.0}
     }
     errors: list[BaseException] = []
     results: list[object] = []

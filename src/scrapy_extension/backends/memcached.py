@@ -48,6 +48,7 @@ from scrapy_extension.backends._close import (
     log_suppressed_cleanup_error,
     swallow_close_failures,
 )
+from scrapy_extension.backends._untrusted import is_mapping_like as _is_mapping_like
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -135,18 +136,18 @@ def _memcached_connect_reentry_boundary(
 
 def _validate_stats_response(response: object) -> Mapping[object, object]:
     """Require the mapping contract published by ``pymemcache.stats``."""
-    if not isinstance(response, Mapping):
+    if not _is_mapping_like(response):
         raise TypeError("Memcached stats returned a malformed response.")
-    return response
+    return dict.copy(response)  # type: ignore[arg-type]
 
 
 def _validate_get_response(response: object) -> bytes | None:
     """Normalize the documented byte-oriented ``pymemcache.get`` response."""
     if response is None:
         return None
-    if isinstance(response, bytes):
+    if type(response) is bytes:
         return response
-    if isinstance(response, bytearray):
+    if type(response) is bytearray:
         return bytes(response)
     raise TypeError("Memcached get returned a malformed response.")
 

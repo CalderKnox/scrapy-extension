@@ -36,6 +36,10 @@ from scrapy_extension.backends._cleanup import (
     run_bounded_cleanup as _run_bounded_cleanup,
 )
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._untrusted import (
+    is_mapping_like as _is_mapping_like,
+)
+from scrapy_extension.backends._untrusted import mapping_get as _mapping_get_impl
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
 try:
@@ -152,6 +156,7 @@ _DYNAMODB_SAFE_STORAGE_MESSAGES: frozenset[str] = frozenset(
     }
 )
 _MISSING = object()
+_MALFORMED = object()
 _DDB_USABLE_TABLE_STATUSES = frozenset({"ACTIVE", "UPDATING"})
 
 
@@ -225,10 +230,15 @@ def _validate_partition_key(key: str) -> None:
         )
 
 
+def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
+    """Read one untrusted mapping key, returning ``_MALFORMED`` on bad input."""
+    return _mapping_get_impl(value, key, default, malformed=_MALFORMED)
+
+
 def _is_valid_item_revision(revision: object) -> bool:
     """Return whether a clear fence has the exact generated revision grammar."""
     return (
-        isinstance(revision, str)
+        type(revision) is str
         and len(revision) == _DDB_REVISION_BYTES
         and all(character in "0123456789abcdef" for character in revision)
     )
@@ -624,34 +634,40 @@ class DynamoDBBackend(Backend, StorageBackend):
             operation="clear_storage",
             key=None,
         )
-        if not isinstance(response, dict):
+        if not _is_mapping_like(response):
             raise malformed
-        raw_items = response.get("Items", _MISSING)
-        if not isinstance(raw_items, list):
+        raw_items = _mapping_get(response, "Items", _MISSING)
+        if type(raw_items) is not list:
             raise malformed
         items: list[dict[str, Any]] = []
         for item in raw_items:
-            if not isinstance(item, dict) or not isinstance(item.get("pk"), str):
+            if not _is_mapping_like(item):
                 raise malformed
-            revision = item.get(_DDB_REVISION_ATTRIBUTE, _MISSING)
+            item_copy = dict.copy(item)
+            if type(_mapping_get(item_copy, "pk", _MISSING)) is not str:
+                raise malformed
+            revision = _mapping_get(item_copy, _DDB_REVISION_ATTRIBUTE, _MISSING)
             if revision is not _MISSING and not _is_valid_item_revision(revision):
                 raise StorageError(
                     _DYNAMODB_CLEAR_MALFORMED_REVISION,
                     operation="clear_storage",
                     key=None,
                 )
-            items.append(item)
+            items.append(item_copy)
 
-        cursor = response.get("LastEvaluatedKey")
-        if cursor is None or cursor == {}:
+        cursor = _mapping_get(response, "LastEvaluatedKey", _MISSING)
+        if cursor is None or cursor is _MISSING:
             return items, None
-        if (
-            not isinstance(cursor, dict)
-            or set(cursor) != {"pk"}
-            or not isinstance(cursor["pk"], str)
-        ):
+        if not _is_mapping_like(cursor):
             raise malformed
-        return items, cursor
+        if dict.__len__(cursor) == 0:
+            return items, None
+        if set(dict.keys(cursor)) != {"pk"}:
+            raise malformed
+        cursor_copy = dict.copy(cursor)
+        if type(_mapping_get(cursor_copy, "pk", _MISSING)) is not str:
+            raise malformed
+        return items, cursor_copy
 
     @staticmethod
     def _clear_concurrent_write_error() -> StorageError:
@@ -670,25 +686,28 @@ class DynamoDBBackend(Backend, StorageBackend):
             operation="clear_storage",
             key=None,
         )
-        if not isinstance(response, dict):
+        if not _is_mapping_like(response):
             raise malformed
-        attributes = response.get("Attributes", _MISSING)
-        if not isinstance(attributes, dict):
+        attributes = _mapping_get(response, "Attributes", _MISSING)
+        if not _is_mapping_like(attributes):
             raise malformed
-        returned_key = attributes.get("pk", _MISSING)
-        if not isinstance(returned_key, str) or returned_key != item["pk"]:
+        attributes_copy = dict.copy(attributes)
+        returned_key = _mapping_get(attributes_copy, "pk", _MISSING)
+        if type(returned_key) is not str or returned_key != item["pk"]:
             raise malformed
-        expected_revision = item.get(_DDB_REVISION_ATTRIBUTE, _MISSING)
-        returned_revision = attributes.get(_DDB_REVISION_ATTRIBUTE, _MISSING)
+        expected_revision = _mapping_get(item, _DDB_REVISION_ATTRIBUTE, _MISSING)
+        returned_revision = _mapping_get(
+            attributes_copy, _DDB_REVISION_ATTRIBUTE, _MISSING
+        )
         if expected_revision is _MISSING:
             # The maintenance override has no revision CAS. Its conditional
             # expression narrows races, and ALL_OLD must independently confirm that
             # DynamoDB deleted the complete item observed by Scan.
-            if returned_revision is not _MISSING or attributes != item:
+            if returned_revision is not _MISSING or attributes_copy != item:
                 raise malformed
         elif (
-            not isinstance(expected_revision, str)
-            or not isinstance(returned_revision, str)
+            type(expected_revision) is not str
+            or type(returned_revision) is not str
             or returned_revision != expected_revision
         ):
             raise malformed
@@ -979,20 +998,21 @@ class DynamoDBBackend(Backend, StorageBackend):
         response: Any, operation: str, key: str
     ) -> dict[str, Any] | None:
         """Return a structurally valid item or raise the storage error contract."""
-        if not isinstance(response, dict):
+        if not _is_mapping_like(response):
             msg = "DynamoDB returned a non-mapping item response"
             raise StorageError(msg, operation=operation, key=key)
-        item = response.get("Item", _MISSING)
+        item = _mapping_get(response, "Item", _MISSING)
         if item is _MISSING:
             return None
-        if not isinstance(item, dict):
+        if not _is_mapping_like(item):
             msg = "DynamoDB returned a malformed Item mapping"
             raise StorageError(msg, operation=operation, key=key)
-        returned_key = item.get("pk", _MISSING)
+        item_copy = dict.copy(item)
+        returned_key = _mapping_get(item_copy, "pk", _MISSING)
         if type(returned_key) is not str or returned_key != key:
             msg = "DynamoDB returned a malformed Item mapping"
             raise StorageError(msg, operation=operation, key=key)
-        return item
+        return item_copy
 
     @staticmethod
     def _response_deleted(response: Any, key: str) -> bool:
@@ -1002,18 +1022,19 @@ class DynamoDBBackend(Backend, StorageBackend):
             operation="delete",
             key=key,
         )
-        if not isinstance(response, dict):
+        if not _is_mapping_like(response):
             raise malformed
-        attributes = response.get("Attributes", _MISSING)
+        attributes = _mapping_get(response, "Attributes", _MISSING)
         if attributes is _MISSING:
             return False
         # ALL_OLD returns the entire deleted item. This backend's table has one
         # required string partition key, so a success mapping must identify the
         # exact item requested rather than merely contain an Attributes field.
-        if not isinstance(attributes, dict):
+        if not _is_mapping_like(attributes):
             raise malformed
-        returned_key = attributes.get("pk", _MISSING)
-        if not isinstance(returned_key, str) or returned_key != key:
+        attributes_copy = dict.copy(attributes)
+        returned_key = _mapping_get(attributes_copy, "pk", _MISSING)
+        if type(returned_key) is not str or returned_key != key:
             raise malformed
         return True
 
@@ -1200,15 +1221,19 @@ class DynamoDBBackend(Backend, StorageBackend):
                 item.get(_DDB_REVISION_ATTRIBUTE, _MISSING),
             ):
                 return None
-            value = item.get("value", _MISSING)
-            if isinstance(value, (bytes, bytearray)):
+            value = _mapping_get(item, "value", _MISSING)
+            if type(value) is bytes:
+                return value
+            if type(value) is bytearray:
                 return bytes(value)
             try:
                 binary_value = getattr(value, "value", None)
             except Exception as e:
                 msg = "DynamoDB item has an unreadable binary value attribute"
                 raise StorageError(msg, operation="retrieve", key=key) from e
-            if isinstance(binary_value, (bytes, bytearray)):
+            if type(binary_value) is bytes:
+                return binary_value
+            if type(binary_value) is bytearray:
                 return bytes(binary_value)
             msg = "DynamoDB item has a missing or non-binary value attribute"
             raise StorageError(msg, operation="retrieve", key=key)
