@@ -1921,9 +1921,14 @@ class BackendSpiderMixin(Spider):
         )
         if not isinstance(reserved, tuple):
             queue = reserved
+            if name is None:
+                with self._lifecycle_lock:
+                    name = self._queue_name
+            if name is None:
+                name = self._mixin_queue_key()
             with self._lifecycle_lock:
-                if name is None:
-                    name = self._queue_name or self._mixin_queue_key()
+                if self._close_in_progress or self._queue is not queue:
+                    raise RuntimeError("queue closed during configuration resolution")
                 self._claim_consumer_queue(name)
                 if self._queue_name != name:
                     raise ConfigurationError(

@@ -189,9 +189,10 @@ class ThrottleQueueStrategy(QueueStrategy):
             acquired = self._gate_lock.acquire(timeout=remaining)
         except OverflowError:
             # Platform lock waits cannot represent enormous finite timeouts;
-            # treat the requested wait as the blocking timeout it represents.
+            # wait as the blocking form does, then return the caller's
+            # remaining budget rather than the original oversized timeout.
             self._gate_lock.acquire()
-            return timeout
+            return max(0.0, deadline - time.monotonic())
         if not acquired:
             return None
         remaining = max(0.0, deadline - time.monotonic())

@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import scrapy_extension.queue.strategies.work_stealing as work_stealing_module
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.queue.strategies._names import strategy_queue_name
 from scrapy_extension.queue.strategies.work_stealing import WorkStealingQueueStrategy
@@ -777,3 +778,24 @@ def test_peer_count_is_bounded():
     peers = tuple(f"w{i}" for i in range(257))
     with pytest.raises(ValueError, match="at most 256"):
         WorkStealingQueueStrategy(cm, worker_id="owner", peer_ids=peers)
+
+
+def test_timed_pop_stops_scanning_peers_when_budget_expires(mocker) -> None:
+    s, qb = _strategy(worker_id="w1", peer_ids=("w2", "w3"), steal_timeout=0.05)
+    now = [0.0]
+
+    def pop_side_effect(queue_name: str, timeout: float) -> None:
+        del queue_name, timeout
+        if qb.pop.call_count == 2:
+            now[0] = 2.0
+        return None
+
+    qb.pop.side_effect = pop_side_effect
+    mocker.patch.object(
+        work_stealing_module.time,
+        "monotonic",
+        side_effect=lambda: now[0],
+    )
+
+    assert s.pop("q", timeout=1.0) is None
+    assert qb.pop.call_count == 2

@@ -366,6 +366,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                     idx = (self._steal_idx + i) % n_peers
                     peer = self._peer_ids[idx]
                     remaining = self._remaining_timeout(deadline)
+                    if deadline is not None and remaining <= 0:
+                        break
                     peer_timeout = min(self._steal_timeout, remaining)
                     item = qb.pop(self._worker_queue(queue_name, peer), peer_timeout)
                     if item is not None:
@@ -429,6 +431,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                     idx = (self._steal_idx + i) % n_peers
                     peer = self._peer_ids[idx]
                     remaining = self._remaining_timeout(deadline)
+                    if deadline is not None and remaining <= 0:
+                        break
                     peer_timeout = min(self._steal_timeout, remaining)
                     data, token = self._pop_backend_instance_with_ack(
                         qb,

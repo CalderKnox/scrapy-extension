@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from scrapy_extension.queue.strategies import throttle as throttle_module
 from scrapy_extension.queue.strategies.factory import (
     QueueStrategyType,
     build_queue_strategy,
@@ -226,3 +227,40 @@ class TestFactoryThrottle:
             QueueStrategyType.THROTTLE, mock_connection_manager, min_interval=2.0
         )
         assert isinstance(strat, ThrottleQueueStrategy)
+
+
+def test_throttle_overflow_fallback_returns_remaining_budget(
+    mock_connection_manager, mocker
+) -> None:
+    strategy = ThrottleQueueStrategy(
+        mock_connection_manager,
+        min_interval=5.0,
+        clock=lambda: 100.0,
+    )
+
+    class _OverflowThenAcquire:
+        def __init__(self) -> None:
+            self.blocking_calls = 0
+
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            if timeout is not None:
+                raise OverflowError("platform timeout limit")
+            if not blocking:
+                return False
+            self.blocking_calls += 1
+            return True
+
+        def release(self) -> None:
+            pass
+
+    gate = _OverflowThenAcquire()
+    strategy._gate_lock = gate  # type: ignore[assignment]
+    clock_values = iter([100.0, 107.0])
+    mocker.patch.object(
+        throttle_module.time,
+        "monotonic",
+        side_effect=lambda: next(clock_values),
+    )
+
+    assert strategy._acquire_gate(110.0, 20.0) == 3.0
+    assert gate.blocking_calls == 1

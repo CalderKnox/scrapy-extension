@@ -685,16 +685,20 @@ class BackendPipeline:
         with self._lifecycle_lock:
             if self._opening_generation == opening_generation and self._opening:
                 self._opening_operation = operation
+
         # Attach the ownership fence before the caller-facing timeout adapter. A
         # slow SDK call must not let a timeout callback expose an apparently-open
         # pipeline while its worker still owns the manager.  A provider/test
         # Deferred may reject the first attachment; retry once so an accepted
         # worker is still fenced rather than leaving ``_opening`` latched forever.
+        def finish_open(result: Any) -> Any:
+            return self._finish_async_open(result, opening_generation)
+
         try:
-            operation.addBoth(self._finish_async_open)
+            operation.addBoth(finish_open)
         except BaseException as exc:
             try:
-                operation.addBoth(self._finish_async_open)
+                operation.addBoth(finish_open)
             except BaseException:
                 # This is an accepted worker. Keep the opening reservation until
                 # its own Deferred settles; callers receive a settled adapter
@@ -738,11 +742,20 @@ class BackendPipeline:
                 pass
         return bounded
 
-    def _finish_async_open(self, result: Any) -> Any:
+    def _finish_async_open(
+        self,
+        result: Any,
+        opening_generation: int | None = None,
+    ) -> Any:
         # _open_spider_sync owns the opening token and clears it only after its
         # callbacks and rollback have finished.  This observer must not publish a
         # second, earlier lifecycle transition on behalf of a timed-out worker.
         with self._lifecycle_lock:
+            if (
+                opening_generation is not None
+                and self._lifecycle_generation != opening_generation
+            ):
+                return result
             if isinstance(result, TwistedFailure):
                 self._opening_failure = result
                 if self._opening:
@@ -1108,14 +1121,28 @@ class BackendPipeline:
                             return opening_failure
 
                 open_attach_failure: BaseException | None = None
+                continuation: Deferred[Any] | None = None
                 try:
-                    return opening_operation.addBoth(continue_after_open)
+                    continuation = opening_operation.addBoth(continue_after_open)
                 except BaseException as exc:
                     open_attach_failure = exc
                     try:
-                        return opening_operation.addBoth(continue_after_open)
+                        continuation = opening_operation.addBoth(continue_after_open)
                     except BaseException:
-                        pass
+                        continuation = None
+                if continuation is not None:
+                    if reactor_is_running():
+                        bounded_close = bounded_deferred(
+                            continuation,
+                            timeout=self._reactor_io_timeout,
+                            operation="pipeline close",
+                        )
+                        try:
+                            continuation.addErrback(lambda _failure: None)
+                        except BaseException:
+                            pass
+                        return bounded_close
+                    return continuation
                 assert open_attach_failure is not None
                 with self._lifecycle_lock:
                     # The open completion still owns teardown; clear the pending

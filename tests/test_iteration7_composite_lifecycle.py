@@ -506,6 +506,25 @@ def test_pipeline_open_observer_fences_late_failure_and_clears_token():
     assert pipeline._opening_operation is None
 
 
+def test_pipeline_open_observer_ignores_superseded_generation_failure():
+    from twisted.python.failure import Failure
+
+    pipeline = BackendPipeline(MagicMock())
+    pipeline._lifecycle_generation = 7
+    pipeline._opening = True
+    pipeline._opening_generation = 7
+    pipeline._opening_operation = Deferred()
+    failure = Failure(RuntimeError("stale open"))
+
+    result = pipeline._finish_async_open(failure, 6)
+
+    assert result is failure
+    assert pipeline._opening is True
+    assert pipeline._opening_generation == 7
+    assert pipeline._opening_operation is not None
+    assert pipeline._opening_failure is None
+
+
 def test_pipeline_open_observer_clears_completed_operation():
     pipeline = BackendPipeline(MagicMock())
     pipeline._opening_operation = Deferred()
