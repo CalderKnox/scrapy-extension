@@ -50,7 +50,6 @@ from scrapy_extension.exceptions import (
 )
 from scrapy_extension.exceptions.base import _looks_sensitive_text
 
-
 _TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
 
 
