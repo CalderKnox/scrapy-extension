@@ -932,7 +932,7 @@ upgrading.
     removed, leaving only intentional hostile-return safety and untyped
     third-party import warnings.
   - **Documentation pyramids were tightened.** The CHANGELOG's historical
-    Round 8/8d/9/10 narratives moved to
+    Earlier round narratives moved to
     [changelog-round-notes.md](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/changelog-round-notes.md),
     redundant Summary/Reference layers were removed from reference documents,
     and stale type-checker, Python-matrix, release-evidence, security-guard,
@@ -1066,23 +1066,23 @@ upgrading.
     `AttributeError`, so a real crawler crashed while wiring the monitor.
     Those reads now use the same late-attribute helper as the component
     factories and treat an unset collector as “no stats yet.”
-  - **P0-2: SQS `clear_queue` refuses to run on the reactor thread.** The
+  - **SQS `clear_queue` refuses to run on the reactor thread.** The
     purge barrier sleeps out AWS's full 60-second destructive window while
     holding the per-queue lifecycle lock; on the reactor thread that is a
     crawl-wide freeze. The guard raises before the lease is taken with a
     safe-listed message naming the worker-thread alternatives; off-reactor
     callers keep the existing contract unchanged.
-  - **P2-2: `ring_buffer` `full_policy="block"` degrades to reject on the
+  - **`ring_buffer` `full_policy="block"` degrades to reject on the
     reactor thread.** The block arm's Condition wait has no deadline — a full
     buffer with no consumer on the reactor thread was a permanent hang one
     setting away. Worker threads keep true blocking semantics.
-  - **P2-7: The failed-release repair backlog is capped.**
+  - **The failed-release repair backlog is capped.**
     `_pending_release_leases`/`_pending_release_managers` grew without
     bound under a release-failure loop, pinning managers indefinitely. Past
     `MAX_PENDING_RELEASES` (256) a new failed release is dropped without a
     retry record and a one-shot warning names
     `ConnectionManager.retry_pending_releases()` as the drain.
-  - **P2-7: Managers warn once when retry backoff typically cannot fit
+  - **Managers warn once when retry backoff typically cannot fit
     the reactor IO budget.** Full jitter draws each wait from
     `uniform(0, cap)`, so the expected total wait is half the sum of the
     per-attempt caps; when that expectation exceeds
@@ -1341,7 +1341,7 @@ upgrading.
     `loopback bind unavailable` reason when local bind is restricted; trace
     probe children disable pytest-cache/bytecode writes; and the pyrefly
     public-API subprocess check has a timeout.
-  - **P1-5: `JSONSerializer.deserialize` decodes in a single pass.** The
+  - **`JSONSerializer.deserialize` decodes in a single pass.** The
     marker decode (bytes/datetime/date tags, escaped dicts, legacy
     `__b64__`) previously re-walked the fully-built value tree after
     `json.loads`; it now folds into `object_pairs_hook`, which parses
@@ -1370,7 +1370,7 @@ upgrading.
     so ``except Exception`` never catches them and the inner ``isinstance`` could never match.
     Behavior is unchanged (KI/SystemExit still propagate via not being caught); 4 surrounding
     coverage gaps on the hot-path module closed (96.28% → 98.55% reliable; remaining gap is
-    non-deterministic concurrency-path coverage on ``get_backend()``, behaviorally tested by T9).
+    non-deterministic concurrency-path coverage on ``get_backend()``, covered by deterministic protocol tests).
   - `JSONSerializer.serialize` `default=str` silently coerced non-JSON-native
     types (`str(b"x")` → `"b'x'"`). Replaced with smart `_json_default`.
   - Dead code: RocketMQ `PushConsumer` import, Redis commented-out mode
@@ -1389,7 +1389,7 @@ upgrading.
   - Backend names, queue keys, payload diagnostics, and monitor tags are bounded
     and redacted at public boundaries. Hostile subclasses and unrepresentable
     values cannot trigger protocol hooks during validation or error handling.
-  - **P1-6: Hot-path micro-fixes.** The dupefilter computes request
+  - **Hot-path micro-fixes.** The dupefilter computes request
     fingerprints outside the lifecycle condition (the fingerprinter reference
     is assigned only at construction, but a custom fingerprinter's user code
     must not extend the critical section peers wait on); the Scrapy
@@ -1397,7 +1397,7 @@ upgrading.
     per request; and Redis push/pop reuse one compiled Lua `Script` wrapper
     per connection instead of constructing a new wrapper per operation
     (reconnects replace the cache wholesale).
-  - **P1-1: Transactional dupefilter protocol resolution is ~3× faster per
+  - **Transactional dupefilter protocol resolution is ~3× faster per
     request.** `enqueue_request` resolved `_atomic_dupefilter_methods` on every
     call (re-measured 15.8 µs), dominated by six MRO declaration-rank walks.
     The ranks are now cached per `(type, name)` — sound because the resolver's
@@ -1417,7 +1417,7 @@ upgrading.
 - **Dead code, configuration, and unsafe APIs.**
   - Unused `_legacy_request_is` helper removed from `dupefilter/dupefilter.py`.
   - **RocketMQ dead config: `producer_group`, `set_topic_prefix`,
-    `storage_topic_prefix`** settings (R25-G/H). The apache rocketmq-python-client
+    `storage_topic_prefix`** settings. The apache rocketmq-python-client
     5.1.1 gRPC `Producer` is group-less (group is consumer-side only), and
     RocketMQ is queue-only by design (set/storage backends raise
     `ConfigurationError` at config time). These Fields were declared with defaults

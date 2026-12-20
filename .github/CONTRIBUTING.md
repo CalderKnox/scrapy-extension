@@ -129,7 +129,7 @@ uv run poe test-py311    # one version
 > Note: `poe test-py314t` (free-threaded) runs on 3.14t, but `lxml` (a scrapy
 > dependency via `parsel`) re-enables the GIL on import — so it verifies
 > interpreter-compat, not GIL-free concurrency. See
-> [the June 2026 code review](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/code-review-2026-06-15.md) (Round 81).
+> [the June 2026 code review](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/code-review-2026-06-15.md).
 
 ## Quality gates
 
