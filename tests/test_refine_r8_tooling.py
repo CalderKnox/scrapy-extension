@@ -58,7 +58,11 @@ def test_every_workflow_declares_pr_scoped_concurrency() -> None:
     release_concurrency = _workflow("release.yml")["concurrency"]
 
     expected_pr_cancel = "${{ github.event_name == 'pull_request' }}"
-    assert codeql_concurrency["group"] == "${{ github.workflow }}-${{ github.ref }}"
+    expected_group = (
+        "${{ github.workflow }}-${{ github.event_name }}-"
+        "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    )
+    assert codeql_concurrency["group"] == expected_group
     assert codeql_concurrency["cancel-in-progress"] == expected_pr_cancel
     assert codeql_concurrency["group"] == ci_concurrency["group"]
     assert ci_concurrency["cancel-in-progress"] == expected_pr_cancel

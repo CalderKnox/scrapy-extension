@@ -273,6 +273,7 @@ source-exclude = [
     "**/aidlc/**",
     "**/.aidlc/**",
     "**/MANIFEST",
+    "**/MANIFEST.in",
     "**/*.egg",
     "**/*.spec",
     "**/*.manifest",

@@ -24,9 +24,10 @@ permissions:
   contents: read
 
 # Superseded PR analyses are cancelled; push and scheduled analyses always
-# complete so the nightly security baseline is never skipped by a new push.
+# complete in their own concurrency groups so the nightly security baseline is
+# never skipped or replaced by a new push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

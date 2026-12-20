@@ -1538,7 +1538,10 @@ def test_ci_parallelizes_pr_lanes_and_gates_serial_order_nightly() -> None:
     )
 
     concurrency = workflow["concurrency"]
-    assert concurrency["group"] == "${{ github.workflow }}-${{ github.ref }}"
+    assert concurrency["group"] == (
+        "${{ github.workflow }}-${{ github.event_name }}-"
+        "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    )
     # PR-scoped: superseded PR runs cancel, but main pushes and the nightly
     # serial gate always run to completion.
     assert (

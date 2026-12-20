@@ -143,6 +143,7 @@ _FORBIDDEN_ARCHIVE_SAMPLES = (
     "scrapy_extension-0.1.0/docs/.idea/workspace.xml",
     "scrapy_extension-0.1.0/docs/.history/note.md",
     "scrapy_extension-0.1.0/tests/MANIFEST",
+    "scrapy_extension-0.1.0/MANIFEST.in",
     "scrapy_extension-0.1.0/tests/notes.spec",
     "scrapy_extension-0.1.0/examples/translations.mo",
     "scrapy_extension-0.1.0/examples/Thumbs.db",
@@ -259,6 +260,48 @@ def test_every_source_exclude_is_enforced_by_manifest_guards() -> None:
     assert not misses, "manifest guard misses source-exclude samples: " + ", ".join(
         misses
     )
+
+
+def _wheel_rejection_pattern(workflow_name: str, job_name: str) -> re.Pattern[str]:
+    workflow = yaml.safe_load(
+        (_ROOT / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8")
+    )
+    run = next(
+        str(step.get("run", ""))
+        for step in workflow["jobs"][job_name]["steps"]
+        if step.get("name") == "Verify wheel and source artifact manifests"
+    )
+    match = re.search(r"if grep -Eq '([^']+)' <<<\"\$wheel_contents\"; then", run)
+    assert match is not None, f"{workflow_name} wheel guard regex not found"
+    return re.compile(match.group(1))
+
+
+def test_wheel_guards_reject_source_only_trees_and_metadata() -> None:
+    ci_guard = _wheel_rejection_pattern("ci.yml", "unit-tests")
+    release_guard = _wheel_rejection_pattern("release.yml", "build")
+    assert ci_guard.pattern == release_guard.pattern
+
+    forbidden = (
+        "tests/test_packaging_contract.py",
+        "examples/README.md",
+        "docs/README.md",
+        "tools/check_audit_waiver.py",
+        ".github/workflows/ci.yml",
+        "src/scrapy_extension/__init__.py",
+        "conftest.py",
+        "uv.lock",
+        "pyproject.toml",
+        "scrapy_extension-0.1.0/tools/check_audit_waiver.py",
+    )
+    allowed = (
+        "scrapy_extension/__init__.py",
+        "scrapy_extension/backends/tools.py",
+        "scrapy_extension/queue/src_like.py",
+        "scrapy_extension-0.1.0.dist-info/METADATA",
+    )
+    for guard in (ci_guard, release_guard):
+        assert not [path for path in forbidden if not guard.search(path)]
+        assert not [path for path in allowed if guard.search(path)]
 
 
 def test_ci_manifest_guard_rejects_forbidden_and_allows_package_files() -> None:
