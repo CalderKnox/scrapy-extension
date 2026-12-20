@@ -62,6 +62,6 @@ def crawler_late_attr(crawler: Any, name: str) -> Any:
             if type(name) is str
             else _LATE_ATTR_SENTINEL
         )
-        if expected not in message:
+        if message != expected and not message.startswith(f"{expected}. "):
             raise
         return None

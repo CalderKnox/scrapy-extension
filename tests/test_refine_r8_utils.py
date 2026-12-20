@@ -136,6 +136,8 @@ def test_crawler_late_attr_normalizes_attribute_specific_scrapy_sentinel() -> No
         "config is not set yet",
         "Crawler.engine is not set yet",
         "Crawler.stats2 is not set yet",
+        "Crawler.stats is not set yet but initialization failed",
+        "background: Crawler.stats is not set yet",
     ],
 )
 def test_crawler_late_attr_propagates_nonmatching_runtime_errors(
