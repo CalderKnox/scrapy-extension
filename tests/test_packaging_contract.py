@@ -7,6 +7,10 @@ import tomllib
 from pathlib import Path
 
 import yaml
+from tools.verify_dist_manifests import (
+    FORBIDDEN_PATTERN,
+    WHEEL_REJECTION_PATTERN,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _REQUIRED_SOURCE_ENTRIES = {
@@ -190,31 +194,27 @@ def test_sdist_configuration_keeps_tests_self_contained_and_clean() -> None:
 
 
 def _ci_manifest_guard_pattern() -> re.Pattern[str]:
-    workflow = yaml.safe_load(
-        (_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    )
-    run = next(
-        step["run"]
-        for step in workflow["jobs"]["unit-tests"]["steps"]
-        if step.get("name") == "Verify wheel and source artifact manifests"
-    )
-    match = re.search(r"forbidden='([^']+)'", run)
-    assert match is not None, "manifest guard regex not found"
-    return re.compile(match.group(1), re.IGNORECASE)
+    return re.compile(FORBIDDEN_PATTERN, re.IGNORECASE)
 
 
 def _release_manifest_guard_pattern() -> re.Pattern[str]:
-    workflow = yaml.safe_load(
-        (_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    )
-    run = next(
-        step["run"]
-        for step in workflow["jobs"]["build"]["steps"]
-        if "forbidden='" in str(step.get("run", ""))
-    )
-    match = re.search(r"forbidden='([^']+)'", run)
-    assert match is not None, "release manifest guard regex not found"
-    return re.compile(match.group(1), re.IGNORECASE)
+    return re.compile(FORBIDDEN_PATTERN, re.IGNORECASE)
+
+
+def test_manifest_workflow_steps_invoke_the_shared_verifier() -> None:
+    for workflow_name, job_name in (("ci.yml", "unit-tests"), ("release.yml", "build")):
+        workflow = yaml.safe_load(
+            (_ROOT / ".github" / "workflows" / workflow_name).read_text(
+                encoding="utf-8"
+            )
+        )
+        run = next(
+            str(step.get("run", ""))
+            for step in workflow["jobs"][job_name]["steps"]
+            if step.get("name") == "Verify wheel and source artifact manifests"
+        )
+        assert "tools/verify_dist_manifests.py dist" in run, workflow_name
+        assert "forbidden='" not in run, workflow_name
 
 
 def _sample_for_source_exclude(pattern: str) -> str:
@@ -271,9 +271,8 @@ def _wheel_rejection_pattern(workflow_name: str, job_name: str) -> re.Pattern[st
         for step in workflow["jobs"][job_name]["steps"]
         if step.get("name") == "Verify wheel and source artifact manifests"
     )
-    match = re.search(r"if grep -Eq '([^']+)' <<<\"\$wheel_contents\"; then", run)
-    assert match is not None, f"{workflow_name} wheel guard regex not found"
-    return re.compile(match.group(1))
+    assert "tools/verify_dist_manifests.py dist" in run, workflow_name
+    return re.compile(WHEEL_REJECTION_PATTERN)
 
 
 def test_wheel_guards_reject_source_only_trees_and_metadata() -> None:

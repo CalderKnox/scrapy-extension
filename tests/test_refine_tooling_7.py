@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from tools.verify_dist_manifests import REQUIRED_SDIST_ENTRIES
 
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -112,8 +113,8 @@ def _required_sdist_entries(workflow_name: str, job_name: str) -> list[str]:
         for step in _steps(workflow["jobs"][job_name])
         if step.get("name") == "Verify wheel and source artifact manifests"
     )
-    block = run.split("for required in", 1)[1].split("; do", 1)[0]
-    return [token for token in block.replace("\\", " ").split() if token != ";"]
+    assert "tools/verify_dist_manifests.py dist" in run, workflow_name
+    return list(REQUIRED_SDIST_ENTRIES)
 
 
 def test_sdist_manifest_guards_require_license_and_readme() -> None:

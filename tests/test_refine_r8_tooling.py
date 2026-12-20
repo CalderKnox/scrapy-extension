@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import yaml
 from tools.check_audit_waiver import WaiverPolicyError, validate_waivers
+from tools.verify_dist_manifests import FORBIDDEN_PATTERN
 
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -130,9 +131,8 @@ def test_source_excludes_cover_python_bytecode_artifacts() -> None:
         for step in _steps(_workflow("ci.yml")["jobs"]["unit-tests"])
         if step.get("name") == "Verify wheel and source artifact manifests"
     )
-    match = re.search(r"forbidden='([^']+)'", manifest_run)
-    assert match is not None
-    guard = re.compile(match.group(1), re.IGNORECASE)
+    assert "tools/verify_dist_manifests.py dist" in manifest_run
+    guard = re.compile(FORBIDDEN_PATTERN, re.IGNORECASE)
     for sample in (
         "scrapy_extension-0.1.0/examples/stray.pyc",
         "scrapy_extension-0.1.0/examples/stray.pyo",

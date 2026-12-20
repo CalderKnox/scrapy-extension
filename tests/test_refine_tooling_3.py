@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import tomllib
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -11,6 +10,10 @@ from typing import Any
 
 import pytest
 import yaml
+from tools.verify_dist_manifests import (
+    FORBIDDEN_PATTERN,
+    REQUIRED_SDIST_ENTRIES,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -37,16 +40,11 @@ def _manifest_step(workflow: dict[str, Any], job_name: str) -> dict[str, Any]:
     )
 
 
-def _forbidden_regex(step: dict[str, Any]) -> str:
-    match = re.search(r"forbidden='([^']+)'", str(step["run"]))
-    assert match is not None, "manifest guard forbidden regex not found"
-    return match.group(1)
-
-
-def _required_entries(step: dict[str, Any]) -> list[str]:
+def _assert_manifest_step_uses_tool(step: dict[str, Any], workflow_name: str) -> None:
     run = str(step["run"])
-    block = run.split("for required in", 1)[1].split("; do", 1)[0]
-    return [token for token in block.replace("\\", " ").split() if token != ";"]
+    assert "tools/verify_dist_manifests.py dist" in run, workflow_name
+    assert "forbidden='" not in run, workflow_name
+    assert FORBIDDEN_PATTERN
 
 
 def test_release_build_runs_the_same_manifest_guard_as_ci_before_attesting() -> None:
@@ -56,8 +54,8 @@ def test_release_build_runs_the_same_manifest_guard_as_ci_before_attesting() -> 
     ci_step = _manifest_step(ci, "unit-tests")
     release_step = _manifest_step(release, "build")
 
-    assert _forbidden_regex(release_step) == _forbidden_regex(ci_step)
-    assert _required_entries(release_step) == _required_entries(ci_step)
+    _assert_manifest_step_uses_tool(ci_step, "ci.yml")
+    _assert_manifest_step_uses_tool(release_step, "release.yml")
 
     release_steps = _steps(release["jobs"]["build"])
     guard_index = release_steps.index(release_step)
@@ -73,7 +71,7 @@ def test_release_build_runs_the_same_manifest_guard_as_ci_before_attesting() -> 
     )
     assert guard_index < attest_index < upload_index
 
-    required = set(_required_entries(release_step))
+    required = set(REQUIRED_SDIST_ENTRIES)
     assert {
         "conftest.py",
         "uv.lock",

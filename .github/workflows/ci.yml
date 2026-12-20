@@ -226,55 +226,7 @@ jobs:
           cat .artifact-hashes-1
       - name: Verify wheel and source artifact manifests
         if: matrix.python-version == '3.11'
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sdists=(dist/*.tar.gz)
-          test "${#wheels[@]}" -eq 1
-          test "${#sdists[@]}" -eq 1
-          forbidden='(^|/)(\.claude(-flow)?/|\.codegraph/|\.cursor/|\.omc/|\.sisyphus/|\.swarm/|\.coverage($|\.)|\.benchmarks/|\.cache/|\.env[^/]*|\.hypothesis/|\.mypy_cache/|\.nox/|\.packaging-canary|\.pyre/|\.pytest_cache/|\.pytype/|\.ruff_cache/|\.scrapy/|\.secrets/|\.tox/|\.venv[^/]*/|__pycache__/|credentials/|env/|ENV/|generated-canary|htmlcov/|reports/|secrets/|venv/|build/|dist/|wheels/|parts/|sdist/|downloads/|eggs/|\.eggs/|lib64/|var/|__pypackages__/|\.ipynb_checkpoints/|\.pybuilder/|instance/|\.webassets-cache/|cover/|\.history/|\.idea/|\.vscode/|aidlc/|\.aidlc/)|(^|/)[^/]*\.egg-info(/|$)|(^|/)docs/_build/|coverage\.(json|xml)$|\.(db|log|sqlite|sqlite3)(-|$)|\.(pem|key|crt|cer|p12|pfx|jks|keystore)$|\.(mcp\.json|DS_Store|rvf|rvf\.lock)$|(^|/)local[_-]settings\.|(^|/)docs/(08-archive|superpowers)/|\.(pyc|pyo|pyd|so)$|(^|/)MANIFEST(\.in)?$|\.(egg|spec|manifest|mo|pot|cover|stackdump|lnk)$|(^|/)pip-(log|delete-this-directory)\.txt$|(^|/)(\.gstack|ruvector\.db)$|(^|/)([Tt]humbs\.db(:encryptable)?|ehthumbs(_vista)?\.db|[Dd]esktop\.ini)$|(^|/)(\.fuse_hidden|\.Trash-|\.nfs)'
-          for artifact in "${wheels[0]}" "${sdists[0]}"; do
-            if [[ "$artifact" == *.whl ]]; then
-              contents=$(unzip -Z1 "$artifact")
-            else
-              contents=$(tar -tzf "$artifact")
-            fi
-            if grep -Ei --quiet "$forbidden" <<<"$contents"; then
-              printf 'Forbidden file in %s:\n' "$artifact" >&2
-              grep -Ei "$forbidden" <<<"$contents" >&2
-              exit 1
-            fi
-          done
-          sdist_contents=$(tar -tzf "${sdists[0]}" | sed 's|^[^/]*/||')
-          for required in \
-            LICENSE \
-            README.md \
-            pyproject.toml \
-            conftest.py \
-            uv.lock \
-            .github/audit-waivers.toml \
-            .github/audit-fixtures/PYSEC-2017-83.json \
-            .github/workflows/ci.yml \
-            .github/workflows/codeql.yml \
-            .github/workflows/release.yml \
-            examples/README.md \
-            examples/scrapy.cfg \
-            tests/test_packaging_contract.py \
-            tools/check_audit_waiver.py \
-            tools/evaluate_ci_evidence.py \
-            tools/verify_attested_digests.py; do
-            grep -Fqx "$required" <<<"$sdist_contents"
-          done
-          wheel_contents=$(unzip -Z1 "${wheels[0]}")
-          grep -Fqx 'scrapy_extension/py.typed' <<<"$wheel_contents"
-          grep -Eq '^scrapy_extension-[^/]+\.dist-info/METADATA$' <<<"$wheel_contents"
-          grep -Eq '^scrapy_extension-[^/]+\.dist-info/licenses/LICENSE$' <<<"$wheel_contents"
-          if grep -Eq '(^|/)(tests|examples|docs|tools|\.github|src|conftest\.py|uv\.lock|pyproject\.toml)(/|$)' <<<"$wheel_contents"; then
-            echo "Wheel contains source-only test or documentation files" >&2
-            exit 1
-          fi
+        run: uv run --no-sync python tools/verify_dist_manifests.py dist
       - name: Verify reproducible checksums and assert attestation subjects
         if: matrix.python-version == '3.11'
         shell: bash

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tools.verify_dist_manifests import FORBIDDEN_PATTERN
 
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -110,13 +111,12 @@ def test_measurement():
 def _manifest_guard(workflow_name: str, job_name: str) -> re.Pattern[str]:
     workflow = yaml.safe_load((_WORKFLOWS / workflow_name).read_text(encoding="utf-8"))
     run = next(
-        step["run"]
+        str(step.get("run", ""))
         for step in workflow["jobs"][job_name]["steps"]
         if step.get("name") == "Verify wheel and source artifact manifests"
     )
-    match = re.search(r"forbidden='([^']+)'", run)
-    assert match is not None, "manifest guard regex not found"
-    return re.compile(match.group(1), re.IGNORECASE)
+    assert "tools/verify_dist_manifests.py dist" in run, workflow_name
+    return re.compile(FORBIDDEN_PATTERN, re.IGNORECASE)
 
 
 def test_manifest_guards_and_source_excludes_reject_virtualenvs() -> None:
