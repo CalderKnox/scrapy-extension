@@ -1247,3 +1247,37 @@ def test_non_finite_runtime_clock_preserves_held_state():
 
     qb.push.assert_not_called()
     assert sum(len(slot) for slot in s._wheel) == 1
+
+
+def test_restore_validation_does_not_hold_state_lock() -> None:
+    source, _source_qb, _source_clock = _strategy(wheel_size=4, clock_value=100.0)
+    source.push("q", b"held", delay=10.0)
+    state = source.snapshot()
+    assert state is not None
+
+    target = TimeWheelQueueStrategy(
+        MagicMock(),
+        wheel_size=4,
+        clock=lambda: 100.0,
+        wall_clock=lambda: 1_000.0,
+    )
+    lock_acquired = threading.Event()
+
+    def acquire_from_other_thread() -> None:
+        with target._state_lock:
+            lock_acquired.set()
+
+    def probing_clock() -> float:
+        worker = threading.Thread(target=acquire_from_other_thread)
+        worker.start()
+        try:
+            assert lock_acquired.wait(1.0), "restore held _state_lock during validation"
+        finally:
+            worker.join(1.0)
+        return 100.0
+
+    target._clock = probing_clock
+    target.restore(state)
+
+    assert lock_acquired.is_set()
+    assert sum(len(slot) for slot in target._wheel) + len(target._overflow) == 1

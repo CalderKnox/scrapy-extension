@@ -892,6 +892,7 @@ class TimeWheelQueueStrategy(QueueStrategy):
         if state is None:
             return
         restore_failed = False
+        staged: list[tuple[float, float, int, int | None, bytes, float]] = []
         try:
             data = json.loads(state.decode("utf-8"))
             if (
@@ -912,144 +913,138 @@ class TimeWheelQueueStrategy(QueueStrategy):
                     or snapshot_wheel_size > MAX_WHEEL_SIZE
                 ):
                     raise ValueError("invalid snapshot wheel size")
-            with self._state_lock:
-                now = self._clock_now()
-                downtime = 0.0
-                if version == 2:
-                    snapshot_wall_time = _finite_number(
-                        data["snapshot_wall_time"], "snapshot_wall_time"
-                    )
-                    current_wall_time = _finite_number(
-                        self._wall_clock(), "wall clock value"
-                    )
-                    downtime = max(0.0, current_wall_time - snapshot_wall_time)
 
-                def restored_timing(
-                    entry: dict[str, Any], *, require_ready_at: bool
-                ) -> tuple[float, float]:
-                    if not isinstance(entry, dict):
-                        raise ValueError("invalid timing entry")
-                    if version == 1:
-                        if "ready_at" in entry:
-                            old_ready_at = _finite_number(entry["ready_at"], "ready_at")
-                        elif require_ready_at:
-                            # Legacy v1 wheel slots omitted ready_at (restored
-                            # due immediately), but overflow entries always
-                            # carried their absolute deadline.
-                            raise ValueError("missing ready_at")
-                        else:
-                            old_ready_at = now
-                        return now, old_ready_at
-                    remaining = _finite_number(entry["remaining"], "remaining")
-                    if remaining < 0:
-                        raise ValueError("remaining delay must be >= 0")
-                    if "deadline" in entry:
-                        deadline = _finite_number(entry["deadline"], "deadline")
-                        if remaining != max(0.0, deadline):
-                            raise ValueError("inconsistent delay deadline")
+            now = self._clock_now()
+            downtime = 0.0
+            if version == 2:
+                snapshot_wall_time = _finite_number(
+                    data["snapshot_wall_time"], "snapshot_wall_time"
+                )
+                current_wall_time = _finite_number(
+                    self._wall_clock(), "wall clock value"
+                )
+                downtime = max(0.0, current_wall_time - snapshot_wall_time)
+
+            def restored_timing(
+                entry: dict[str, Any], *, require_ready_at: bool
+            ) -> tuple[float, float]:
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid timing entry")
+                if version == 1:
+                    if "ready_at" in entry:
+                        old_ready_at = _finite_number(entry["ready_at"], "ready_at")
+                    elif require_ready_at:
+                        # Legacy v1 wheel slots omitted ready_at (restored
+                        # due immediately), but overflow entries always
+                        # carried their absolute deadline.
+                        raise ValueError("missing ready_at")
                     else:
-                        deadline = remaining
-                    ready_at = now + max(0.0, deadline - downtime)
-                    if not math.isfinite(ready_at):
-                        raise ValueError("restored ready time is not finite")
-                    return ready_at, deadline
+                        old_ready_at = now
+                    return now, old_ready_at
+                remaining = _finite_number(entry["remaining"], "remaining")
+                if remaining < 0:
+                    raise ValueError("remaining delay must be >= 0")
+                if "deadline" in entry:
+                    deadline = _finite_number(entry["deadline"], "deadline")
+                    if remaining != max(0.0, deadline):
+                        raise ValueError("inconsistent delay deadline")
+                else:
+                    deadline = remaining
+                ready_at = now + max(0.0, deadline - downtime)
+                if not math.isfinite(ready_at):
+                    raise ValueError("restored ready time is not finite")
+                return ready_at, deadline
 
-                staged: list[tuple[float, float, int, int | None, bytes, float]] = []
-                serialized_sequences: set[int] = set()
-                all_entries = [
-                    *data["slots_flat"],
-                    *data["overflow"],
-                ]
-                slots_flat_count = len(data["slots_flat"])
-                for entry_order, entry in enumerate(all_entries):
-                    ready_at, original_deadline = restored_timing(
-                        entry, require_ready_at=entry_order >= slots_flat_count
-                    )
-                    item = base64.b64decode(entry["item_b64"], validate=True)
-                    priority = _finite_number(entry["priority"], "priority")
-                    raw_sequence = entry.get("sequence")
-                    sequence: int | None = None
-                    if raw_sequence is not None:
-                        if (
-                            isinstance(raw_sequence, bool)
-                            or not isinstance(raw_sequence, int)
-                            or raw_sequence < 0
-                            or raw_sequence > sys.maxsize
-                            or raw_sequence in serialized_sequences
-                        ):
-                            raise ValueError("sequence is invalid")
-                        sequence = raw_sequence
-                        serialized_sequences.add(raw_sequence)
-                    staged.append(
-                        (
-                            ready_at,
-                            original_deadline,
-                            entry_order,
-                            sequence,
-                            item,
-                            priority,
-                        )
-                    )
-
-                recovered_wheel: list[deque[tuple[float, bytes, float]]] = [
-                    deque() for _ in range(self._wheel_size)
-                ]
-                recovered_wheel_sequences: list[deque[int]] = [
-                    deque() for _ in range(self._wheel_size)
-                ]
-                recovered_slot_min_deadlines: list[float | None] = [
-                    None
-                ] * self._wheel_size
-                recovered_overflow: list[tuple[float, int, bytes, float]] = []
-                recovered_seq = itertools.count()
-                # Order by the original deadline first.  Several entries may
-                # become overdue while the process is offline and therefore
-                # rebase to the same ``ready_at == now``; sorting by that
-                # rebased value would let insertion sequence reorder work that
-                # had distinct deadlines.  Sequence remains the tie-breaker
-                # for entries with equal original deadlines.
-                staged.sort(
-                    key=lambda staged_entry: (
-                        staged_entry[1],
-                        0 if staged_entry[3] is not None else 1,
-                        staged_entry[3]
-                        if staged_entry[3] is not None
-                        else staged_entry[2],
+            serialized_sequences: set[int] = set()
+            all_entries = [
+                *data["slots_flat"],
+                *data["overflow"],
+            ]
+            slots_flat_count = len(data["slots_flat"])
+            for entry_order, entry in enumerate(all_entries):
+                ready_at, original_deadline = restored_timing(
+                    entry, require_ready_at=entry_order >= slots_flat_count
+                )
+                item = base64.b64decode(entry["item_b64"], validate=True)
+                priority = _finite_number(entry["priority"], "priority")
+                raw_sequence = entry.get("sequence")
+                sequence: int | None = None
+                if raw_sequence is not None:
+                    if (
+                        isinstance(raw_sequence, bool)
+                        or not isinstance(raw_sequence, int)
+                        or raw_sequence < 0
+                        or raw_sequence > sys.maxsize
+                        or raw_sequence in serialized_sequences
+                    ):
+                        raise ValueError("sequence is invalid")
+                    sequence = raw_sequence
+                    serialized_sequences.add(raw_sequence)
+                staged.append(
+                    (
+                        ready_at,
+                        original_deadline,
+                        entry_order,
+                        sequence,
+                        item,
+                        priority,
                     )
                 )
-                for (
-                    ready_at,
-                    _original_deadline,
-                    _order,
-                    _sequence,
-                    item,
-                    priority,
-                ) in staged:
-                    use_wheel = (
-                        ready_at > now and ready_at - now <= self._wheel_duration
+
+            recovered_wheel: list[deque[tuple[float, bytes, float]]] = [
+                deque() for _ in range(self._wheel_size)
+            ]
+            recovered_wheel_sequences: list[deque[int]] = [
+                deque() for _ in range(self._wheel_size)
+            ]
+            recovered_slot_min_deadlines: list[float | None] = [None] * self._wheel_size
+            recovered_overflow: list[tuple[float, int, bytes, float]] = []
+            recovered_seq = itertools.count()
+            # Order by the original deadline first.  Several entries may
+            # become overdue while the process is offline and therefore
+            # rebase to the same ``ready_at == now``; sorting by that
+            # rebased value would let insertion sequence reorder work that
+            # had distinct deadlines.  Sequence remains the tie-breaker
+            # for entries with equal original deadlines.
+            staged.sort(
+                key=lambda staged_entry: (
+                    staged_entry[1],
+                    0 if staged_entry[3] is not None else 1,
+                    staged_entry[3] if staged_entry[3] is not None else staged_entry[2],
+                )
+            )
+            for (
+                ready_at,
+                _original_deadline,
+                _order,
+                _sequence,
+                item,
+                priority,
+            ) in staged:
+                use_wheel = ready_at > now and ready_at - now <= self._wheel_duration
+                if use_wheel:
+                    slot = self._slot_at(ready_at)
+                    recovered_wheel[slot].append((ready_at, item, priority))
+                    recovered_wheel_sequences[slot].append(next(recovered_seq))
+                    slot_minimum = recovered_slot_min_deadlines[slot]
+                    if slot_minimum is None or ready_at < slot_minimum:
+                        recovered_slot_min_deadlines[slot] = ready_at
+                else:
+                    heapq.heappush(
+                        recovered_overflow,
+                        (ready_at, next(recovered_seq), item, priority),
                     )
-                    if use_wheel:
-                        slot = self._slot_at(ready_at)
-                        recovered_wheel[slot].append((ready_at, item, priority))
-                        recovered_wheel_sequences[slot].append(next(recovered_seq))
-                        slot_minimum = recovered_slot_min_deadlines[slot]
-                        if slot_minimum is None or ready_at < slot_minimum:
-                            recovered_slot_min_deadlines[slot] = ready_at
-                    else:
-                        heapq.heappush(
-                            recovered_overflow,
-                            (ready_at, next(recovered_seq), item, priority),
-                        )
-                recovered_slot_release_heap: list[tuple[float, int, float]] = [
-                    (self._wheel_release_at(minimum), slot, minimum)
-                    for slot, minimum in enumerate(recovered_slot_min_deadlines)
-                    if minimum is not None
-                ]
-                heapq.heapify(recovered_slot_release_heap)
-                # Publish every derived container as one state transition.  A
-                # control-flow interruption between assignments must restore the
-                # old wheel rather than exposing mismatched entry/sequence
-                # deques or a new wheel with an old tie-breaker counter.
+            recovered_slot_release_heap: list[tuple[float, int, float]] = [
+                (self._wheel_release_at(minimum), slot, minimum)
+                for slot, minimum in enumerate(recovered_slot_min_deadlines)
+                if minimum is not None
+            ]
+            heapq.heapify(recovered_slot_release_heap)
+            # Publish every derived container as one state transition.  A
+            # control-flow interruption between assignments must restore the
+            # old wheel rather than exposing mismatched entry/sequence
+            # deques or a new wheel with an old tie-breaker counter.
+            with self._state_lock:
                 previous_state = self._capture_strategy_state()
                 try:
                     self._wheel = recovered_wheel
