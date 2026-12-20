@@ -21,7 +21,7 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from inspect import getattr_static
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from urllib.parse import urlsplit
 
 # P3-1: BackendType lives in the dependency-free core.types leaf and is
@@ -93,9 +93,10 @@ def _validate_ttl(ttl: int | None) -> None:
 def _validate_priority(priority: object) -> None:
     """Require an exact finite non-boolean numeric queue priority."""
     valid = False
-    if type(priority) in (int, float):
+    if type(priority) is int or type(priority) is float:
+        numeric = cast("int | float", priority)
         try:
-            valid = math.isfinite(float(priority))
+            valid = math.isfinite(float(numeric))
         except (OverflowError, ValueError):
             valid = False
     if not valid:

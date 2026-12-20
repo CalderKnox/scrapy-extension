@@ -1145,7 +1145,7 @@ class DynamoDBBackend(Backend, StorageBackend):
         if data_type is not bytes and issubclass(
             data_type, (bytes, bytearray, memoryview)
         ):
-            data = bytes(data)
+            data = memoryview(data).tobytes()
         item: dict[str, Any] = {
             "pk": key,
             "value": data,
