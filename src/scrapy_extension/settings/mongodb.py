@@ -903,6 +903,7 @@ def validate_mongodb_transport_security(
     username: object,
     password: object,
     auth_mechanism: object,
+    replica_set_name: object = None,
     auth_source: object = "admin",
     allow_remote_plaintext: object = False,
     tls_ca_file: object = None,
@@ -920,6 +921,7 @@ def validate_mongodb_transport_security(
         username=username,
         password=password,
         auth_mechanism=auth_mechanism,
+        replica_set_name=replica_set_name,
         auth_source=auth_source,
         allow_remote_plaintext=allow_remote_plaintext,
         tls_ca_file=tls_ca_file,
@@ -939,6 +941,7 @@ def _validate_mongodb_transport_security(
     username: object,
     password: object,
     auth_mechanism: object,
+    replica_set_name: object = None,
     auth_source: object = "admin",
     allow_remote_plaintext: object = False,
     tls_ca_file: object = None,
@@ -964,6 +967,12 @@ def _validate_mongodb_transport_security(
         raise ConfigurationError(
             "MongoDB mongos_routers require mode='sharded_cluster'.",
             setting_name="mongos_routers",
+        )
+    normalized_replica_set_name = _validate_mongodb_replica_set_name(replica_set_name)
+    if normalized_replica_set_name is not None and mode is not MongoDBMode.REPLICA_SET:
+        raise ConfigurationError(
+            "MongoDB replica_set_name requires mode='replica_set'.",
+            setting_name="replica_set_name",
         )
     if type(tls_enabled) is not bool:
         raise ConfigurationError(
@@ -1361,6 +1370,7 @@ class MongoDBSettings(RedactedBaseSettings):
             username=self.username,
             password=self.password,
             auth_mechanism=self.auth_mechanism,
+            replica_set_name=self.replica_set_name,
             auth_source=self.auth_source,
             allow_remote_plaintext=self.allow_remote_plaintext,
             tls_ca_file=self.tls_ca_file,

@@ -118,6 +118,27 @@ def test_kafka_snapshot_revalidation_rejects_mutated_mode_topology() -> None:
         ),
         (
             MongoDBMode.STANDALONE,
+            {"replica_set_name": "rs0"},
+            "replica_set_name",
+            "MongoDB replica_set_name requires mode='replica_set'.",
+        ),
+        (
+            MongoDBMode.SHARDED_CLUSTER,
+            {"replica_set_name": "rs0"},
+            "replica_set_name",
+            "MongoDB replica_set_name requires mode='replica_set'.",
+        ),
+        (
+            MongoDBMode.ATLAS,
+            {
+                "uri": "mongodb+srv://cluster0.example.net",
+                "replica_set_name": "rs0",
+            },
+            "replica_set_name",
+            "MongoDB replica_set_name requires mode='replica_set'.",
+        ),
+        (
+            MongoDBMode.STANDALONE,
             {"mongos_routers": ["127.0.0.1:27017"]},
             "mongos_routers",
             "MongoDB mongos_routers require mode='sharded_cluster'.",
@@ -185,6 +206,20 @@ def test_mongodb_accepts_mode_scoped_topology_settings() -> None:
         mongos_routers=["127.0.0.1:27017"],
     )
     assert sharded.mongos_routers == ["127.0.0.1:27017"]
+
+
+def test_mongodb_snapshot_revalidation_rejects_mutated_replica_set_name() -> None:
+    config = MongoDBSettings(
+        mode=MongoDBMode.REPLICA_SET,
+        replica_set_name="rs0",
+    )
+    config.mode = MongoDBMode.STANDALONE
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        MongoDBBackend(config)._capture_connection_snapshot()
+
+    assert exc_info.value.setting_name == "replica_set_name"
+    assert str(exc_info.value) == "MongoDB configuration is invalid."
 
 
 def test_mongodb_snapshot_revalidation_rejects_mutated_mode_topology() -> None:

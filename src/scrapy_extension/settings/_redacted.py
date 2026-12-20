@@ -77,6 +77,7 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
         "min_pool_size must be <= max_pool_size — an inverted pair makes the connection pool unable to satisfy any checkout (deadlock under load).",
         "MongoDB mongos_routers require mode='sharded_cluster'.",
         "MongoDB replica_set_members require mode='replica_set'.",
+        "MongoDB replica_set_name requires mode='replica_set'.",
         "MongoDB ATLAS mode requires an explicit 'mongodb+srv://' uri. atlas_cluster_name cannot replace uri because the backend uses uri verbatim and a complete Atlas SRV hostname cannot be derived from a cluster display name.",
         "MongoDB REPLICA_SET mode requires 'replica_set_name' to be set, or a uri that already carries a '?replicaSet=...' query.",
         "MongoDB TLS uses a single combined certificate+key file (tlsCertificateKeyFile); set tls_cert_file OR tls_key_file, not both -- setting both silently drops the key.",

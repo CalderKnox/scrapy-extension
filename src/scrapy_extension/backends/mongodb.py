@@ -751,6 +751,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             username=username,
             password=password,
             auth_mechanism=auth_mechanism,
+            replica_set_name=replica_set_name,
             auth_source=auth_source,
             allow_remote_plaintext=allow_remote_plaintext,
             tls_ca_file=tls_ca_file,
