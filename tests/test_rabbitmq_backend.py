@@ -1650,6 +1650,15 @@ def test_rabbitmq_snapshot_rejects_whitespace_virtual_host():
     assert exc_info.value.setting_name == "virtual_host"
 
 
+def test_rabbitmq_snapshot_rejects_ha_settings_outside_mirrored_mode():
+    config = RabbitMQSettings()
+    config.ha_sync_mode = "manual"
+    with pytest.raises(ConfigurationError) as exc_info:
+        RabbitMQBackend(config)._capture_connection_snapshot()
+    assert exc_info.value.setting_name == "ha_sync_mode"
+    assert str(exc_info.value) == "RabbitMQ HA settings require mode='mirrored_queues'."
+
+
 def test_rabbitmq_snapshot_rejects_whitespace_ha_mode():
     """R30-B: whitespace ``ha_mode`` in MIRRORED_QUEUES must reject at snapshot-capture
     (the backend-side sibling of the settings validator). Bare truthiness let it pass.

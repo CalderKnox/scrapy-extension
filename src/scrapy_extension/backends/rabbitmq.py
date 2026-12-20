@@ -87,6 +87,7 @@ _RABBITMQ_SAFE_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
             "ignore the configured nodes, so they are rejected rather than "
             "ignored — remove cluster_nodes or switch the mode."
         ),
+        "RabbitMQ HA settings require mode='mirrored_queues'.",
     }
 )
 _RABBITMQ_SAFE_CONNECTION_MESSAGES: frozenset[str] = frozenset(
@@ -680,6 +681,23 @@ class RabbitMQBackend(Backend, QueueBackend):
             raise ConfigurationError(
                 "RabbitMQ CLUSTER mode requires at least one cluster node.",
                 setting_name="cluster_nodes",
+            )
+        if mode != RabbitMQMode.MIRRORED_QUEUES and (
+            ha_mode is not None
+            or ha_params is not None
+            or type(ha_sync_mode) is not str
+            or ha_sync_mode != "automatic"
+        ):
+            off_mode_setting = (
+                "ha_mode"
+                if ha_mode is not None
+                else "ha_params"
+                if ha_params is not None
+                else "ha_sync_mode"
+            )
+            raise ConfigurationError(
+                "RabbitMQ HA settings require mode='mirrored_queues'.",
+                setting_name=off_mode_setting,
             )
         if mode == RabbitMQMode.MIRRORED_QUEUES and (
             type(ha_mode) is not str or not ha_mode.strip()

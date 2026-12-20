@@ -238,6 +238,7 @@ _SAFE_SETTINGS_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
             "the mode."
         ),
         "RabbitMQ IPv6 cluster nodes with a port must use '[IPv6]:port'.",
+        "RabbitMQ HA settings require mode='mirrored_queues'.",
         "RabbitMQ MIRRORED_QUEUES mode requires 'ha_mode' to be set (one of: all, exactly, nodes). Without it the connect path silently skips HA policy setup — the queue is non-mirrored despite the mode name.",
         "RabbitMQ TLS client authentication requires both certificate and key files.",
         "RabbitMQ TLS requires CERT_REQUIRED certificate and hostname verification.",

@@ -22,7 +22,7 @@ from scrapy_extension.backends.rabbitmq import (
     _RabbitMQAckToken,
 )
 from scrapy_extension.exceptions import QueueError
-from scrapy_extension.settings import RabbitMQSettings
+from scrapy_extension.settings import RabbitMQMode, RabbitMQSettings
 
 
 def _backend() -> RabbitMQBackend:
@@ -329,8 +329,9 @@ def test_connect_mirrored_queues_warns_ha_policy_not_applied(mocker, caplog) -> 
         return_value=MagicMock(name="params"),
     )
     mocker.patch.object(RabbitMQBackend, "_apply_qos")  # succeeds -> no cleanup path
-    backend = _backend()
-    backend.config.ha_mode = "all"
+    backend = RabbitMQBackend(
+        RabbitMQSettings(mode=RabbitMQMode.MIRRORED_QUEUES, ha_mode="all")
+    )
     marker = "rabbitmq-ha-log-marker"
     backend.config.ha_params = marker
     backend.config.ha_sync_mode = marker
@@ -372,8 +373,9 @@ def test_connect_mirrored_queues_warning_failure_keeps_private_candidate(
         return_value=MagicMock(name="params"),
     )
     mocker.patch.object(RabbitMQBackend, "_apply_qos")
-    backend = _backend()
-    backend.config.ha_mode = "all"
+    backend = RabbitMQBackend(
+        RabbitMQSettings(mode=RabbitMQMode.MIRRORED_QUEUES, ha_mode="all")
+    )
     mocker.patch(
         "scrapy_extension.backends.rabbitmq.logger.warning",
         side_effect=diagnostic_error,

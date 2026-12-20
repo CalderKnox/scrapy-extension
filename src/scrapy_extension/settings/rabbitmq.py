@@ -628,6 +628,23 @@ class RabbitMQSettings(RedactedBaseSettings):
         # R141-F16: standalone mode would silently ignore ``cluster_nodes`` for
         # connecting while the nodes still drove TLS/guest classification.
         validate_rabbitmq_standalone_cluster_nodes(self.mode, self.cluster_nodes)
+        if self.mode != RabbitMQMode.MIRRORED_QUEUES and (
+            self.ha_mode is not None
+            or self.ha_params is not None
+            or type(self.ha_sync_mode) is not str
+            or self.ha_sync_mode != "automatic"
+        ):
+            off_mode_setting = (
+                "ha_mode"
+                if self.ha_mode is not None
+                else "ha_params"
+                if self.ha_params is not None
+                else "ha_sync_mode"
+            )
+            raise ConfigurationError(
+                "RabbitMQ HA settings require mode='mirrored_queues'.",
+                setting_name=off_mode_setting,
+            )
         # R30-B: strip-aware — whitespace ``ha_mode`` (``not "  "`` is False)
         # bypassed the bare truthiness check and surfaced later as a misleading
         # 'ha_mode required' at connect. Mirrors R29-D's pattern.

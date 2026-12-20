@@ -976,6 +976,33 @@ class TestRabbitMQModeConditional:
         )
         assert s.cluster_nodes == ["node2:5672"]
 
+    @pytest.mark.parametrize(
+        ("mode", "kwargs", "setting_name"),
+        [
+            (RabbitMQMode.STANDALONE, {"ha_mode": "all"}, "ha_mode"),
+            (RabbitMQMode.STANDALONE, {"ha_params": "2"}, "ha_params"),
+            (
+                RabbitMQMode.STANDALONE,
+                {"ha_sync_mode": "manual"},
+                "ha_sync_mode",
+            ),
+            (
+                RabbitMQMode.CLUSTER,
+                {"cluster_nodes": ["node2:5672"], "ha_mode": "all"},
+                "ha_mode",
+            ),
+        ],
+    )
+    def test_ha_settings_require_mirrored_queues_mode(
+        self, mode: RabbitMQMode, kwargs: dict[str, object], setting_name: str
+    ) -> None:
+        with pytest.raises(ConfigurationError) as exc_info:
+            RabbitMQSettings(username="u", password="p", mode=mode, **kwargs)
+        assert exc_info.value.setting_name == setting_name
+        assert str(exc_info.value) == (
+            "RabbitMQ HA settings require mode='mirrored_queues'."
+        )
+
     def test_mirrored_queues_ha_mode_whitespace_rejected(self) -> None:
         """R30-B: whitespace ``ha_mode`` must reject — the check used bare truthiness
         (``not self.ha_mode``), so ``"   "`` bypassed it and surfaced later as a
