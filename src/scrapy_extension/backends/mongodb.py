@@ -1447,9 +1447,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 return math.isfinite(cast(float, result)) and result != 0
             except Exception:
                 return False
-        # Unrecognized driver/test-double responses remain successful after the
-        # command itself returned; PyMongo raises for ``ok: 0`` server replies.
-        return True
+        return False
 
     def is_connected(self) -> bool:
         """Check the pinned current generation without racing client close."""

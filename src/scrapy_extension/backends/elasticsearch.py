@@ -150,9 +150,10 @@ def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
 def _coerce_health_bool(value: object) -> bool:
     """Interpret a health-probe reply as a boolean without hostile hooks.
 
-    The SDK contract is a boolean.  Exact legacy numeric responses (``1``/``0``)
-    remain accepted for compatibility; every other value fails closed so a
-    malformed or hostile reply cannot be mistaken for proof of liveness.
+    The SDK contract is a boolean. Exact finite numeric responses retain their
+    truthiness for compatibility (``1``/``-1``/``1.0`` are healthy; ``0``/``0.0``
+    are not); NaN, infinities, and every other type fail closed so a malformed
+    or hostile reply cannot be mistaken for proof of liveness.
     """
     value_type = type(value)
     if value_type is bool:

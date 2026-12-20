@@ -1578,7 +1578,7 @@ class RocketMQBackend(Backend, QueueBackend):
         """
         del queue_name
         if token is not None:
-            if isinstance(token, _RocketMQAckToken):
+            if type(token) is _RocketMQAckToken:
                 self._ack_token(token)
             return
         # Legacy settlement is also a blocking SDK operation. Hold the same
@@ -1687,7 +1687,7 @@ class RocketMQBackend(Backend, QueueBackend):
         """
         del queue_name
         if token is not None:
-            if isinstance(token, _RocketMQAckToken):
+            if type(token) is _RocketMQAckToken:
                 self._nack_token(token)
             return
         # Legacy settlement is also a blocking SDK operation. Hold the same

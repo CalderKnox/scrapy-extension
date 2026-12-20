@@ -72,6 +72,7 @@ def test_mongodb_backend_connect(mocker):
     backend = MongoDBBackend(config)
 
     mock_instance = mocker.MagicMock()
+    mock_instance.admin.command.return_value = {"ok": 1}
     mocker.patch(
         "scrapy_extension.backends.mongodb.MongoClient", return_value=mock_instance
     )
@@ -1015,6 +1016,7 @@ def test_mongodb_backend_disconnect(mocker):
     backend = MongoDBBackend(config)
 
     mock_instance = mocker.MagicMock()
+    mock_instance.admin.command.return_value = {"ok": 1}
     mocker.patch(
         "scrapy_extension.backends.mongodb.MongoClient", return_value=mock_instance
     )
@@ -1526,6 +1528,7 @@ def test_mongodb_backend_reconnects_after_failed_connect(mocker):
     failed_client = mocker.MagicMock()
     failed_client.admin.command.side_effect = ConnectionFailure("network error")
     healthy_client = mocker.MagicMock()
+    healthy_client.admin.command.return_value = {"ok": 1}
     mocker.patch(
         "scrapy_extension.backends.mongodb.MongoClient",
         side_effect=[failed_client, healthy_client],
@@ -1973,7 +1976,8 @@ def test_mongodb_backend_ping_delegates_to_is_connected(mocker):
     config = MongoDBSettings()
     backend = MongoDBBackend(config)
 
-    mocker.patch("scrapy_extension.backends.mongodb.MongoClient")
+    client = mocker.patch("scrapy_extension.backends.mongodb.MongoClient").return_value
+    client.admin.command.return_value = {"ok": 1}
     backend.connect()
 
     result = backend.ping()

@@ -219,7 +219,7 @@ class _PulsarAckToken:
             return True
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _PulsarAckToken):
+        if type(other) is not _PulsarAckToken:
             return NotImplemented
         return (
             self.message_id is other.message_id
@@ -2329,7 +2329,7 @@ class PulsarBackend(Backend, QueueBackend):
             QueueError: If the underlying acknowledge fails.
         """
         del queue_name
-        if isinstance(token, _PulsarAckToken):
+        if type(token) is _PulsarAckToken:
             self._ack_token(token)
             return
         if token is not None:
@@ -2433,7 +2433,7 @@ class PulsarBackend(Backend, QueueBackend):
                 ``None`` to nack the last-popped message (legacy).
         """
         del queue_name
-        if isinstance(token, _PulsarAckToken):
+        if type(token) is _PulsarAckToken:
             self._nack_token(token)
             return
         if token is not None:

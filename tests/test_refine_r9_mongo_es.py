@@ -864,7 +864,7 @@ def test_mongodb_ping_response_normalization(mocker: Any) -> None:
     client.admin.command.side_effect = lambda *_args, **_kwargs: float("nan")
     assert backend.is_connected() is False
     client.admin.command.side_effect = lambda *_args, **_kwargs: _HostileReply()
-    assert backend.is_connected() is True  # unknown test double contract preserved
+    assert backend.is_connected() is False
 
 
 def test_mongodb_disconnect_closes_fallback_legacy_client(mocker: Any) -> None:

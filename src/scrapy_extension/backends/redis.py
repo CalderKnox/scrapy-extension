@@ -1127,7 +1127,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 if generation is None:
                     return False
                 result = generation.client.ping()
-                return True if result else False
+                return result is True
         except BackendConnectionError:
             # A health callback can enter a package lifecycle guard (for example,
             # re-entrant disconnect while this probe owns a generation lease).  That

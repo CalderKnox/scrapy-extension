@@ -363,7 +363,7 @@ class _KafkaAckToken:
         self.delivery_attempt = delivery_attempt
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _KafkaAckToken):
+        if type(other) is not _KafkaAckToken:
             return NotImplemented
         return (
             self.partition == other.partition
@@ -2455,7 +2455,7 @@ class KafkaBackend(Backend, QueueBackend):
         """
         del queue_name
         if token is not None:
-            if not isinstance(token, _KafkaAckToken):
+            if type(token) is not _KafkaAckToken:
                 return
             admitted_handles = handles or getattr(self._delivery_lease, "handles", None)
             self._ack_token(token, admitted_handles)
@@ -2802,7 +2802,7 @@ class KafkaBackend(Backend, QueueBackend):
         del queue_name
         admitted_handles = handles or getattr(self._delivery_lease, "handles", None)
         if token is not None:
-            if not isinstance(token, _KafkaAckToken):
+            if type(token) is not _KafkaAckToken:
                 return
             with self._delivery_lock:
                 consumer = self._resolve_consumer(admitted_handles)
@@ -2948,7 +2948,7 @@ class KafkaBackend(Backend, QueueBackend):
     )
     def nack(self, queue_name: str, *, token: Any | None = None) -> None:
         """Nack a Kafka delivery while retaining its generation lease."""
-        if token is not None and not isinstance(token, _KafkaAckToken):
+        if token is not None and type(token) is not _KafkaAckToken:
             return
         with self._lease_generation("nack", allow_disconnected=True) as generation:
             handles = generation.value if generation is not None else None

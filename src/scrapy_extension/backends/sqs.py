@@ -458,7 +458,7 @@ class _SqsAckToken:
             return True
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _SqsAckToken):
+        if type(other) is not _SqsAckToken:
             return NotImplemented
         return (
             self.queue_url == other.queue_url
@@ -1476,7 +1476,7 @@ class SqsBackend(Backend, QueueBackend):
             QueueError: If the delete fails at the SQS layer.
         """
         del queue_name
-        if isinstance(token, _SqsAckToken):
+        if type(token) is _SqsAckToken:
             self._settle_token(token, action="ack")
             return
         if token is not None:
@@ -1504,7 +1504,7 @@ class SqsBackend(Backend, QueueBackend):
                 ``None`` to nack the last-popped message (legacy).
         """
         del queue_name
-        if isinstance(token, _SqsAckToken):
+        if type(token) is _SqsAckToken:
             self._settle_token(token, action="nack")
             return
         if token is not None:

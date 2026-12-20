@@ -464,7 +464,9 @@ class TestRedisBackend:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_backend_type(self, redis_settings):
         """Test backend type is REDIS."""
@@ -716,7 +718,9 @@ class TestRedisBackendModes:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_standalone_mode_default(self, mock_redis, mocker):
         """Test standalone mode is default."""
@@ -1222,7 +1226,9 @@ class TestRedisBackendDisconnect:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_disconnect_single_client(self, redis_settings, mock_redis, mocker):
         """Test disconnect with single client."""
@@ -1249,6 +1255,7 @@ class TestRedisBackendDisconnect:
         )
 
         mock_master = mocker.Mock()
+        mock_master.ping.return_value = True
         mocker.patch("scrapy_extension.backends.redis.Redis", return_value=mock_master)
         backend = RedisBackend(settings)
         with pytest.warns(FutureWarning, match="primary-only"):
@@ -1286,7 +1293,9 @@ class TestRedisBackendQueueOperations:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_queue_push_with_priority(self, redis_settings, mock_redis, mocker):
         """Test queue push with priority passes negated score to the Lua script."""
@@ -1688,7 +1697,9 @@ class TestRedisBackendSetOperations:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_set_add_already_exists(self, redis_settings, mock_redis, mocker):
         """Test set add returns False when item already exists."""
@@ -1844,7 +1855,9 @@ class TestRedisBackendStorageOperations:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_storage_store_with_ttl(self, redis_settings, mock_redis, mocker):
         """Test storage store with TTL uses SETEX."""
@@ -2199,7 +2212,9 @@ class TestRedisBackendPingAndConnection:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_is_connected_true(self, redis_settings, mock_redis, mocker):
         """Test is_connected returns True when ping succeeds."""
@@ -2321,7 +2336,9 @@ class TestRedisBackendConnectErrors:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_connect_standalone_connection_error(self, redis_settings, mocker):
         """Test connect raises BackendConnectionError on ConnectionError."""
@@ -2397,7 +2414,9 @@ class TestRedisBackendCoverageGaps:
     @pytest.fixture
     def mock_redis(self, mocker):
         """Create mock Redis client."""
-        return mocker.Mock()
+        client = mocker.Mock()
+        client.ping.return_value = True
+        return client
 
     def test_validate_key_name_empty(self):
         """Test _validate_key_name raises ValueError for empty name (line 33)."""

@@ -408,7 +408,10 @@ class DynamoDBBackend(Backend, StorageBackend):
         access_key = self.config.aws_access_key_id
         secret_key = self.config.aws_secret_access_key
         allow_remote_http = self.config.allow_remote_http
-        if not isinstance(mode, DynamoDBMode):
+        if type(mode) is not DynamoDBMode or mode not in (
+            DynamoDBMode.STANDALONE,
+            DynamoDBMode.CLOUD,
+        ):
             raise ConfigurationError(
                 "Unsupported DynamoDB mode.",
                 setting_name="mode",

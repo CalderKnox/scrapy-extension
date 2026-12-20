@@ -239,7 +239,7 @@ class _RabbitMQAckToken:
         self._settlement_in_progress = False
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _RabbitMQAckToken):
+        if type(other) is not _RabbitMQAckToken:
             return NotImplemented
         return (
             self.delivery_tag == other.delivery_tag
@@ -1796,7 +1796,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         Raises:
             QueueError: If ``basic_ack`` fails at the AMQP layer.
         """
-        if token is not None and not isinstance(token, _RabbitMQAckToken):
+        if token is not None and type(token) is not _RabbitMQAckToken:
             return
         with self._lease_generation("ack", queue_name) as generation:
             if generation is None:
@@ -1882,7 +1882,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         Raises:
             QueueError: If ``basic_nack`` fails at the AMQP layer.
         """
-        if token is not None and not isinstance(token, _RabbitMQAckToken):
+        if token is not None and type(token) is not _RabbitMQAckToken:
             return
         with self._lease_generation("nack", queue_name) as generation:
             if generation is None:
