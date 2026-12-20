@@ -199,8 +199,9 @@ discovery to plaintext when the Redis data-plane TLS flag is set.
 ## Timeout ownership
 
 `SCRAPY_REACTOR_IO_TIMEOUT` bounds caller-visible waits and caps connection
-manager retry sleeps. It does not interrupt a synchronous Python thread or
-cancel an SDK call already in progress. The selected backend's native socket or
+manager retry sleeps. Spider-mixin lifecycle waits honor it when a crawler is
+attached (crawler-less instances retain the 5-second default). It does not
+interrupt a synchronous Python thread or cancel an SDK call already in progress. The selected backend's native socket or
 RPC timeout must therefore bound each individual request; configure both
 policies when a tighter scheduler heartbeat is required. Large finite `pop()`
 timeouts remain valid: Pulsar and RocketMQ slice long condition waits so
@@ -740,16 +741,26 @@ prefer a maintained storage backend when that dependency posture is unacceptable
 
 ## Ack and durability matrix
 
-| Surface | Ack / state boundary | Crash behavior | Operator action |
-|---|---|---|---|
-| Redis / MongoDB queue pop | Atomic pop removes the item from the backend queue. Redis never automatically replays a transport-failed pop. | A worker crash after pop can lose the request unless the spider re-enqueues or the backend implementation provides its own recovery. A lost Redis response may hide one already-consumed item even though the SDK does not consume a second. | Use idempotent callbacks and durable item storage for critical crawls. Reconcile an ambiguous Redis failure before issuing another pop. |
-| ElasticSearch queue pop | Search plus optimistic-concurrency delete; explicit HTTP 409 races retry up to three searches, and a structurally identified hit with a corrupt payload is conditionally deleted and skipped within a bounded quarantine budget (32 records per pop). Every data mutation uses a no-replay client view. | A committed delete (including a quarantine delete) whose response is lost or malformed raises `QueueOutcomeIndeterminateError`; no SDK replay occurs, but the item may already be gone. This is not exactly-once delivery. | Reconcile the stable queue document/domain state before retrying. Treat malformed hit identities, timed-out, or partial search/delete responses as failures, never as an empty queue. `queue_len()` counts corrupt records until a pop quarantines them. |
-| Kafka / RabbitMQ / Pulsar queue pop | `pop_with_ack()` returns a per-message token; scheduler settles it on Scrapy `response_received` or `spider_error` (download-level). Kafka binds tokens to generation/assignment/attempt; Pulsar permits one successful terminal action and keeps client failures retryable. | Crash before ack redelivers. Kafka nacks/rebalances retire the old attempt so its late completion cannot commit the replacement. Crash after response but before callback/pipeline completion can lose downstream work. | Treat ACK as downloader-level, not pipeline-level; size broker leases above worst-case pop-to-response time. |
-| SQS queue pop | Receipt-handle token plus `SCRAPY_SQS_VISIBILITY_TIMEOUT` (default 300s). | The message can be delivered again if the pop-to-response interval exceeds the visibility lease. | No automatic renewal. Size the lease above worst-case download time. Explicit nack sets visibility to 0 for immediate redelivery. |
-| RocketMQ queue pop | Single-outcome message token plus `SCRAPY_ROCKETMQ_INVISIBLE_DURATION` (default 300s). | The message can be delivered again if the pop-to-response interval exceeds the invisibility lease. | No automatic renewal. Token-aware pop never fills the legacy ack slot; ack/nack on one token serialize and a failure remains locally retryable. Explicit nack shortens the lease to RocketMQ's 10-second minimum. Pair set/storage through per-component backends. |
-| Backend/plugin declaring `supports_concurrent_ack=False` | Single ack slot only. | `CONCURRENT_REQUESTS > 1` raises at startup unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS=True` is set. | Keep concurrency at 1, or pick a backend with a real in-flight ack set. |
-| Stateful queue strategies | In-process scheduling/fairness/rate state. | Hard crash can lose held strategy state; a token-bearing replacement is rejected before it enters volatile delay/time-wheel/round-robin/ring-buffer state. | Use a backend-durable push path when replacing an unacked broker delivery; zero effective delay remains a direct backend push. |
-| `batched` storage | Backend-bound in-process write buffer plus active flush snapshot. | Hard crash before flush loses buffered or in-flight items; an ordinary partial failure retries the failing item and tail against their original backends. | One pipeline owns each `BatchedStorageStrategy`: same-owner attachment is idempotent, a distinct second owner is rejected; keep the owner and its backends alive through drain. Prefer `passthrough` when persistence must happen before item acknowledgement. |
+The canonical per-surface ack, crash, and recovery contract is the
+[README ack and durability matrix](../../README.md#ack-and-durability-matrix).
+Operational essentials:
+
+- **Downloader-level ACK.** Deferred-ack tokens settle on Scrapy
+  `response_received` or `spider_error`, not callback or pipeline completion;
+  size broker visibility/invisibility leases above worst-case pop-to-response
+  time. SQS nack is immediate, RocketMQ nack uses its 10-second floor, and
+  neither backend renews leases automatically.
+- **Atomic-pop backends** (Redis, MongoDB, Elasticsearch) remove an item once
+  popped. Reconcile outcome-ambiguous failures before retrying; Elasticsearch
+  outcome-indeterminate responses may have committed partial clears.
+- **Concurrent ack.** All five bundled deferred-ack backends support
+  `CONCURRENT_REQUESTS > 1`. A plugin declaring `supports_concurrent_ack=False`
+  is rejected at startup under concurrency unless
+  `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS=True`.
+- **Stateful strategies and `batched` storage** keep in-process state that a
+  hard crash can lose. Maintain one pipeline owner per `BatchedStorageStrategy`
+  and keep every caller-provided backend alive until drain; prefer
+  `passthrough` when persistence must precede item acknowledgement.
 
 For TimeWheel specifically, a failed live-backend publication leaves the
 failing slot entry and its untouched tail in original order; entries whose push
@@ -794,8 +805,8 @@ SCRAPY_STORAGE_BACKEND_TYPE = "mongodb"
 SCRAPY_STORAGE_BACKEND_SETTINGS = {"uri": "mongodb://mongo:27017", "database": "scrapy"}
 ```
 
-Each backend must implement the interface its component needs (see
-[capabilities matrix](../../README.md#backend-capabilities)). The
+Each backend must implement the interface its component needs (see the
+[backend matrix](../07-reference/backend-matrix.md)). The
 `ConnectionManager` registry keys one pooled connection per
 `backend_type:settings_digest`, so co-located backends (set + storage both
 MongoDB, same URI) share a single connection.
@@ -866,14 +877,14 @@ Common causes (configuration validators close all of these):
 | "Elasticsearch TLS setting 'ca_certs' cannot be blank." / "ElasticSearch CLOUD mode requires 'cloud_id' to be set." | Blank templated `SCRAPY_ELASTICSEARCH_CA_CERTS` or cloud `cloud_id` | Remove the empty variable or provide a real CA path/cloud ID |
 | "Redis 'password' must be non-empty." / "Redis 'sentinel_password' must be non-empty." | Blank/whitespace credential, or a non-exact custom secret wrapper rejected fail-closed | Remove the blank credential or supply an exact `SecretStr`/plain string value |
 | "Settings contain an invalid configuration value." (with `setting_name=<field>`; Memcached timeouts keep their specific timeout message) | Environment text violates the canonical bundled scalar grammar (for example `inf`, `nan`, `01`, `+1`, `yes`), or a programmatic integer overflows float conversion | Use exact environment syntax: `true`/`false`/`1`/`0` for booleans, canonical base-10 integers, and finite unsigned decimal floats; pass a representable Python number |
-| "tls_allow_invalid_certificates=True disables certificate verification" | Insecure TLS in production mode (SEC-2) | `settings/mongodb.py` |
-| "credentials over cleartext http://" | ES cloud creds over http (SEC-3) | `settings/elasticsearch.py` |
+| "tls_allow_invalid_certificates=True disables certificate verification" | Insecure TLS in production mode | `settings/mongodb.py` |
+| "credentials over cleartext http://" | ES cloud credentials over http | `settings/elasticsearch.py` |
 | "Authenticated Pulsar connections require … verification" | Token auth attempted with plaintext or a TLS verification escape hatch | `settings/pulsar.py`; fix the broker CA/hostname and keep both validation flags secure |
 | "Remote Memcached uses an unauthenticated plaintext protocol" | A non-loopback Memcached host lacks an explicit trusted-network decision | Prefer a TLS-capable storage backend, or set `SCRAPY_MEMCACHED_ALLOW_REMOTE_PLAINTEXT=True` only behind an isolated private firewall |
 | "MongoDB w must be a positive integer or 'majority'." / "MongoDB mutations require an acknowledged write concern (w >= 1)." (direct `validate_mongodb_*` helper calls return `"MongoDB configuration is invalid."`; component/manager startup returns `"Connection manager configuration is invalid."` with `setting_name="configuration"` or `"backend_settings"`) | `SCRAPY_MONGO_W` is zero, negative, boolean, or unsupported text | Use a positive integer or `majority`; prefer `majority` for replicated durability |
 | "MongoDB ... capability domains must use distinct physical collection names" | Two of the queue, set, and storage collection settings resolve to the same MongoDB collection | Stop writers, split or migrate the mixed documents into three collections, then configure distinct names |
-| "endpoint_url must be http:// or https://" | LocalStack/AWS endpoint scheme (SEC-4) | `settings/{sqs,dynamodb}.py` |
-| "aws_access_key_id and aws_secret_access_key must both be set" | Half-configured AWS creds | `settings/{sqs,dynamodb}.py` (config-time), `backends/{sqs,dynamodb}.py` (connect-time SEC-7) |
+| "endpoint_url must be http:// or https://" | LocalStack/AWS endpoint scheme | `settings/{sqs,dynamodb}.py` |
+| "aws_access_key_id and aws_secret_access_key must both be set" | Half-configured AWS creds | `settings/{sqs,dynamodb}.py` (config-time), `backends/{sqs,dynamodb}.py` (connect-time credential pairing) |
 
 For Kafka, diagnose SASL failures by mechanism rather than assuming every mode
 uses a username/password pair. PLAIN and SCRAM require both non-empty fields;
@@ -977,7 +988,7 @@ per-component config and is the single chokepoint for the fallback chain.
 |---|---:|---|
 | `SCRAPY_RETRY_ATTEMPTS` | `3` | Retries **after** the initial attempt; range 0..20. Default therefore permits at most four total attempts. |
 | `SCRAPY_RETRY_DELAY` | `1.0` | Base seconds for full-jitter exponential backoff: retry `n` sleeps uniformly between 0 and `min(base * 2**n, 3600s)`, then scheduler-facing synchronous calls cap that wait by `SCRAPY_REACTOR_IO_TIMEOUT`. Must be finite and non-negative. Huge attempt counts cap safely without overflowing the backoff calculation. |
-| `SCRAPY_REACTOR_IO_TIMEOUT` | `5.0` | Maximum reactor-facing wait budget, bounded to 60s. Deferred-capable pipeline lifecycle, scheduler queue close/connection warm-up/manager release, and ack calls run in the thread pool; synchronous scheduler methods use it only to cap retry waits. Configure the selected backend's native socket/RPC timeout separately because an arbitrary synchronous SDK call cannot be interrupted. |
+| `SCRAPY_REACTOR_IO_TIMEOUT` | `5.0` | Maximum reactor-facing wait budget, bounded to 60s. Deferred-capable pipeline lifecycle, scheduler queue close/connection warm-up/manager release, spider-mixin lifecycle waits, and ack calls run in the thread pool; synchronous scheduler methods use it only to cap retry waits. Configure the selected backend's native socket/RPC timeout separately because an arbitrary synchronous SDK call cannot be interrupted. |
 
 These are ConnectionManager-level controls. Backend-native retry settings are
 separate. In particular, `SCRAPY_RABBITMQ_CONNECTION_ATTEMPTS` and
@@ -1195,7 +1206,7 @@ supporting stats below:
 | `queue/pop_attempt_count` (legacy alias: `queue/pop_count`) | Count of pop attempts, including empty polls and backend failures. Both keys increment together while the legacy alias remains supported. |
 | `queue/pop_rate_1m` / `queue/pop_rate_{N}s` | Event-sampled pop attempts/sec over the configured trailing window. Useful while events flow, but may freeze after a complete stall; do not use it alone for stall paging. |
 | `errors/pop` | Backend pop failures and pop deserialization failures reported through `Monitor.on_error`; a non-zero value means the pop path is failing, not that a request was delivered. `on_error` records only operation tags matching the safe tag grammar; credential-shaped or other tags are recorded as `errors/redacted`. |
-| `queue/depth` (sampled, U4) | Depth of a backend that supports `queue_len`. `0` = empty only when a sample was available; Pulsar/RocketMQ do not emit a broker depth. |
+| `queue/depth` (sampled) | Depth of a backend that supports `queue_len`. `0` = empty only when a sample was available; Pulsar/RocketMQ do not emit a broker depth. |
 | `dupefilter/hit_count` | Per-duplicate request count (monitor/stats.py). High + rising = dedup actively filtering. |
 | `dupefilter/miss_count` | Per-newly-seen request count (monitor/stats.py). Complement to `hit_count` — rising = novel URLs still arriving. |
 | `dupefilter/filter_full` | Cuckoo filter hit capacity (each occurrence increments). Non-zero = Cuckoo at capacity, degrading to passthrough. |
@@ -1284,8 +1295,7 @@ backend passes that hostname to Pika for SNI and matching. `CERT_NONE`,
 
 ## Cutting a release
 
-High-level release flow (a dedicated `docs/release-runbook.md` does not yet
-exist; this is the canonical procedure until it lands):
+High-level release flow (this section is the canonical release procedure):
 
 1. **Bump version:** `uv version <bump>` (or edit `pyproject.toml`
    `[project] version`).

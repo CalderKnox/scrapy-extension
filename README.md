@@ -154,7 +154,7 @@ for that separate pattern.
 
 ## Backend Capabilities
 
-Ten bundled backends cover different subsets of the three roles. Redis, MongoDB, and ElasticSearch support queue, set, and storage; Kafka, RabbitMQ, Pulsar, SQS, and RocketMQ are queue-only (RocketMQ guards set/storage at config time); Memcached and DynamoDB are storage-only. The table below is the capability contract, and per-operation limitations follow it.
+Ten bundled backends cover different subsets of the three roles. Redis, MongoDB, and ElasticSearch support queue, set, and storage; Kafka, RabbitMQ, Pulsar, SQS, and RocketMQ are queue-only (RocketMQ guards set/storage at config time); Memcached and DynamoDB are storage-only. The table below is a quick summary; the [backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md) is the canonical capability and deployment-mode contract, and per-operation limitations follow it.
 
 | Backend       | Queue | Set | Storage | Modes                                        |
 |---------------|-------|-----|---------|----------------------------------------------|
@@ -607,26 +607,18 @@ Precedence runs explicit nested component/global dictionary, then flat Scrapy se
 
 Each backend's documented `SCRAPY_...` names work as flat Scrapy settings and as OS environment variables; explicit `*_BACKEND_SETTINGS` dictionaries override flat Scrapy values.
 
-For a selected backend the value precedence is: explicit nested component/global
-dictionary, flat Scrapy setting, environment variable, then model default.
 Scrapy project settings therefore take precedence over same-named environment
-variables. Unknown nested fields and unknown names under the selected backend's
-environment prefix fail fast instead of silently falling back to a default.
-Those project checks raise `ConfigurationError`; malformed bundled environment
-scalar text also raises `ConfigurationError` attributed to the model field
-(`setting_name=<field>`, `setting_value=None`), while direct explicit-argument
-model construction keeps Pydantic `ValidationError` for field bounds/enums and
-scalar-grammar failures on float fields (other than Memcached timeouts) and base
-`Settings` integer fields; boolean/backend-integer scalar-grammar and policy
-validators raise `ConfigurationError`.
-Component/manager startup rebuilds configuration failures as
-`ConfigurationError` with redacted diagnostics.
+variables. See the [configuration reference](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/configuration.md)
+for the shared scalar grammar, error-family contract, and component/manager
+startup behavior.
 
 ### Reactor and scheduler latency contract
 
 `SCRAPY_REACTOR_IO_TIMEOUT` defaults to **5 seconds** and is bounded to 60
-seconds. Pipeline storage/open/close, scheduler queue close/connection warm-up/release,
-and deferred broker acknowledgements run synchronous backend SDK calls in
+seconds. Pipeline storage/open/close, scheduler queue close/connection
+warm-up/release, spider-mixin lifecycle waits (manager connect/close when a
+crawler is attached; crawler-less instances keep the 5-second default), and
+deferred broker acknowledgements run synchronous backend SDK calls in
 Twisted's thread pool so a slow backend does not stop the reactor heartbeat.
 Writes remain FIFO and close retains ownership until the worker operation really
 finishes; a caller-visible timeout does not cancel a Python thread or pretend

@@ -12,8 +12,7 @@ contract in [`backend-plugins.md`](../06-guides/developer-guides/backend-plugins
 semantics in [`migration-guide.md`](../06-guides/user-guides/migration-guide.md). When this document and
 the code disagree, the code wins — then fix this document.
 
-Generated from a full-repo deep read (2026-08-15); file:line citations are
-point-in-time and may drift.
+File:line citations are point-in-time and may drift; verify against the code.
 
 ## Decision at a glance
 
@@ -218,9 +217,9 @@ queue_depth_sample_every=100, queue_delay_max_held=100_000,
 monitor_backpressure_threshold=1_000, monitor_pop_rate_window_s=60.0.
 
 `SCRAPY_REACTOR_IO_TIMEOUT` is the bounded reactor-facing wait budget.
-Pipeline writes/lifecycle, scheduler connection warm-up/manager release, and
-ACK/NACK callbacks that can return Deferreds are moved to the Twisted thread
-pool.
+Pipeline writes/lifecycle, scheduler connection warm-up/manager release,
+spider-mixin lifecycle waits, and ACK/NACK callbacks that can return Deferreds
+are moved to the Twisted thread pool.
 Scrapy's scheduler `enqueue_request`, `next_request`, and
 `has_pending_requests` methods are inherently synchronous; they retain the
 selected backend's native RPC timeout contract and only cap manager retry
@@ -572,19 +571,19 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
 | [`README.md`](../../README.md) | install/extras contract, guarantees, testing entry |
 | [`runbook.md`](../05-runbooks/runbook.md) | operations: strategy tables, Redis namespaces, ack/durability matrix, metrics keys, tuning, release procedure |
 | [`backend-plugins.md`](../06-guides/developer-guides/backend-plugins.md) | 3rd-party backend author contract (Experimental) |
-| [`migration-guide.md`](../06-guides/user-guides/migration-guide.md) | persisted-state migrations: physical keys, snapshot v2/v3, wire codec, TTL contract, rollback |
+| [`migration-guide.md`](../06-guides/user-guides/migration-guide.md) | persisted-state migrations: physical keys, legacy snapshot v2/v3 key migrations and the current v7 manifest, wire codec, TTL contract, rollback |
 | `.github/CONTRIBUTING.md` / `STABILITY.md` / `CHANGELOG.md` | dev setup, semver policy, changelog |
 | [insight ledger (GitHub archive)](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/LEDGER.md) | dedup ledger of every scan finding, keyed `(file:line, root-class)` |
 
 `docs/08-archive/insight/` (~400 files) is **maintainer planning history, not public
 truth** — behavior questions go to README/runbook/migration-guide. Most
-correctness hardening came out of the "R-round" insight loop: parallel opus
-finder agents + adversarial verification (verifiers must confirm quoted
+correctness hardening came out of the correctness-hardening insight loop:
+parallel review agents + adversarial verification (verifiers must confirm quoted
 source exists) → SPEC/PLAN/TASK docs → TDD (RED→GREEN) → one atomic commit
 per finding → LEDGER row. Before proposing any change that smells like a
 finding, check the LEDGER for an existing `(file:line, root-class)` row —
 `LANDED`/`REFUTED`/`DUPLICATE` mean "don't re-litigate". The LEDGER tail (not
-memory or commit count) is the authoritative round counter.
+memory or commit count) is the authoritative progress ledger.
 
 ## Change workflow
 
