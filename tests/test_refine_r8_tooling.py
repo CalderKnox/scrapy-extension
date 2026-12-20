@@ -69,6 +69,56 @@ def test_every_workflow_declares_pr_scoped_concurrency() -> None:
     assert release_concurrency["cancel-in-progress"] is False
 
 
+def test_workflow_action_refs_are_release_tags_and_permissions_are_least_privilege() -> (
+    None
+):
+    """Remote actions use release tags, and write scopes stay on owning jobs."""
+    remote_ref = re.compile(r"^[^@\s]+@v\d+(?:\.\d+\.\d+)?$")
+    expected_job_permissions = {
+        ("ci.yml", "unit-tests"): {
+            "contents": "read",
+            "id-token": "write",
+            "attestations": "write",
+        },
+        ("ci.yml", "provenance-verify"): {
+            "contents": "read",
+            "attestations": "read",
+        },
+        ("codeql.yml", "analyze"): {
+            "security-events": "write",
+            "packages": "read",
+            "actions": "read",
+            "contents": "read",
+        },
+        ("release.yml", "build"): {
+            "contents": "read",
+            "id-token": "write",
+            "attestations": "write",
+        },
+        ("release.yml", "verify"): {
+            "contents": "read",
+            "attestations": "read",
+        },
+        ("release.yml", "release"): {
+            "contents": "write",
+            "actions": "read",
+        },
+    }
+    actual_job_permissions: dict[tuple[str, str], dict[str, str]] = {}
+    for path in sorted(_WORKFLOWS.glob("*.yml")):
+        workflow = _workflow(path.name)
+        assert workflow.get("permissions") == {"contents": "read"}, path.name
+        for job_name, job in workflow["jobs"].items():
+            assert isinstance(job, dict)
+            if "permissions" in job:
+                actual_job_permissions[(path.name, job_name)] = dict(job["permissions"])
+            for step in _steps(job):
+                uses = step.get("uses")
+                if isinstance(uses, str) and not uses.startswith("./"):
+                    assert remote_ref.fullmatch(uses), f"{path.name}: {uses}"
+    assert actual_job_permissions == expected_job_permissions
+
+
 def test_source_excludes_cover_python_bytecode_artifacts() -> None:
     """Dirty-checkout builds must exclude every bytecode suffix the guard rejects."""
     build = _pyproject()["tool"]["uv"]["build-backend"]
