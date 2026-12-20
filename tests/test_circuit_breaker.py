@@ -1575,3 +1575,41 @@ class TestBreakerStateTelemetry:
         with pytest.raises(RuntimeError):
             replacement.call(_boom)
         assert events == ["open"]
+
+
+class TestFailureExceptionValidation:
+    """``failure_exceptions`` accepts only non-empty BaseException subclasses."""
+
+    @pytest.mark.parametrize(
+        "failure_exceptions",
+        [
+            (),
+            (int,),
+            (object,),
+            (Any,),
+            ("RuntimeError",),
+            (RuntimeError(),),
+        ],
+    )
+    def test_rejects_non_exception_classes_and_empty_tuple(
+        self, failure_exceptions: object
+    ) -> None:
+        with pytest.raises(ValueError, match="tuple of exception classes"):
+            CircuitBreaker(
+                "q",
+                failure_exceptions=failure_exceptions,  # type: ignore[arg-type]
+            )
+
+    def test_accepts_exception_subclasses(self) -> None:
+        class CustomError(Exception):
+            pass
+
+        def fail() -> None:
+            raise CustomError("boom")
+
+        breaker = CircuitBreaker(
+            "q", failure_threshold=1, failure_exceptions=(CustomError, ValueError)
+        )
+        with pytest.raises(CustomError):
+            breaker.call(fail)
+        assert breaker.state is BreakerState.OPEN

@@ -48,7 +48,15 @@ from scrapy_extension.exceptions import (
     StorageError,
     sanitize_backend_error,
 )
+from scrapy_extension.exceptions._redaction import _type_mro
 from scrapy_extension.exceptions.base import _looks_sensitive_text
+
+
+def _is_exception_type(candidate: object) -> bool:
+    """Check ``candidate`` is a BaseException subclass without metaclass hooks."""
+    mro = _type_mro(candidate)
+    return mro is not None and any(item is BaseException for item in mro)
+
 
 __all__ = [
     "CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S",
@@ -269,8 +277,10 @@ class CircuitBreaker:
                 f"reset_timeout must be <= {CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S}s "
                 "(an OPEN breaker must be able to recover)"
             )
-        elif type(failure_exceptions) is not tuple or any(
-            not issubclass(type(entry), type) for entry in failure_exceptions
+        elif (
+            type(failure_exceptions) is not tuple
+            or not failure_exceptions
+            or any(not _is_exception_type(entry) for entry in failure_exceptions)
         ):
             validation_error = ValueError(
                 "failure_exceptions must be a tuple of exception classes"
