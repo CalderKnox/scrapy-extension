@@ -61,6 +61,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     SetBackend,
     StorageBackend,
+    _validate_priority,
     _validate_ttl,
 )
 from scrapy_extension.exceptions import (
@@ -612,14 +613,7 @@ def _validate_queue_push_arguments(
     """Validate queue push inputs before the queue error boundary and I/O."""
     _validate_elasticsearch_name(queue_name, "queue_name")
     del item
-    valid_priority = False
-    if type(priority) in (int, float):
-        try:
-            valid_priority = math.isfinite(float(priority))
-        except (OverflowError, ValueError):
-            valid_priority = False
-    if not valid_priority:
-        raise ValueError("priority must be a finite non-boolean number")
+    _validate_priority(priority)
 
 
 def _validate_pop_arguments(

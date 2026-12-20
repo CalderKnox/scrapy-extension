@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 import logging
 import math
 import re
@@ -37,6 +36,7 @@ from functools import wraps
 from typing import Any
 
 from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends.physical_naming import _length_prefixed_digest
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -191,19 +191,6 @@ def _parse_sqs_depth_count(value: object) -> int:
     if type(value) is str and value.isascii() and value.isdigit():
         return int(value)
     raise ValueError("SQS queue depth count is malformed")
-
-
-def _length_prefixed_digest(
-    domain: bytes, prefix: str, queue_name: str, *, digest_size: int
-) -> str:
-    """Hash a domain-separated, unambiguous UTF-8 tuple."""
-    digest = hashlib.blake2s(digest_size=digest_size)
-    digest.update(domain)
-    for part in (prefix, queue_name):
-        encoded = part.encode("utf-8", "surrogatepass")
-        digest.update(len(encoded).to_bytes(8, "big"))
-        digest.update(encoded)
-    return digest.hexdigest()
 
 
 def _v2_queue_owner(prefix: str, queue_name: str) -> str:

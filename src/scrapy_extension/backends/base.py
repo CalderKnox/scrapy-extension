@@ -17,6 +17,7 @@ __all__ = [
 ]
 
 import hashlib
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from inspect import getattr_static
@@ -87,6 +88,18 @@ def _validate_ttl(ttl: int | None) -> None:
     # protocols on caller-controlled int subclasses.
     if type(ttl) is not int or ttl <= 0:
         raise ValueError("ttl must be a positive integer or None")
+
+
+def _validate_priority(priority: object) -> None:
+    """Require an exact finite non-boolean numeric queue priority."""
+    valid = False
+    if type(priority) in (int, float):
+        try:
+            valid = math.isfinite(float(priority))
+        except (OverflowError, ValueError):
+            valid = False
+    if not valid:
+        raise ValueError("priority must be a finite non-boolean number")
 
 
 def _hash_item(item: bytes) -> str:

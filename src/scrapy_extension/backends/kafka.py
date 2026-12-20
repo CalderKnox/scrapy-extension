@@ -62,6 +62,7 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     QueueBackend,
+    _validate_priority,
 )
 from scrapy_extension.backends.physical_naming import kafka_physical_topic_name
 from scrapy_extension.exceptions import (
@@ -150,14 +151,7 @@ def _validate_push_arguments(
     """Reject invalid priorities before any Kafka client or topic I/O."""
     _validate_logical_queue_name(queue_name)
     del item
-    valid_priority = False
-    if type(priority) in (int, float):
-        try:
-            valid_priority = math.isfinite(float(priority))
-        except (OverflowError, ValueError):
-            valid_priority = False
-    if not valid_priority:
-        raise ValueError("priority must be a finite non-boolean number")
+    _validate_priority(priority)
 
 
 def _validate_pop_arguments(

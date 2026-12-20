@@ -12,7 +12,6 @@ Note: RabbitMQ does not support SetBackend or StorageBackend operations.
 from __future__ import annotations
 
 import logging
-import math
 import ssl
 import threading
 import time
@@ -50,6 +49,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     _DurablePushRequired,
     _QueuePushReceipt,
+    _validate_priority,
 )
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -133,14 +133,7 @@ def _validate_queue_push_arguments(
     """Validate queue push inputs before the push lock or driver I/O."""
     _validate_key_name(queue_name, "queue_name")
     del item
-    valid_priority = False
-    if type(priority) in (int, float):
-        try:
-            valid_priority = math.isfinite(float(priority))
-        except (OverflowError, ValueError):
-            valid_priority = False
-    if not valid_priority:
-        raise ValueError("priority must be a finite non-boolean number")
+    _validate_priority(priority)
 
 
 def _validate_pop_arguments(

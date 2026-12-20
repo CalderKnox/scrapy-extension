@@ -74,6 +74,7 @@ from scrapy_extension.backends.base import (
     SetBackend,
     StorageBackend,
     _hash_item,
+    _validate_priority,
     _validate_ttl,
 )
 from scrapy_extension.exceptions import (
@@ -242,14 +243,11 @@ def _validate_queue_push_arguments(
     """Reject priorities whose negated stored form is not a finite BSON number."""
     _validate_key_name(queue_name, "queue_name")
     del item
-    valid_priority = False
+    _validate_priority(priority)
     if type(priority) is int:
         stored_priority = -priority
-        valid_priority = _BSON_INT64_MIN <= stored_priority <= _BSON_INT64_MAX
-    elif type(priority) is float:
-        valid_priority = math.isfinite(-priority)
-    if not valid_priority:
-        raise ValueError("priority must be a finite non-boolean number")
+        if not (_BSON_INT64_MIN <= stored_priority <= _BSON_INT64_MAX):
+            raise ValueError("priority must be a finite non-boolean number")
 
 
 def _active_queue_filter(queue_name: str) -> dict[str, Any]:
