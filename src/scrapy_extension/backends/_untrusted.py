@@ -24,18 +24,25 @@ def is_mapping_like(value: object) -> bool:
     return value_type is dict or safe_issubclass(value_type, dict)
 
 
-def mapping_get(value: object, key: str, default: object) -> Any:
+def mapping_get(
+    value: object,
+    key: str,
+    default: object,
+    *,
+    malformed: object,
+) -> Any:
     """Read one key from an untrusted mapping without protocol dispatch.
 
     Only exact dicts and dict subclasses are accepted. Reading through the
     unbound ``dict.get`` descriptor bypasses subclass overrides and the generic
     ``Mapping`` protocol, so hostile SDK reply objects never run their own
-    lookup hooks.
+    lookup hooks. A missing key returns ``default``; a non-mapping value or a
+    lookup failure returns the caller's ``malformed`` sentinel.
     """
     value_type = type(value)
     if value_type is dict or safe_issubclass(value_type, dict):
         try:
             return dict.get(value, key, default)  # type: ignore[arg-type]
         except Exception:
-            return default
-    return default
+            return malformed
+    return malformed

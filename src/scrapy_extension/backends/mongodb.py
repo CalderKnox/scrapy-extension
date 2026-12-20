@@ -155,8 +155,8 @@ _MALFORMED = object()
 
 
 def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
-    """Read one untrusted mapping key, returning ``default`` when malformed."""
-    return _mapping_get_impl(value, key, default)
+    """Read one untrusted mapping key, returning ``_MALFORMED`` on bad input."""
+    return _mapping_get_impl(value, key, default, malformed=_MALFORMED)
 
 
 def _coerce_bytes_like(value: object) -> bytes | None:

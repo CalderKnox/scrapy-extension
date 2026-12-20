@@ -71,6 +71,8 @@ def _mongo_backend(mocker: Any) -> MongoDBBackend:
 def test_es_safe_issubclass_and_mapping_get_cover_exception_guards() -> None:
     assert es_module._safe_issubclass(1, dict) is False  # type: ignore[arg-type]
     assert es_module._mapping_get({}, []) is es_module._MALFORMED  # type: ignore[arg-type]
+    assert es_module._mapping_get(object(), "key", default={}) is es_module._MALFORMED
+    assert es_module._mapping_get({}, [], default=[]) is es_module._MALFORMED  # type: ignore[arg-type]
 
 
 def test_es_health_bool_covers_float_exception_guard(mocker: Any) -> None:
@@ -350,6 +352,8 @@ def test_mongodb_safe_issubclass_and_mapping_get_cover_exception_guards() -> Non
     assert mongo_module._safe_issubclass(1, dict) is False  # type: ignore[arg-type]
     assert _mapping_get({}, []) is mongo_module._MALFORMED  # type: ignore[arg-type]
     assert _mapping_get(object(), "key") is mongo_module._MALFORMED
+    assert _mapping_get(object(), "key", default=[]) is mongo_module._MALFORMED
+    assert _mapping_get({}, [], default=[]) is mongo_module._MALFORMED  # type: ignore[arg-type]
 
 
 def test_mongodb_byte_like_coercion_covers_bytearray_and_exception_paths(
