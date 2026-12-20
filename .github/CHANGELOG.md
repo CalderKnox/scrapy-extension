@@ -35,8 +35,10 @@ upgrading.
 - **Mode-scoped topology settings now fail closed.** Kafka
   `cluster_brokers` requires `mode='cluster'` and
   `confluent_bootstrap_servers` requires `mode='confluent'`; MongoDB
-  `replica_set_members` requires `mode='replica_set'` and `mongos_routers`
-  requires `mode='sharded_cluster'`; Elasticsearch `cloud_id` requires
+  `replica_set_members` and `replica_set_name` require `mode='replica_set'` and
+  `mongos_routers` requires `mode='sharded_cluster'`; RabbitMQ `ha_mode`,
+  `ha_params`, and non-default `ha_sync_mode` require
+  `mode='mirrored_queues'`; Elasticsearch `cloud_id` requires
   `mode='cloud'`. These inputs were previously accepted and silently ignored
   by the selected mode. Connection-snapshot revalidation enforces the same
   rules, so mutating a settings model after construction cannot bypass them.
@@ -506,6 +508,20 @@ upgrading.
     auth-scheme matching is linear-time so long tokens cannot backtrack
     quadratically. Public MongoDB settings validator helpers sanitize direct-call
     failures to a fixed configuration message.
+- **Diagnostics and configuration failures stay redacted and actionable.**
+  - **Diagnostic assignment forms are masked.** `_diagnostic_repr` now treats
+    sensitive assignment forms (`cookie=`, `header=`, `url=`, and related
+    credential keys) like headers and URIs, so backend client-library
+    diagnostics cannot leak their values. Bundled-scalar settings failures
+    preserve the exact package-authored `"Bundled scalar setting has an invalid
+    value."` message at the redaction boundary, and the AST safe-list contract
+    now covers `_redacted.py` internal diagnostics as well as validator modules.
+  - **Configuration object validation fails closed.** Circuit-breaker
+    `failure_exceptions` rejects empty tuples, non-class entries, and classes
+    that are not `BaseException` subclasses without invoking hostile metaclass
+    hooks. MongoDB URI authorities reject unbracketed IPv6 literals, and
+    crawler late-attribute normalization matches only the exact Scrapy sentinel
+    prefix/shape.
 - **Operator-facing error and telemetry diagnostics are static and redacted.**
   - Error and telemetry paths use static, redacted diagnostics for credential-
     shaped input, unsafe metadata, and rejected configuration. Supply-chain and
@@ -686,7 +702,16 @@ upgrading.
     release, suppressed-cleanup diagnostics, and untrusted-mapping inspection
     now live in single backend helper modules; strategy and filter defaults are
     sourced from their owning modules and duplicated validators/formatters were
-    consolidated without changing public module attributes.
+    consolidated without changing public module attributes. Priority validation
+    and length-prefixed digest helpers are also shared across backends and
+    physical naming, and untrusted mapping reads preserve a caller-supplied
+    malformed sentinel instead of collapsing it to the default value.
+  - **Wheel and sdist manifest verification is one tool.** CI and release
+    workflows now invoke `tools/verify_dist_manifests.py`, which owns the
+    forbidden-path patterns and required archive entries; action refs are
+    pinned to release tags with least-privilege permissions, and CI concurrency
+    groups distinguish pull-request refs from push/schedule runs so only pull
+    requests cancel in place.
   - **CI evidence and provenance gates share one implementation per rule.**
     Coverage and benchmark gates invoke `tools/evaluate_ci_evidence.py`, the
     attested-digest cross-check lives in `tools/verify_attested_digests.py`, and
@@ -1027,9 +1052,25 @@ upgrading.
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.
   - **Mode-scoped topology inputs are rejected before I/O.** Kafka, MongoDB,
-    and Elasticsearch settings and connection snapshots reject topology fields
-    owned by another deployment mode with static redacted diagnostics, closing
-    the Kafka/Mongo/Elasticsearch off-mode configuration gaps.
+    RabbitMQ, and Elasticsearch settings and connection snapshots reject
+    topology and HA fields owned by another deployment mode with static redacted
+    diagnostics, closing the off-mode configuration gaps including MongoDB
+    `replica_set_name` and RabbitMQ HA settings.
+  - **Async lifecycle and strategy edges are fenced.** Pipeline open outcomes
+    ignore stale generations and close-while-opening waits are deadline-bounded;
+    work-stealing stops when its deadline expires; throttle overflow fallback
+    computes a non-negative remaining wait; ring-buffer rollback restores by
+    observed length; spider-mixin queue claims re-check close state; and
+    time-wheel restore validates snapshots outside its state lock.
+  - **Backend replies parse without subclass dispatch.** DynamoDB and Memcached
+    normalize replies and binary views through exact-type checks and mapping
+    copies; health probes fail closed for unrecognized replies; Redis ping
+    requires exact `True`; DynamoDB mode and broker ack-token guards use exact
+    types; and Mongo/Elasticsearch malformed mapping reads preserve their
+    sentinel.
+  - **Dead Pulsar consumer helper removed.** The unreachable `_ensure_consumer`
+    cache path and its dedicated lock were deleted; receive pumps remain the
+    sole consumer-subscription path.
   - **RabbitMQ reconnect preserves drain control exceptions.** `connect()`
     captures the `KeyboardInterrupt`/`SystemExit` returned by
     `GenerationLeaseGate.drain()` and re-raises it after cleanup, matching the

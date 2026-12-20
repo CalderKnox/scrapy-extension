@@ -21,8 +21,9 @@
   `backend_type`, and JSON arrays for list values from the environment.
 - **Mode-scoped topology:** Kafka `cluster_brokers` /
   `confluent_bootstrap_servers`, MongoDB `replica_set_members` /
-  `mongos_routers`, and Elasticsearch `cloud_id` are rejected outside their
-  owning deployment mode instead of being silently ignored.
+  `mongos_routers` / `replica_set_name`, RabbitMQ `ha_mode` / `ha_params` /
+  non-default `ha_sync_mode`, and Elasticsearch `cloud_id` are rejected outside
+  their owning deployment mode instead of being silently ignored.
 - **Key limits:** Redis namespaces are 1–128 characters matching
   `[a-zA-Z0-9._-]+`; Elasticsearch logical names are capped at 256 UTF-8
   bytes and configured index names are 1–255 ASCII characters starting with a
@@ -233,7 +234,7 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SCRAPY_RABBITMQ_MODE` | `standalone` | `standalone`, `cluster` (requires non-empty `cluster_nodes`), or `mirrored_queues` (requires `ha_mode`, optional `cluster_nodes`); `standalone` rejects non-empty `cluster_nodes`. |
+| `SCRAPY_RABBITMQ_MODE` | `standalone` | `standalone`, `cluster` (requires non-empty `cluster_nodes`), or `mirrored_queues` (requires `ha_mode`, optional `cluster_nodes`); `standalone` rejects non-empty `cluster_nodes`, and non-`mirrored_queues` modes reject HA settings. |
 | `SCRAPY_RABBITMQ_URL` | unset | Credential-free AMQP URL shortcut; explicit host/port fields take precedence. No userinfo, query, or fragment; empty ports and trailing delimiters are rejected, and `amqps://` cannot be downgraded by `ssl_enabled=False`. |
 | `SCRAPY_RABBITMQ_HOST` | `localhost` | Server hostname. |
 | `SCRAPY_RABBITMQ_PORT` | `5672` | Server port (`1..65535`). |
@@ -241,9 +242,9 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 | `SCRAPY_RABBITMQ_PASSWORD` | required (no default) | Required password (`SecretStr`); blank rejected. |
 | `SCRAPY_RABBITMQ_VIRTUAL_HOST` | `/` | Virtual host (non-empty, no whitespace/control characters). |
 | `SCRAPY_RABBITMQ_CLUSTER_NODES` | `[]` | Cluster node host:port entries. |
-| `SCRAPY_RABBITMQ_HA_MODE` | unset | Required in `mirrored_queues` mode; conventionally `all`, `exactly`, or `nodes` (values are not policy-validated). At connect, a configured value logs a warning that HA policy is not applied via AMQP. |
-| `SCRAPY_RABBITMQ_HA_PARAMS` | unset | HA parameters (replica count or node names; not applied via AMQP). |
-| `SCRAPY_RABBITMQ_HA_SYNC_MODE` | `automatic` | Sync-mode text, conventionally `automatic` or `manual` (not applied via AMQP). |
+| `SCRAPY_RABBITMQ_HA_MODE` | unset | Rejected outside `mirrored_queues` mode and required in it; conventionally `all`, `exactly`, or `nodes` (values are not policy-validated). At connect, a configured value logs a warning that HA policy is not applied via AMQP. |
+| `SCRAPY_RABBITMQ_HA_PARAMS` | unset | HA parameters (replica count or node names; not applied via AMQP); rejected outside `mirrored_queues` mode. |
+| `SCRAPY_RABBITMQ_HA_SYNC_MODE` | `automatic` | Sync-mode text, conventionally `automatic` or `manual` (not applied via AMQP); non-default values are rejected outside `mirrored_queues` mode. |
 | `SCRAPY_RABBITMQ_SSL_ENABLED` | `false` | Enable TLS. |
 | `SCRAPY_RABBITMQ_SSL_CAFILE` | unset | CA bundle path; blank rejected. |
 | `SCRAPY_RABBITMQ_SSL_CERTFILE` | unset | Client certificate path; blank rejected (must pair with key). |
