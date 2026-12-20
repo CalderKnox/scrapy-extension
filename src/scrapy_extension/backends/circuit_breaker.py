@@ -48,14 +48,19 @@ from scrapy_extension.exceptions import (
     StorageError,
     sanitize_backend_error,
 )
-from scrapy_extension.exceptions._redaction import _type_mro
 from scrapy_extension.exceptions.base import _looks_sensitive_text
+
+
+_TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
 
 
 def _is_exception_type(candidate: object) -> bool:
     """Check ``candidate`` is a BaseException subclass without metaclass hooks."""
-    mro = _type_mro(candidate)
-    return mro is not None and any(item is BaseException for item in mro)
+    try:
+        mro = _TYPE_MRO_DESCRIPTOR.__get__(candidate, type)
+    except BaseException:
+        return False
+    return type(mro) is tuple and any(item is BaseException for item in mro)
 
 
 __all__ = [
