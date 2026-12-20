@@ -284,7 +284,7 @@ def test_model_validate_redacts_rejected_scalar_without_mutating_input() -> None
 
     error = exc_info.value
     assert supplied == original
-    assert str(error) == "Settings contain an invalid configuration value."
+    assert str(error) == "Bundled scalar setting has an invalid value."
     assert error.setting_name == "retries"
     assert error.setting_value is None
     assert error.__cause__ is None

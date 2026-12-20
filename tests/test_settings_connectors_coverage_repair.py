@@ -203,7 +203,7 @@ def test_settings_model_validate_and_safelist_drop_recursive_private_diagnostics
 
     with pytest.raises(ConfigurationError) as safe_error:
         KafkaSettings.model_validate({"retries": marker}, strict=True)
-    assert str(safe_error.value) == "Settings contain an invalid configuration value."
+    assert str(safe_error.value) == "Bundled scalar setting has an invalid value."
     assert safe_error.value.setting_name == "retries"
 
     with pytest.raises(ConfigurationError) as safe_error:

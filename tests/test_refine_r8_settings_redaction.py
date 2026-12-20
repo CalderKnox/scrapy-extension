@@ -129,7 +129,7 @@ def test_non_base_bundled_scalar_contract_stays_configuration_error(
     assert type(error) is ConfigurationError
     assert error.setting_name == field_name
     assert error.setting_value is None
-    assert str(error) == "Settings contain an invalid configuration value."
+    assert str(error) == "Bundled scalar setting has an invalid value."
     assert error.__cause__ is None
     assert error.__context__ is None
     _assert_no_marker(error, marker)
@@ -194,7 +194,7 @@ def test_from_attributes_enforces_programmatic_scalar_grammar(
         assert type(error) is ConfigurationError
         assert error.setting_name == field_name
         assert error.setting_value is None
-        assert str(error) == "Settings contain an invalid configuration value."
+        assert str(error) == "Bundled scalar setting has an invalid value."
     assert error.__cause__ is None
     assert error.__context__ is None
     _assert_no_marker(error, marker)

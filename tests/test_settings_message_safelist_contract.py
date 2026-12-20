@@ -78,9 +78,10 @@ def _static_configuration_error_messages() -> set[str]:
     """Every statically resolvable ``ConfigurationError`` message raised in settings/."""
     messages: set[str] = set()
     for source in sorted(_SETTINGS_DIR.rglob("*.py")):
-        # _redacted.py raises are the sanitizer internals (the generic fallbacks), not
-        # validator messages — exclude them from the contract.
-        if source.name in {"__init__.py", "_redacted.py"}:
+        # The package __init__ only re-exports; every other settings module
+        # (including _redacted.py's bundled-scalar and boundary diagnostics)
+        # must only raise static texts registered as safe.
+        if source.name == "__init__.py":
             continue
         tree = ast.parse(source.read_text(), filename=str(source))
         for node in ast.walk(tree):
@@ -260,3 +261,11 @@ def test_indexed_address_pattern_matching_is_fail_closed() -> None:
         "Redis setting 'sentinels' contains an invalid address at index 0x0."
     )
     assert not _settings_message_is_safe(None)
+
+
+def test_bundled_scalar_configuration_message_survives_sanitization() -> None:
+    with pytest.raises(ConfigurationError) as exc_info:
+        KafkaSettings.model_validate({"retries": "8"}, strict=True)
+
+    assert str(exc_info.value) == "Bundled scalar setting has an invalid value."
+    assert exc_info.value.setting_name == "retries"
