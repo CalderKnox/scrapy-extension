@@ -711,38 +711,6 @@ def test_pulsar_reentrant_nack_while_settling_skips_discard() -> None:
     consumer.negative_acknowledge.assert_called_once_with(token.message_id)
 
 
-def test_pulsar_ensure_consumer_rejects_none_subscription() -> None:
-    backend = PulsarBackend(PulsarSettings())
-    client = MagicMock(name="pulsar-client")
-    client.subscribe.return_value = None
-    backend._client = client
-    try:
-        with pytest.raises(QueueError) as exc_info:
-            backend._ensure_consumer("scrapy-jobs")
-    finally:
-        backend._client = None
-
-    assert exc_info.value.operation == "pop"
-    assert str(exc_info.value) == (
-        "Failed to subscribe to Pulsar topic: client returned None"
-    )
-
-
-def test_pulsar_ensure_consumer_publishes_successful_subscription() -> None:
-    backend = PulsarBackend(PulsarSettings())
-    client = MagicMock(name="pulsar-client")
-    consumer = MagicMock(name="pulsar-consumer")
-    client.subscribe.return_value = consumer
-    backend._client = client
-    try:
-        assert backend._ensure_consumer("scrapy-jobs") is consumer
-        assert backend._consumers["scrapy-jobs"] is consumer
-        assert backend._consumer is consumer
-        assert backend._subscribed_topic == "scrapy-jobs"
-    finally:
-        backend._client = None
-
-
 # ---------------------------------------------------------------------------
 # SQS queue helper guards and clear-before-send lifecycle barrier
 # ---------------------------------------------------------------------------

@@ -548,7 +548,6 @@ class PulsarBackend(Backend, QueueBackend):
         self._lifecycle_lock = Lock()
         self._lifecycle_generation = 0
         self._producer_creation_lock = Lock()
-        self._consumer_creation_lock = Lock()
         self._receive_pump_creation_lock = Lock()
         self._receive_pumps: dict[str, _PulsarReceivePump] = {}
         # A failed consumer may still hold an Exclusive/Failover subscription while
@@ -2585,83 +2584,6 @@ class PulsarBackend(Backend, QueueBackend):
         _validate_key_name(queue_name, "queue_name")
         msg = "clear_queue is not supported without the Pulsar admin API"
         raise QueueError(msg, queue_name=queue_name, operation="clear_queue")
-
-    def _ensure_consumer(self, topic: str) -> Any:
-        """Create or reuse the cached consumer for ``topic``.
-
-        Args:
-            topic: The Pulsar topic to subscribe to.
-        """
-        with self._consumer_creation_lock:
-            with self._lifecycle_lock:
-                consumer = self._consumers.get(topic)
-                if consumer is not None:
-                    self._consumer = consumer
-                    self._subscribed_topic = topic
-                    return consumer
-                client = self._client
-                generation = self._lifecycle_generation
-                snapshot = self._connection_snapshot
-            if client is None:
-                raise QueueError(
-                    f"Cannot subscribe to Pulsar topic {topic}: backend is disconnected",
-                    queue_name=topic,
-                    operation="pop",
-                )
-            if snapshot is None:
-                # Compatibility for tests/third-party instrumentation that injects a
-                # private client directly; normal connected generations always publish
-                # their validated snapshot atomically with the client.
-                snapshot = self._capture_connection_snapshot()
-            try:
-                consumer = client.subscribe(
-                    topic,
-                    snapshot.subscription_name,
-                    consumer_type=_consumer_type(snapshot.consumer_type),
-                    initial_position=_initial_position(snapshot.initial_position),
-                    negative_ack_redelivery_delay_ms=(
-                        snapshot.negative_ack_redelivery_delay_ms
-                    ),
-                )
-            except Exception as e:
-                raise QueueError(
-                    f"Failed to subscribe to Pulsar topic {topic}: {e}",
-                    queue_name=topic,
-                    operation="pop",
-                ) from e
-            if consumer is None:
-                raise QueueError(
-                    "Failed to subscribe to Pulsar topic: client returned None",
-                    queue_name=topic,
-                    operation="pop",
-                )
-            published = False
-            try:
-                with self._lifecycle_lock:
-                    if (
-                        self._client is client
-                        and self._lifecycle_generation == generation
-                    ):
-                        self._consumers[topic] = consumer
-                        self._consumer = consumer
-                        self._subscribed_topic = topic
-                        # See ``_producer_for``: a context-manager failure after this
-                        # point must leave the active generation's handle untouched.
-                        published = True
-                        return consumer
-            except BaseException:
-                if not published:
-                    self._close_aborted_handle(consumer)
-                raise
-            # The stale candidate is not the public operation's primary result;
-            # suppress all cleanup failures, including BaseException, before
-            # publishing the stable connection-change QueueError.
-            self._close_aborted_handle(consumer)
-            raise QueueError(
-                f"Failed to subscribe to Pulsar topic {topic}: connection changed",
-                queue_name=topic,
-                operation="pop",
-            )
 
 
 def _message_bytes(msg: Any) -> bytes:

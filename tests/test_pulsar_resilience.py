@@ -12,7 +12,6 @@ lines + 6 partial branches). 8 tests pin the documented contracts:
   (line 570->576 false branch): best-effort, message re-delivers on
   timeout/restart.
 - _nack_token driver errors surface as QueueError and retain retry state.
-- _ensure_consumer subscribe failure (lines 648-649).
 - _message_bytes non-bytes payload fallbacks (lines 673, 679): a producer
   whose data()/value() returns a non-bytes payload is str-encoded rather
   than crashing the pop path.
@@ -232,23 +231,6 @@ def test_nack_failure_restores_token_for_one_retry() -> None:
 
     assert backend._consumer.negative_acknowledge.call_count == 2
     assert token not in backend._in_flight
-
-
-# ---------------------------------------------------------------------------
-# _ensure_consumer subscribe failure (lines 648-649)
-# ---------------------------------------------------------------------------
-
-
-def test_ensure_consumer_raises_when_subscribe_fails(mocker) -> None:
-    """Lines 648-649: ``client.subscribe`` raising surfaces as a QueueError
-    (operation='pop') so the scheduler's pop path sees a clean error rather
-    than the raw client-lib exception."""
-    backend = _backend()
-    backend._client = mocker.MagicMock()
-    backend._client.subscribe.side_effect = RuntimeError("subscribe boom")
-    with pytest.raises(QueueError) as exc:
-        backend._ensure_consumer("persistent://public/default/q")
-    assert exc.value.operation == "pop"
 
 
 # ---------------------------------------------------------------------------

@@ -1151,10 +1151,10 @@ class TestPulsarAckNack:
     def test_nack_docstring_states_actual_redelivery_condition(self) -> None:
         """R139-F6: nack docs must not promise unacked-timeout redelivery.
 
-        ``_ensure_consumer`` never passes an unacked-message timeout at
-        subscribe time, so an abandoned ack is redelivered only when the
-        consumer restarts or disconnects (the stale-token consumer
-        replacement included) — not on a timer.
+        Subscribe-time consumer creation never passes an unacked-message
+        timeout, so an abandoned ack is redelivered only when the consumer
+        restarts or disconnects (the stale-token consumer replacement
+        included) — not on a timer.
         """
         doc = PulsarBackend.nack.__doc__ or ""
         assert "unacked-timeout" not in doc
