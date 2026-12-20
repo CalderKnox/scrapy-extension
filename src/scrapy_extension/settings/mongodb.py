@@ -645,6 +645,8 @@ def _validate_mongodb_uri_authority(scheme: str, authority: str) -> None:
         if not endpoints:
             _invalid_mongodb_uri_authority()
         for endpoint in endpoints:
+            if endpoint.count(":") > 1 and not endpoint.startswith("["):
+                _invalid_mongodb_uri_authority()
             valid_endpoint = True
             try:
                 _parse_mongodb_seed_endpoint(endpoint, "uri")

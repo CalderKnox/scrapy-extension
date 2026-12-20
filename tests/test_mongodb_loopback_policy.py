@@ -19,6 +19,10 @@ _REJECTED_DIRECT_URIS = (
     ("mongodb://[127.0.0.1]:27017", "uri"),
     ("mongodb://[::1%25lo0]:27017", "uri"),
     ("mongodb://%2Ftmp%2Fmongodb-27017.sock", "uri"),
+    ("mongodb://::1", "uri"),
+    ("mongodb://2001:db8::1", "uri"),
+    ("mongodb://2001:db8::1:27017", "uri"),
+    ("mongodb://localhost,2001:db8::1", "uri"),
 )
 _VALID_DIRECT_LOOPBACK_URIS = (
     "mongodb://localhost:27017",
