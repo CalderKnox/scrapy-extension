@@ -9,9 +9,10 @@ physical queues. Kafka and RocketMQ are rejected because their bundled clients
 cannot preserve requested-topic isolation while scanning multiple buckets.
 
 Higher caller priority → lower level index → popped first (matches Scrapy's
-contract). Scrapy accepts arbitrary signed integer priorities and defaults to
-zero, so zero maps to the middle bucket; positive/negative values move toward
-the high/low end and saturate at the configured bounds.
+contract). Scrapy typically supplies signed integer priorities and defaults to
+zero, so zero maps to the middle bucket; positive/negative finite values move
+toward the high/low end and saturate at the configured bounds. Integers too
+large to convert to a finite float are rejected with ``ValueError``.
 
 ``pop`` scans ``p0, p1, …, p(N-1)`` non-blocking and returns the first non-empty
 level's item. If all levels are empty AND ``timeout > 0``, one blocking pop on
@@ -117,10 +118,11 @@ class PriorityQueueStrategy(QueueStrategy):
         """Map a caller priority to a level index in ``[0, levels-1]``.
 
         Higher priority → lower level index (popped first). Scrapy priorities are
-        signed integers with zero as the default. The finite bucket count preserves
-        that ordering monotonically and saturates values outside its representable
-        range. Direct API callers may supply finite fractional values; those are
-        rounded to the nearest bucket boundary.
+        usually signed integers with zero as the default. The finite bucket count
+        preserves that ordering monotonically and saturates finite values outside
+        its representable range; integers that overflow float conversion are
+        rejected. Direct API callers may supply finite fractional values; those
+        are rounded to the nearest bucket boundary.
 
         Args:
             priority: Caller priority (higher = more urgent).

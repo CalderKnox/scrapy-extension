@@ -263,8 +263,9 @@ class BackendQueue:
                 to and cannot exceed the universal backend-safe cap of 256 KiB;
                 it also must not exceed ``snapshot_max_bytes``.
             reactor_io_timeout: Caller-visible wait budget for reactor-safe
-                replacement acknowledgements. Synchronous queue operations remain
-                synchronous when no reactor is running.
+                replacement acknowledgements and bounded close drains.
+                Synchronous queue operations remain synchronous when no reactor
+                is running.
         """
         self.connection_manager = connection_manager
         self.queue_name = queue_name

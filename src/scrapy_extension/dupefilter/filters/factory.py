@@ -16,11 +16,20 @@ from typing import TYPE_CHECKING, Any, cast
 
 from scrapy_extension.dupefilter.filters.base import (
     MembershipFilter,
+    _format_int_value,
     _safe_class_name,
     _safe_type_name,
 )
-from scrapy_extension.dupefilter.filters.bloom_filter import BloomMembershipFilter
-from scrapy_extension.dupefilter.filters.cuckoo_filter import CuckooMembershipFilter
+from scrapy_extension.dupefilter.filters.bloom_filter import (
+    DEFAULT_BLOOM_CAPACITY,
+    DEFAULT_BLOOM_ERROR_RATE,
+    BloomMembershipFilter,
+)
+from scrapy_extension.dupefilter.filters.cuckoo_filter import (
+    DEFAULT_CUCKOO_CAPACITY,
+    DEFAULT_CUCKOO_ERROR_RATE,
+    CuckooMembershipFilter,
+)
 from scrapy_extension.dupefilter.filters.memory_filter import (
     DEFAULT_MEMORY_MAXSIZE,
     MemoryMembershipFilter,
@@ -51,8 +60,7 @@ def _safe_strategy_value_repr(value: object) -> str:
             return "<redacted>"
         return repr(text)
     if value_type is int:
-        number = cast(int, value)
-        return str(number) if number.bit_length() <= 128 else "<large integer>"
+        return _format_int_value(cast(int, value))
     if value_type is bool or value_type is float or value_type is type(None):
         return repr(value)
     return "<redacted>"
@@ -158,10 +166,10 @@ def build_membership_filter(
     *,
     key: str = "dupefilter",
     memory_maxsize: int | None = DEFAULT_MEMORY_MAXSIZE,
-    bloom_capacity: int = 1_000_000,
-    bloom_error_rate: float = 0.001,
-    cuckoo_capacity: int = 1_000_000,
-    cuckoo_error_rate: float = 0.001,
+    bloom_capacity: int = DEFAULT_BLOOM_CAPACITY,
+    bloom_error_rate: float = DEFAULT_BLOOM_ERROR_RATE,
+    cuckoo_capacity: int = DEFAULT_CUCKOO_CAPACITY,
+    cuckoo_error_rate: float = DEFAULT_CUCKOO_ERROR_RATE,
     strict: bool = False,
 ) -> MembershipFilter:
     """Build the membership filter for ``strategy``.

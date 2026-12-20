@@ -23,6 +23,14 @@ from twisted.internet.defer import Deferred
 from scrapy_extension.backends.circuit_breaker import CircuitBreakerOpenError
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.dupefilter.filters.base import FilterFull, MembershipFilter
+from scrapy_extension.dupefilter.filters.bloom_filter import (
+    DEFAULT_BLOOM_CAPACITY,
+    DEFAULT_BLOOM_ERROR_RATE,
+)
+from scrapy_extension.dupefilter.filters.cuckoo_filter import (
+    DEFAULT_CUCKOO_CAPACITY,
+    DEFAULT_CUCKOO_ERROR_RATE,
+)
 from scrapy_extension.dupefilter.filters.memory_filter import (
     DEFAULT_MEMORY_MAXSIZE,
     MemoryMembershipFilter,
@@ -1500,12 +1508,12 @@ class BackendDupeFilter:
                     minimum=1,
                 )
             bloom_capacity = parse_int_setting(
-                settings.get("SCRAPY_DEDUP_BLOOM_CAPACITY", 1_000_000),
+                settings.get("SCRAPY_DEDUP_BLOOM_CAPACITY", DEFAULT_BLOOM_CAPACITY),
                 "SCRAPY_DEDUP_BLOOM_CAPACITY",
                 minimum=1,
             )
             bloom_error_rate = parse_float_setting(
-                settings.get("SCRAPY_DEDUP_BLOOM_ERROR_RATE", 0.001),
+                settings.get("SCRAPY_DEDUP_BLOOM_ERROR_RATE", DEFAULT_BLOOM_ERROR_RATE),
                 "SCRAPY_DEDUP_BLOOM_ERROR_RATE",
                 minimum=0.0,
                 maximum=1.0,
@@ -1513,12 +1521,14 @@ class BackendDupeFilter:
                 maximum_exclusive=True,
             )
             cuckoo_capacity = parse_int_setting(
-                settings.get("SCRAPY_DEDUP_CUCKOO_CAPACITY", 1_000_000),
+                settings.get("SCRAPY_DEDUP_CUCKOO_CAPACITY", DEFAULT_CUCKOO_CAPACITY),
                 "SCRAPY_DEDUP_CUCKOO_CAPACITY",
                 minimum=1,
             )
             cuckoo_error_rate = parse_float_setting(
-                settings.get("SCRAPY_DEDUP_CUCKOO_ERROR_RATE", 0.001),
+                settings.get(
+                    "SCRAPY_DEDUP_CUCKOO_ERROR_RATE", DEFAULT_CUCKOO_ERROR_RATE
+                ),
                 "SCRAPY_DEDUP_CUCKOO_ERROR_RATE",
                 minimum=0.0,
                 maximum=1.0,

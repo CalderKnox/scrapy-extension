@@ -9,7 +9,11 @@ fingerprints. State is per-process, not shared across workers.
 
 from __future__ import annotations
 
-__all__ = ["CuckooMembershipFilter"]
+__all__ = [
+    "DEFAULT_CUCKOO_CAPACITY",
+    "DEFAULT_CUCKOO_ERROR_RATE",
+    "CuckooMembershipFilter",
+]
 
 import hashlib
 import math
@@ -37,6 +41,12 @@ _BUCKET_OVERHEAD_BYTES = 8 + 88
 _FINGERPRINT_OVERHEAD_BYTES = 33
 _TARGET_LOAD_NUMERATOR = 17
 _TARGET_LOAD_DENOMINATOR = 20
+
+
+#: Default expected item capacity used by the dedup factory/settings paths.
+DEFAULT_CUCKOO_CAPACITY: int = 1_000_000
+#: Default target false-positive rate used by the dedup factory/settings paths.
+DEFAULT_CUCKOO_ERROR_RATE: float = 0.001
 
 
 class _CuckooFingerprintSizeError(ValueError):

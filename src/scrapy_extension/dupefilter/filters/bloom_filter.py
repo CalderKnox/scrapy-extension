@@ -17,7 +17,11 @@ process.
 
 from __future__ import annotations
 
-__all__ = ["BloomMembershipFilter"]
+__all__ = [
+    "DEFAULT_BLOOM_CAPACITY",
+    "DEFAULT_BLOOM_ERROR_RATE",
+    "BloomMembershipFilter",
+]
 
 import hashlib
 import math
@@ -36,6 +40,12 @@ _HASH_RANGE = 1 << 256
 # A process can host multiple spiders/filters. Keep a single Bloom vector at or
 # below 128 MiB so configuration mistakes cannot consume all typical worker RAM.
 _MAX_FILTER_BYTES = 128 * 1024 * 1024
+
+
+#: Default expected item capacity used by the dedup factory/settings paths.
+DEFAULT_BLOOM_CAPACITY: int = 1_000_000
+#: Default target false-positive rate used by the dedup factory/settings paths.
+DEFAULT_BLOOM_ERROR_RATE: float = 0.001
 
 
 class _BloomFilterAllocationError(ValueError):
