@@ -158,6 +158,7 @@ def test_memcached_publish_interrupt_after_ownership_preserves_live_generation(
 
 def _mongo_generation(mocker: Any, label: str) -> tuple[Any, Any, Any, Any, Any]:
     client = mocker.MagicMock(name=f"{label}-client")
+    client.admin.command.return_value = {"ok": 1}
     database = mocker.MagicMock(name=f"{label}-database")
     queue_collection = mocker.MagicMock(name=f"{label}-queue-collection")
     set_collection = mocker.MagicMock(name=f"{label}-set-collection")

@@ -45,6 +45,7 @@ def _mongo_snapshot() -> Any:
 
 def _mongo_generation(mocker: Any) -> tuple[_MongoDBGeneration, Any]:
     client = mocker.MagicMock(name="mongodb-client")
+    client.admin.command.return_value = {"ok": 1}
     generation = _MongoDBGeneration(
         client,
         mocker.MagicMock(name="mongodb-database"),
