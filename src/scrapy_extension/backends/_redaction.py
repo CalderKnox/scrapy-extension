@@ -25,6 +25,7 @@ from scrapy_extension.exceptions.base import (
     _AWS_ACCESS_KEY_ID,
     _JWT_TOKEN,
     _SCHEMELESS_USERINFO,
+    _SENSITIVE_ASSIGNMENT,
     TRANSPORT_DIAGNOSTIC_FRAGMENTS,
     _fold_prefilter_text,
 )
@@ -88,6 +89,7 @@ def _diagnostic_repr(value: Any) -> str:
         return "<redacted>"
     if (
         _SENSITIVE_HEADER.search(value)
+        or _SENSITIVE_ASSIGNMENT.search(value)
         or _AUTH_SCHEME.match(value)
         or _AUTH_SCHEME_CREDENTIAL.search(value)
         or _AUTH_SCHEME_SENSITIVE_TOKEN.search(value)

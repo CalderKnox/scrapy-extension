@@ -177,6 +177,20 @@ def test_diagnostic_repr_handles_untrusted_and_plain_values() -> None:
     assert _diagnostic_repr("//[") == "<redacted>"
 
 
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "cookie=session-value",
+        "header=opaque-value",
+        "url=opaque-value",
+        "x-api-key=opaque-value",
+        "trusted_cookie: opaque-value",
+    ],
+)
+def test_diagnostic_repr_redacts_sensitive_assignment_forms(assignment: str) -> None:
+    assert _diagnostic_repr(assignment) == "<redacted>"
+
+
 def test_diagnostic_repr_has_a_fixed_point_for_its_mask_and_sentinel() -> None:
     assert _diagnostic_repr(_diagnostic_repr("https://sqs.example/queue")) == (
         "<redacted>"
