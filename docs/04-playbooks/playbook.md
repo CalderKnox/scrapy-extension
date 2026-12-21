@@ -5,20 +5,16 @@
 - **Last reviewed:** 2026-12-20
 - **Related:** [runbook](../05-runbooks/runbook.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), [migration guide](../06-guides/user-guides/migration-guide.md)
 
-Operational handbook for engineers working on `scrapy-extension`. This is the
-"how we work here" companion to the user-facing references: behavior contracts
-live in [`README.md`](../../README.md) and [`runbook.md`](../05-runbooks/runbook.md), the plugin
-contract in [`backend-plugins.md`](../06-guides/developer-guides/backend-plugins.md), persisted-state
-semantics in [`migration-guide.md`](../06-guides/user-guides/migration-guide.md). When this document and
-the code disagree, the code wins — then fix this document.
-
-File:line citations are point-in-time and may drift; verify against the code.
+**Decide who owns the work before changing a component.** Trace a request
+from admission to broker settlement, then trace the item to storage. A
+successful download can settle a delivery before any item is durable. Test
+those two outcomes separately, including what happens on timeout and close.
 
 ## Decision at a glance
 
-**What to do first:** find your task in the table, start with its linked
-section, and treat the detailed section as the contract. If the code disagrees
-with this playbook, the code wins — then fix the playbook.
+Use the [backend contract](../03-api/backend-interfaces.md) to check capability
+assumptions and the [migration guide](../06-guides/user-guides/migration-guide.md)
+to identify persisted state that must survive a rollout.
 
 | If you need to... | Start with | Then read |
 |---|---|---|
@@ -461,18 +457,17 @@ hook/stat inventory is the `Monitor` / `ScrapyStatsMonitor` class docstring in
 
 ### Release
 
-The project is pre-release (`0.1.0`, `[Unreleased]` changelog only). The
-canonical procedure (from `runbook.md`): `uv version <bump>` → `uv lock` (+ `--check`)
-→ gates → `uv build --clear` → SHA256SUMS → tag → push the tag. Pushing a `v*`
-tag runs `.github/workflows/release.yml`, which rebuilds the tagged archive
-twice, runs the same wheel/sdist manifest guard as CI before attestation,
-attests the wheel, sdist, and SHA256SUMS, verifies those attestations,
-requires a completed successful `push`-event CI run for the tagged commit (a PR
-or merge-ref run is not release evidence) with no completed non-successful run,
-and only then creates the GitHub Release that carries them. Nothing is
-published to a package index. Never rebuild artifacts after inspection. Pre-1.0
-breaks need a minor bump + changelog entry + migration guidance
-(`.github/STABILITY.md`).
+**Do not tag until push CI succeeds for the exact commit.** A green PR or
+merge-ref run does not qualify. For a pre-1.0 breaking change, prepare a
+minor bump, changelog entry and migration instructions per the
+[stability policy](../../.github/STABILITY.md).
+
+1. Check the lock, tests and [artifact contents](../../.github/CONTRIBUTING.md#build).
+2. Follow the [release procedure](../05-runbooks/runbook.md#cutting-a-release).
+   The tag workflow builds twice, compares hashes, checks manifests and verifies
+   provenance before creating the GitHub Release. It does not publish to a package index.
+3. [Verify the downloaded assets](../05-runbooks/runbook.md#verify-an-artifacts-provenance)
+   and test those exact files, not a local rebuild.
 
 ## Testing playbook
 

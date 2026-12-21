@@ -2,20 +2,19 @@
 
 ## Summary
 
-Thanks for contributing to `scrapy-extension`! This guide covers development
-setup, running the tests (unit + integration), lint/coverage/build, and the CI
-wiring. It is written for anyone changing the package, tests, tooling, or
-documentation.
+**Start with a test that shows the behavior you want to change.** Run it in
+the [locked environment](#development-setup), then choose the checks that
+exercise the same boundary as the change.
 
-- **What it promises:** reproducible development setup with uv, mock-based unit
-  tests that need no live services, skip-by-default integration suites with an
-  explicit opt-in, local quality/coverage/build commands, and an explanation of
-  the CI wiring.
-- **What to do first:** create the locked environment with
-  `uv sync --locked --group test`, then run `uv run pytest` for the default
-  unit suite. For live backend verification, set `SCRAPY_TEST_INTEGRATION=1`
-  plus the relevant backend variable and follow the
-  [integration instructions](#integration-tests-require-live-backends).
+| Change | What to demonstrate | Where to start |
+|---|---|---|
+| Runtime logic | The regression fails before the fix and passes afterward without a live service. | [Unit tests](#unit-tests-default--no-live-services-required) |
+| Broker behavior | The selected backend actually ran the scenario. A skipped test is not evidence. | [Integration tests](#integration-tests-require-live-backends) |
+| Packaging or dependencies | The lock resolves and both artifacts pass the same manifest check as CI. | [Build](#build) |
+| Public behavior | The example, migration steps and release notes agree with the tested contract. | [Current documentation](#current-project-documentation) |
+
+Before submitting, run [quality gates](#quality-gates) and check the
+[CI lifecycle](#ci-lifecycle) for the commit you intend to ship.
 
 ## Development setup
 
@@ -164,9 +163,21 @@ promote a ratio just below a floor.
 
 ### Build
 
+Use a fresh output directory so an older wheel cannot mask a missing build.
+
 ```bash
-uv build                 # sdist + wheel → dist/
+uv lock --check
+out=$(mktemp -d)
+uv build --out-dir "$out"
+uv run --no-sync python tools/verify_dist_manifests.py "$out"
 ```
+
+The verifier expects one wheel and one source archive for the same version.
+Keep runtime code and matching distribution metadata in the wheel. Keep the
+sources, test setup, verifier and all evidence files named by the audit policy
+in the source archive. If you change the packaging rules, run
+`uv run pytest tests/test_packaging_contract.py tests/test_verify_dist_manifests.py`
+and follow the [release checks](../docs/05-runbooks/runbook.md#cutting-a-release).
 
 ## Continuous integration
 

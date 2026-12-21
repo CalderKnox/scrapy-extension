@@ -6,19 +6,16 @@
 - **Severity or scope:** production deployments of any bundled backend
 - **Related:** [playbook](../04-playbooks/playbook.md), [migration guide](../06-guides/user-guides/migration-guide.md), [configuration reference](../07-reference/configuration.md)
 
-Common operational tasks for `scrapy-extension` deployments. Each recipe
-assumes the Scrapy settings wiring is already in place (see
-[`README.md`](../../README.md) → *Quick Start*).
-
-Before upgrading a persistent deployment, read the
-[migration guide](../06-guides/user-guides/migration-guide.md). It covers Redis physical-key changes,
-strategy snapshot ownership, and queued-request wire compatibility.
+**Protect queued work before restoring throughput.** Preserve the broker's
+view of deliveries and reconcile ambiguous writes before retrying. A timeout
+does not prove that a write failed, and a downloader ACK does not prove that
+storage succeeded.
 
 ## Decision at a glance
 
-**What to do first:** pick the situation in the left column, then follow the
-quickstart or the linked procedure. In every case, preserve evidence and
-reconcile ambiguous broker outcomes before retrying mutations.
+For an active incident, start with triage. For a planned change to a persistent
+deployment, check [migration requirements](../06-guides/user-guides/migration-guide.md)
+before replacing any worker.
 
 | Situation | Start here | Supporting procedures |
 |---|---|---|
@@ -1302,7 +1299,9 @@ backend passes that hostname to Pika for SNI and matching. `CERT_NONE`,
 
 ## Cutting a release
 
-High-level release flow (this section is the canonical release procedure):
+**Tag only a commit that passed push CI on `main`.** Check the builds locally
+before tagging. After publication, verify and install the downloaded assets,
+not the files from your workstation.
 
 1. **Bump version:** `uv version <bump>` (or edit `pyproject.toml`
    `[project] version`).
@@ -1319,11 +1318,14 @@ High-level release flow (this section is the canonical release procedure):
    CI gate and `tools/evaluate_ci_evidence.py` compare coverage by integer
    cross-multiplication (`covered * 100 >= total * floor`), so binary
    floating-point rounding cannot promote a just-below ratio to the floor. Run
-   the gate before `uv build --clear`. In the release shell, select exactly one
-   wheel and sdist and record their hashes; retain these variables through
-   publication:
+   the gate before `uv build --clear`. Use a clean release checkout: the build
+   clears `dist/`. Stop if the manifests disagree, even when the build succeeds.
 
    ```bash
+   set -euo pipefail
+   uv run --no-sync python tools/evaluate_ci_evidence.py --coverage coverage.json
+   uv build --clear
+   uv run --no-sync python tools/verify_dist_manifests.py dist
    shopt -s nullglob
    wheels=(dist/*.whl); sdists=(dist/*.tar.gz)
    test "${#wheels[@]}" -eq 1 && test "${#sdists[@]}" -eq 1
@@ -1339,8 +1341,10 @@ High-level release flow (this section is the canonical release procedure):
    `X.Y.Z`. The wheel must contain only the runtime package (including
    `py.typed`) and distribution metadata/license; the sdist must additionally
    contain the root README/license, public docs, examples, tests, root
-   `conftest.py`, `uv.lock`, `tools/`, the `.github` audit-waiver policy and
-   fixture, and workflow files. Confirm agent/tooling state (`.claude*`,
+   `conftest.py`, `uv.lock`, `tools/`, the `.github` audit-waiver policy,
+   every evidence fixture it names, and workflow files. If verification fails,
+   check the version in both filenames, the wheel's `.dist-info` directory and
+   the sdist's single root before changing packaging rules. Confirm local state (`.claude*`,
    `.codegraph`, `.cursor`, `.omc`, `.sisyphus`, `.swarm`, `.mcp.json`,
    `*.rvf*`), nested virtual environments (`.venv*`, `venv`), local databases,
    coverage/benchmark/cache output
