@@ -1,14 +1,9 @@
 # Scrapy Extension
 
-Run one Scrapy crawl across multiple workers. Share a request queue and a
-record of seen requests, then store scraped items in the same backend or a
-separate one.
-
-**The defaults provide crash-safe, at-least-once scheduler admission.** With
-`passthrough` and `set`, the bundled scheduler records a request as seen only
-after the queue accepts it durably. Two workers can still enqueue the same new
-request. This guarantee does not cover item storage. Some optional strategies
-keep state in one worker only.
+Run one Scrapy crawl across multiple workers. **Start with Redis for the
+request queue, duplicate filter and item store.** Keep the default strategies
+unless you need different scheduling or storage behavior. You can move each
+role to a separate backend without changing your spider.
 
 [![CI](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/security/code-scanning)
@@ -18,54 +13,50 @@ keep state in one worker only.
 
 ## Contract at a glance
 
-Three independent contracts govern a deployment: scheduler admission is safe
-by default, opt-in strategies trade cross-worker state for local scheduling,
-and item durability follows the storage strategy you choose. It does not
-promise a cross-worker single winner for a brand-new fingerprint, item-pipeline
-at-least-once delivery, or cross-worker state for opt-in per-process
-strategies.
+**The defaults provide crash-safe, at-least-once scheduler admission, not
+end-to-end item delivery.** With `passthrough` and `set`, the bundled scheduler
+marks a request as seen only after the queue accepts it durably. Two workers
+can still enqueue the same new request before either publishes the marker.
 
-- **Default guarantees:** queue-before-marker publication with exact stored membership for `set`; per-message ack tokens under `CONCURRENT_REQUESTS > 1` for deferred-ack backends; JSON-only serialization with no code execution; whole-string name validation; lazy optional backend dependencies via PEP 562; and a shipped `py.typed` marker.
-- **Key limits:** `delay`, `throttle`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom`, and `cuckoo` keep state per process; concurrent workers may both enqueue the same new request; ACK is tied to downloader response delivery, not callback or pipeline completion; `batched` storage and stateful snapshots can lose buffered or held work on a hard crash; Bloom filter allocations are capped at 128 MiB per instance; Memcached keys are capped at 250 bytes and Elasticsearch names at 256 UTF-8 bytes.
-- **Where the exact rules live:** [Guarantees](#guarantees) for per-feature cross-worker behavior, the [ack and durability matrix](#ack-and-durability-matrix), and non-promises; [Backend Capabilities](#backend-capabilities) for the capability contract; [Backend Configuration](#backend-configuration) for settings precedence and topology constraints; and the authoritative policies in [STABILITY.md](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) and [SECURITY.md](https://github.com/azwpayne/scrapy-extension/blob/main/.github/SECURITY.md).
+- **Expect duplicates.** Make callbacks and writes safe to repeat. A queue
+  acknowledgement does not mean a callback finished or an item was stored.
+- **Check where state lives.** A crash can lose requests held by a local queue
+  strategy or items waiting for a `batched` flush. Local duplicate filters do
+  not share history across workers.
 
 ## Contents
 
-- **Start with the contract.** [Contract at a glance](#contract-at-a-glance) summarizes the default guarantees, key limits, and policy sources.
-- **Try it locally.** [Install from source](#installation), then follow the [Redis quick start](#quick-start). Redis supports all three roles.
-- **Choose a backend.** Start with the canonical [backend capability matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md), then use [multi-backend coexistence](#multi-backend-coexistence) when roles need different services.
-- **Run multiple workers.** Check [which strategies share state](#guarantees) and [when requests are acknowledged](#ack-and-durability-matrix) before changing the defaults.
-- **Recover after a failure.** Use the [runbook recovery checks](https://github.com/azwpayne/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#recovery-checks) for queue depth errors, interrupted shutdowns, queue names, and ring buffer restores.
+| Task | Start here |
+| --- | --- |
+| Run a first crawl | [Install from source](#installation) and [configure Redis](#quick-start), or use the [runnable examples](https://github.com/azwpayne/scrapy-extension/tree/main/examples) |
+| Choose services | [Backend capabilities](#backend-capabilities) → [split roles across backends](#multi-backend-coexistence) → [backend settings](#backend-configuration) |
+| Add workers or change strategies | [Cross-worker guarantees](#guarantees) → [strategy settings](#pluggable-strategy-layers) → [ack and durability matrix](#ack-and-durability-matrix) |
+| Upgrade or recover | [Backlog migration](https://github.com/azwpayne/scrapy-extension/blob/main/docs/06-guides/user-guides/migration-guide.md) · [Operations](https://github.com/azwpayne/scrapy-extension/blob/main/docs/05-runbooks/runbook.md) · [Recovery checks](https://github.com/azwpayne/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#recovery-checks) |
+| Extend the package | [Architecture](#architecture) · [Scrapy components](#scrapy-components) · [Backend plugins](https://github.com/azwpayne/scrapy-extension/blob/main/docs/06-guides/developer-guides/backend-plugins.md) · [Testing](#testing) |
 
 ## Features
 
 Choose a backend for each role with `SCRAPY_{QUEUE,SET,STORAGE}_BACKEND_TYPE`.
-For example, use Redis for the queue and MongoDB for both duplicate filtering
-and item storage.
+Choose its behavior separately:
 
-- **Request queue:** `SCRAPY_QUEUE_STRATEGY` selects one of eight strategies, including shared priority queues and per-worker delays.
-- **Duplicate filtering:** `SCRAPY_DEDUP_STRATEGY` defaults to `set` for exact membership across workers via `SetBackend`. Memory, Bloom, and Cuckoo filters run locally.
-- **Item storage:** `StorageBackend` stores key-value pairs with optional expiration (TTL).
-
-The 10 backends are Redis, MongoDB, Kafka, RabbitMQ, ElasticSearch, RocketMQ,
-Pulsar, SQS, Memcached, and DynamoDB. Support for standalone, cluster, and
-cloud deployments varies by backend. The package validates key, topic, and
-queue names and ships a fully annotated public API with `py.typed`.
+| Role | Strategy setting | Default | Alternatives |
+| --- | --- | --- | --- |
+| Distribute requests | `SCRAPY_QUEUE_STRATEGY` | `passthrough` uses the backend queue | Seven other strategies, including shared priority queues and per-worker delays |
+| Filter duplicates | `SCRAPY_DEDUP_STRATEGY` | `set` shares exact membership through `SetBackend` | Local memory, Bloom or Cuckoo filters |
+| Store items | `SCRAPY_STORAGE_STRATEGY` | `passthrough` writes each item to `StorageBackend` with optional expiration | `batched` buffers writes for throughput |
 
 ### Reference
 
-- **Choose capabilities:** [Backend capability matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
-- **Configure:** [Backend configuration](#backend-configuration) · [Pluggable strategy layers](#pluggable-strategy-layers) · [Examples](#examples) · [Runnable examples](https://github.com/azwpayne/scrapy-extension/tree/main/examples)
-- **Operate:** [Operations](https://github.com/azwpayne/scrapy-extension/blob/main/docs/05-runbooks/runbook.md) · [Upgrade and backlog migration](https://github.com/azwpayne/scrapy-extension/blob/main/docs/06-guides/user-guides/migration-guide.md)
-- **Develop:** [Architecture](#architecture) · [Scrapy components](#scrapy-components) · [Backend plugins](https://github.com/azwpayne/scrapy-extension/blob/main/docs/06-guides/developer-guides/backend-plugins.md) · [API stability](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) · [Testing](#testing) · [License](#license)
-- **Policies:** [Security](https://github.com/azwpayne/scrapy-extension/blob/main/.github/SECURITY.md) · [Stability](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) · [Exceptions](#exceptions)
+- [Documentation index](https://github.com/azwpayne/scrapy-extension/blob/main/docs/README.md) · [Examples](#examples) · [Exceptions](#exceptions)
+- [Security](https://github.com/azwpayne/scrapy-extension/blob/main/.github/SECURITY.md) · [API stability](https://github.com/azwpayne/scrapy-extension/blob/main/.github/STABILITY.md) · [License](#license)
 
 ## Installation
 
 ### Source checkout (currently available)
 
-The project has not published a PyPI release yet. Clone the repository and
-install the extra for the backend you intend to use:
+Use Python 3.11+ and `Scrapy>=2.17,<3`. The lower bound excludes older
+Scrapy releases affected by security advisories. There is no PyPI release yet;
+install the backend extra you need from a checkout:
 
 ```bash
 git clone https://github.com/azwpayne/scrapy-extension.git
@@ -75,27 +66,12 @@ pip install -e ".[redis]"
 
 ### PyPI (after the first public release)
 
-Once a tagged release is published to PyPI, install the same extras with the
-commands below.
-The package requires `Scrapy>=2.17,<3`; this lower bound excludes older
-advisory-affected Scrapy releases.
-
-```bash
-pip install scrapy-extension                  # Core (no backend deps required)
-pip install scrapy-extension[redis]           # Redis backend
-pip install scrapy-extension[mongodb]         # MongoDB backend (pymongo)
-pip install scrapy-extension[kafka]           # Kafka backend (kafka-python-ng)
-pip install scrapy-extension[rabbitmq]        # RabbitMQ backend (pika)
-pip install scrapy-extension[elasticsearch]   # ElasticSearch backend
-pip install scrapy-extension[rocketmq]        # RocketMQ backend
-pip install scrapy-extension[pulsar]          # Pulsar backend (pulsar-client)
-pip install scrapy-extension[sqs]             # Amazon SQS backend (boto3)
-pip install scrapy-extension[memcached]       # Memcached backend (pymemcache)
-pip install scrapy-extension[dynamodb]        # DynamoDB backend (boto3)
-pip install scrapy-extension[all]             # All backends
-```
-
-Backends are loaded lazily via PEP 562 — the core package works without any backend deps installed. Backend-specific dependencies are only loaded when a backend class is first accessed.
+After the first release, use `pip install scrapy-extension` for the core package
+or `pip install "scrapy-extension[redis]"` for a backend. Replace `redis` with
+`mongodb`, `kafka`, `rabbitmq`, `elasticsearch`, `rocketmq`, `pulsar`, `sqs`,
+`memcached`, `dynamodb` or `all`. The same extras work in a source checkout.
+The core package loads backend dependencies only when you access a backend class
+(PEP 562).
 
 ### Distribution artifact contents
 
@@ -111,17 +87,18 @@ copied into the wheel.
 
 ## Quick Start
 
-This example uses Redis for scheduling, duplicate filtering, and item storage.
-From a source checkout, install the Redis extra and start a Redis server that is
-reachable at `localhost:6379` before starting the crawl:
+For a ready-made project, follow the [example crawl](https://github.com/azwpayne/scrapy-extension/blob/main/examples/README.md#prerequisites).
+To use your own Scrapy project, [install the Redis extra](#source-checkout-currently-available)
+and start a server at `localhost:6379` if one isn't running:
 
 ```bash
-pip install -e ".[redis]"
 docker run -d --rm --name scrapy-extension-redis -p 127.0.0.1:6379:6379 redis:7-alpine
 ```
 
 > **Local development only:** This Docker command binds Redis to loopback; do
 > not use it on shared, cloud, or production hosts.
+
+Use a standard spider in your project's `spiders/` directory:
 
 ```python
 import scrapy
@@ -135,7 +112,7 @@ class MySpider(scrapy.Spider):
         yield {"url": response.url}
 ```
 
-`settings.py`:
+Enable all three components in your project's `settings.py`:
 
 ```python
 SCHEDULER = "scrapy_extension.schedule.scheduler.BackendScheduler"
@@ -146,38 +123,38 @@ SCRAPY_BACKEND_TYPE = "redis"
 SCRAPY_REDIS_HOST = "localhost"
 ```
 
-This settings-driven path is the normal Scrapy integration: the scheduler,
-dupefilter, and pipeline own their backend lifecycles. `BackendSpiderMixin` is
-for direct programmatic access to backend interfaces; see the
-[examples guide](https://github.com/azwpayne/scrapy-extension/blob/main/examples/README.md)
-for that separate pattern.
+Run the spider in the same environment you used for installation. For a uv
+project, run `uv run --no-sync scrapy crawl example` from the project root.
+The scheduler, duplicate filter and pipeline manage their own connections. Use
+`BackendSpiderMixin` only when your spider needs [direct backend access](#per-spider-settings).
 
 ## Backend Capabilities
 
-Ten bundled backends cover different subsets of the three roles. Redis, MongoDB, and ElasticSearch support queue, set, and storage; Kafka, RabbitMQ, Pulsar, SQS, and RocketMQ are queue-only (RocketMQ guards set/storage at config time); Memcached and DynamoDB are storage-only. The table below is a quick summary; the [backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md) is the canonical capability and deployment-mode contract, and per-operation limitations follow it.
+For one service, choose Redis, MongoDB or Elasticsearch. For a queue-only
+broker, keep a separate set for distributed duplicate filtering and a separate
+item store. See [how to split roles](#multi-backend-coexistence) and the
+[backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
+for deployment modes and delivery guarantees. Select a backend below to open its settings.
 
 | Backend       | Queue | Set | Storage | Modes                                        |
 |---------------|-------|-----|---------|----------------------------------------------|
-| Redis         | Yes   | Yes | Yes     | standalone, sentinel, cluster; deprecated primary-only `master_slave` alias |
-| MongoDB       | Yes   | Yes | Yes     | standalone, replica_set, sharded_cluster, atlas |
-| ElasticSearch | Yes   | Yes | Yes     | standalone, cloud                            |
-| Kafka         | Yes   | No  | No      | standalone, cluster, confluent               |
-| RabbitMQ      | Yes   | No  | No      | standalone, cluster, mirrored_queues         |
-| RocketMQ      | Yes   | Guard | Guard  | standalone, cluster, cloud                   |
-| Pulsar        | Yes   | No  | No      | standalone, cluster                          |
-| SQS           | Yes   | No  | No      | standalone (LocalStack), cloud (AWS)         |
-| Memcached     | No    | No  | Yes     | standalone                                   |
-| DynamoDB      | No    | No  | Yes     | standalone (LocalStack), cloud (AWS)         |
+| [Redis](#redis-standalone-sentinel-cluster-deprecated-master_slave-alias) | Yes   | Yes | Yes     | standalone, sentinel, cluster; deprecated primary-only `master_slave` alias |
+| [MongoDB](#mongodb-standalone-replica_set-sharded_cluster-atlas) | Yes   | Yes | Yes     | standalone, replica_set, sharded_cluster, atlas |
+| [ElasticSearch](#elasticsearch-standalone-cloud) | Yes   | Yes | Yes     | standalone, cloud                            |
+| [Kafka](#kafka-standalone-cluster-confluent) | Yes   | No  | No      | standalone, cluster, confluent               |
+| [RabbitMQ](#rabbitmq-standalone-cluster-mirrored_queues) | Yes   | No  | No      | standalone, cluster, mirrored_queues         |
+| [RocketMQ](#rocketmq-standalone-cluster-cloud) | Yes   | Guard | Guard  | standalone, cluster, cloud                   |
+| [Pulsar](#pulsar-standalone-cluster) | Yes   | No  | No      | standalone, cluster                          |
+| [SQS](#amazon-sqs-standalonelocalstack-cloudaws) | Yes   | No  | No      | standalone (LocalStack), cloud (AWS)         |
+| [Memcached](#memcached-standalone-nosql-kv) | No    | No  | Yes     | standalone                                   |
+| [DynamoDB](#dynamodb-standalonelocalstack-cloudaws-nosql-kv) | No    | No  | Yes     | standalone (LocalStack), cloud (AWS)         |
 
-- **Yes** — implements the capability interface; per-operation limitations are
-  listed below
-- **No** — not implemented (this backend doesn't expose the interface)
-- **Guard** — rejected at config time (`ConfigurationError`); a guard class fails-fast if the capability gate is bypassed (RocketMQ set/storage)
+**Yes** means the backend implements the interface, not every optional
+operation. **No** means the interface is absent. **Guard** means RocketMQ
+rejects set and storage at configuration time with `ConfigurationError`; a
+guard class rejects access even if the configuration check is bypassed.
 
-**Kafka, RabbitMQ, Pulsar, SQS, and RocketMQ** are queue-only. **Redis, MongoDB,
-and Elasticsearch** support Queue, Set, and Storage. **Memcached and DynamoDB**
-are storage-only. See the [backend capability matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
-for the authoritative capability and deployment-mode table.
+### Clearing queues and settling deliveries
 
 **Kafka clear limitation**: `clear_queue()` raises `QueueError`.
 Deleting and recreating a topic is asynchronous and can reuse consumer-group
@@ -207,11 +184,7 @@ raising `QueueError`, so shutdown and maintenance timeouts must allow for it.
 The call is refused on the reactor thread, and it retires cached delivery
 tokens for that queue so stale receipts are never settled after the purge.
 
-**RocketMQ**: Queue is functional. Set/Storage are rejected at config time (`ConfigurationError`) — use the same deduplication and storage options as other queue-only backends.
-
-**Memcached, DynamoDB**: Storage-only (key-value with TTL). Pair with a queue-capable backend for request distribution.
-
-Operational limits within otherwise supported interfaces:
+### Queue depth and storage limits
 
 - Pulsar and RocketMQ cannot query broker backlog through their bundled clients;
   `queue_len()` raises `NotImplementedError`. Scheduler pending detection stays
@@ -231,9 +204,9 @@ Operational limits within otherwise supported interfaces:
 
 ## Guarantees
 
-Defaults are safe for multi-worker crawls through crash-safe, at-least-once scheduler admission; opt-in stateful strategies are per-process, and item-pipeline durability is a separate contract. The tables and rules below are the source of truth for what is and is not promised.
-
-What the library contractually promises — and just as importantly, what it does **not**. Read this before relying on any feature in production. The stable source of truth is the named symbol in `src/scrapy_extension/`; numeric source line references are intentionally avoided because they drift as the implementation evolves.
+For shared crawls, keep `passthrough` and `set` unless you need a specific
+trade-off below. Check [when each backend removes a request](#ack-and-durability-matrix)
+separately from how workers share it.
 
 ### Per-feature cross-worker behavior
 
@@ -252,17 +225,6 @@ What the library contractually promises — and just as importantly, what it doe
 | Dedup | `bloom` | Per-process | Pure-stdlib bit-vector; **never produces false negatives** (a seen URL is always reported seen); false-positive rate is configurable. |
 | Dedup | `cuckoo` | Per-process | Pure-stdlib; successful inserts **never produce false negatives**; item-level deletion is fail-safe unsupported because fingerprints can collide; failed-push compensation uses one bounded retry allowance; raises `FilterFull` at capacity (degrades to passthrough + warn-once). |
 | Storage | all storage-capable backends | Yes | Via the `StorageBackend` KV+TTL contract. |
-
-**Defaults provide distributed, crash-safe at-least-once scheduler admission.**
-`set` dedup + `passthrough` queue are safe for multi-worker crawls out of the
-box: a failed or crashed push cannot leave a persistent marker for work no queue
-accepted. This does not promise a cross-worker single winner for a brand-new
-fingerprint; concurrent misses may enqueue safe replay. `delay` / `throttle` /
-`round_robin` / `time_wheel` / `ring_buffer` / `memory` / `bloom` / `cuckoo`
-are **per-process opt-in**. `priority` and correctly configured
-`work_stealing` retain backend-side payload durability. This scheduler-admission
-guarantee is not an item-pipeline at-least-once guarantee; pipeline ACK timing
-and batched-storage crash loss remain separate contracts below.
 
 ### Queue telemetry freshness
 
@@ -320,7 +282,9 @@ For the full stability/maturity tiering per backend, see [STABILITY.md](https://
 
 ## Multi-Backend Coexistence
 
-The three components — **Scheduler** (queue), **DupeFilter** (set), **Pipeline** (storage) — can each bind to a *different* backend. This unlocks hybrid topologies that play to each backend's strengths: a high-throughput queue in Kafka, exact cross-worker dedup in Redis, durable item storage in MongoDB.
+Set a global default and override only the roles that need a different
+service. For example, route requests through Kafka, track seen requests in
+Redis and store items in MongoDB.
 
 | Component | Per-component keys | Fallback (backward compat) |
 |-----------|-------------------|------|
@@ -328,7 +292,9 @@ The three components — **Scheduler** (queue), **DupeFilter** (set), **Pipeline
 | DupeFilter (set) | `SCRAPY_SET_BACKEND_TYPE` / `SCRAPY_SET_BACKEND_SETTINGS` | `SCRAPY_BACKEND_TYPE` / `SCRAPY_BACKEND_SETTINGS` |
 | Pipeline (storage) | `SCRAPY_STORAGE_BACKEND_TYPE` / `SCRAPY_STORAGE_BACKEND_SETTINGS` | `SCRAPY_BACKEND_TYPE` / `SCRAPY_BACKEND_SETTINGS` |
 
-When a per-component type key is set, that component uses its per-component settings; otherwise it falls back to the global keys — so existing single-backend configurations keep working unchanged.
+A component with its own backend type uses its own settings. Otherwise it
+inherits the global backend type and settings. Match each enabled component to
+a [supported capability](#backend-capabilities).
 
 ### Example: queue in Redis-Cluster, dedup fingerprints + scraped data in MongoDB
 
@@ -344,24 +310,30 @@ SCRAPY_QUEUE_BACKEND_SETTINGS = {
     "mode": "cluster",
     "cluster_startup_nodes": ["redis-1:6379", "redis-2:6379"],
     "namespace": "crawler-prod",
+    "ssl_enabled": True,
+    "ssl_cafile": "/etc/ssl/redis-ca.pem",
 }
 
 # Dedup fingerprints: MongoDB
 SCRAPY_SET_BACKEND_TYPE = "mongodb"
-SCRAPY_SET_BACKEND_SETTINGS = {"uri": "mongodb://mongo:27017", "database": "scrapy"}
+SCRAPY_SET_BACKEND_SETTINGS = {
+    "uri": "mongodb://mongo:27017",
+    "database": "scrapy",
+    "tls_enabled": True,
+}
 
-# Scraped data: MongoDB (same cluster, separate connection manager entry)
+# Scraped data: MongoDB, sharing the same connection
 SCRAPY_STORAGE_BACKEND_TYPE = "mongodb"
-SCRAPY_STORAGE_BACKEND_SETTINGS = {"uri": "mongodb://mongo:27017", "database": "scrapy"}
+SCRAPY_STORAGE_BACKEND_SETTINGS = SCRAPY_SET_BACKEND_SETTINGS.copy()
 ```
 
-> **Constraint**: each backend must implement the interface its component needs — queue backends must implement `QueueBackend`, dedup backends `SetBackend`, storage backends `StorageBackend` (see the [capabilities matrix](#backend-capabilities)). The `ConnectionManager` registry keys one pooled connection per `backend_type:settings_digest`, so co-located backends (e.g. set + storage both MongoDB, same URI) share a single connection.
+`ConnectionManager` pools connections by `backend_type:settings_digest`. The
+two MongoDB roles share a connection because their normalized settings match.
 
 ## Pluggable Strategy Layers
 
-Defaults preserve prior behavior exactly: `passthrough` queue, `set` dedup, and `passthrough` storage keep the distributed behavior, while opt-in stateful strategies trade cross-worker safety for local scheduling. Each layer is selected by one Scrapy setting with no code changes.
-
-Three strategy layers sit above the backend interfaces, selected via Scrapy settings — no code change required.
+Change one setting per layer; no spider code changes are required. The defaults
+are `set` for duplicate filtering and `passthrough` for both queues and storage.
 
 ### Dedup strategy — `SCRAPY_DEDUP_STRATEGY`
 
@@ -369,7 +341,7 @@ Three strategy layers sit above the backend interfaces, selected via Scrapy sett
 
 | Strategy | Exact? | Cross-worker? | Delete? | Notes |
 |----------|--------|---------------|---------|-------|
-| `set` (default) | yes | yes | yes | `SetBackend`-backed; byte-identical to prior behavior |
+| `set` (default) | yes | yes | yes | Shared exact membership via `SetBackend` |
 | `memory` | yes | no | yes | in-process, optional LRU cap (`SCRAPY_DEDUP_MEMORY_MAXSIZE`) |
 | `bloom` | no (FP) | no | no | pure-stdlib bit-vector; `SCRAPY_DEDUP_BLOOM_CAPACITY` / `_ERROR_RATE` |
 | `cuckoo` | no (FP) | no | no (clear only) | pure-stdlib; `SCRAPY_DEDUP_CUCKOO_CAPACITY` / `_ERROR_RATE` |
@@ -390,11 +362,11 @@ deduplicate across workers. For distributed exact dedup, bind
 
 ### Queue semantics — `SCRAPY_QUEUE_STRATEGY`
 
-`BackendQueue` delegates bytes-level push/pop to a `QueueStrategy` (task-queue types beyond queue/stack/priority):
+`BackendQueue` uses a `QueueStrategy` to push and pop serialized requests:
 
 | Strategy | Behavior |
 |----------|----------|
-| `passthrough` (default) | delegates to `QueueBackend` unchanged (prior behavior) |
+| `passthrough` (default) | delegates directly to `QueueBackend` |
 | `delay` | holds items until `now + delay`; per-request via `request.meta['delay']` or `SCRAPY_QUEUE_DELAY_DEFAULT` |
 | `round_robin` | fair dispatch across `request.meta['source']` (no starvation) |
 | `throttle` | rate-limited pops (`SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL`); limiter state is per-process |
@@ -403,7 +375,9 @@ deduplicate across workers. For distributed exact dedup, bind
 | `work_stealing` | own queue first, then steal from peer queues when idle |
 | `ring_buffer` | bounded in-process circular buffer with explicit overflow policy |
 
-`delay`, `round_robin`, `throttle`, `time_wheel`, `work_stealing`, and `ring_buffer` keep some state in-process. `passthrough` is the distributed-exact default. See [Ack and durability matrix](#ack-and-durability-matrix) before using a stateful strategy in production.
+`delay`, `round_robin`, `throttle`, `time_wheel`, `work_stealing`, and `ring_buffer` keep some state in-process. `passthrough` keeps requests in the shared backend. See [Ack and durability matrix](#ack-and-durability-matrix) before using a stateful strategy in production.
+
+#### Request validation and routing
 
 `BackendQueue.push()` validates the serialized request fields against the same
 wire contract used on pop before any queue mutation: boolean or out-of-range
@@ -421,10 +395,11 @@ methods validate `priority` as a finite non-boolean number before I/O
 
 `work_stealing` scans peer queues from its round-robin cursor and advances that cursor on every successful steal, including the non-blocking rescan after a blocking wait; a peer that appears during the wait does not permanently preempt the rotation. Even with no configured peers, a blocking pop returns to its own queue after the wait. `time_wheel` scans slots linearly and recomputes each touched slot's minimum deadline once per drain batch, including failure paths, but retains the same per-entry transfer semantics described below. The `queue/delay_depth` gauge is refreshed on push, drain, and restore, cleared when clear/close discards held items, and isolated from queue state if the monitor hook fails.
 
-Push durability is operation-bound. `BackendQueue` freezes the selected
-strategy route before serialization, then obtains a receipt from the exact
-backend/breaker generation that performs the push. Only a literal receipt
-value of `True` permits a persistent dedup marker or source-token ACK. Unknown
+#### When a push counts as durable
+
+Only a literal `True` receipt permits a persistent dedup marker or source-token
+ACK. `BackendQueue` fixes the route before serialization and obtains the receipt
+from the backend or circuit breaker generation that performed the push. Unknown
 custom queues, older third-party backends, and custom `QueueStrategy`
 implementations remain conservatively volatile. The legacy
 `is_push_durable(*, delay, source)` hook is retained for compatibility but is
@@ -432,6 +407,8 @@ not commit evidence; overriding it alone no longer opts a route into durable
 publication. Ordinary volatile pushes remain usable through the lifecycle-local
 dedup shadow, while source-token transfers fail closed before local mutation or
 remain unacked after a backend policy rejection.
+
+#### Queue names and migration
 
 `priority` and `work_stealing` fan out one logical queue into multiple physical
 queues. Their default `v2` names are versioned, length-delimited digests of the
@@ -459,6 +436,8 @@ worker lifecycle rather than an automatic retry signal. The built-in deque
 `drop_oldest` path evicts in O(1) and restores the buffer if insertion fails;
 custom deque subclasses use the staged-copy path.
 
+#### Restoring and retiring snapshots
+
 `delay`, `round_robin`, `time_wheel`, and `ring_buffer` implement clean-close
 snapshots. Redis, MongoDB, and Elasticsearch queues use their own storage
 capability. For a queue-only backend, set `SCRAPY_STORAGE_BACKEND_TYPE` (and
@@ -469,32 +448,32 @@ may close empty local state, but a nonempty stateful strategy fails clean close
 rather than silently discarding held work; use explicit `close(lossy=True)` only
 when that loss is intended. In a multi-worker deployment, configure a stable unique
 `SCRAPY_QUEUE_SNAPSHOT_OWNER` per worker; when omitted,
-`SCRAPY_QUEUE_WORKER_ID` is the fallback. A restored checkpoint remains stored
-until the next clean close replaces it with current state or deletes it after a
-clean drain. A crash after restore can therefore replay already-processed
-entries, but cannot lose the only copy of entries not yet processed. Snapshot
-retirement is delete-confirmed: every snapshot, legacy, and tombstone delete is
-verified by one read-back confirming the key is absent, even when the driver
-reports a truthy delete; an unreadable read-back or still-present key keeps the
-legacy checkpoint/tombstone fence and close retryable rather than reporting
-cleanup success. If startup could not read an eligible legacy checkpoint and no
-replacement state exists, close removes only the empty-state tombstone and keeps
-the legacy value reachable; an unconfirmed tombstone delete or unavailable
-storage leaves close retryable without destructive strategy cleanup. If a
-current-format manifest or chunk cannot be read, persistence is fenced rather
-than replacing that checkpoint with a clean-start snapshot; after verifying the
-intended in-memory state, call `BackendQueue.reset_snapshot()` (or use the
-explicit lossy abort) before teardown. v7 orphan chunks are never reclaimed
-automatically: use the explicit, quiescent `SnapshotRepository.gc()` operation
-only with a backend that advertises bounded key listing; unsupported storage
-surfaces a maintenance-unavailable error, and GC counts only deletion outcomes
-confirmed by read-back. No bundled backend currently implements the optional
-`list_storage_keys()` maintenance capability, so this path requires a
-third-party storage backend or plugin that provides it. A retried `BackendQueue.close()` reclaims an
-interrupted attempt and publishes that abandoned attempt's outcome to waiting
-closers (success if strategy cleanup already completed, otherwise a retryable
-failure); a same-thread reentrant close from inside a strategy cleanup hook is
-rejected without downgrading the outer cleanup outcome.
+`SCRAPY_QUEUE_WORKER_ID` is the fallback.
+
+After restore, the checkpoint stays in storage until a clean close replaces it
+or a clean drain deletes it. A crash may replay processed entries, but it
+cannot lose the only copy of unprocessed entries.
+
+- **Retire a checkpoint.** Every snapshot, legacy key and tombstone deletion
+  requires a read-back confirming absence, even if the driver reports success.
+  If the key is present or unreadable, close remains retryable and the legacy
+  checkpoint or tombstone still protects against stale restores.
+- **Recover from a read failure.** If startup cannot read an eligible legacy
+  checkpoint and there is no replacement, close removes only the empty-state
+  tombstone, leaving the old data reachable. Unavailable storage or an
+  unconfirmed tombstone deletion prevents destructive cleanup. An unreadable
+  current manifest or chunk blocks new snapshots. Verify the in-memory state
+  before calling `BackendQueue.reset_snapshot()` or explicitly aborting with
+  loss before teardown.
+- **Reclaim orphaned v7 chunks.** There is no automatic collection. Stop
+  writers first, then use `SnapshotRepository.gc()` with a storage plugin that
+  supports bounded key listing. No bundled backend currently implements
+  `list_storage_keys()`. Unsupported storage raises a maintenance-unavailable
+  error; only deletions confirmed by read-back count toward the result.
+- **Retry an interrupted close.** Retrying `BackendQueue.close()` notifies
+  waiting callers of success if strategy cleanup already finished, or of a
+  retryable failure otherwise. A same-thread close from a strategy cleanup
+  hook is rejected without changing the outer close result.
 
 ### Storage strategy — `SCRAPY_STORAGE_STRATEGY`
 
@@ -515,29 +494,7 @@ successful item. Set it explicitly to `None` only when best-effort loss is an
 intentional policy; the public `Settings` model, `BackendPipeline` factory, and
 runtime constructor use the same default.
 
-### Queue and dupefilter isolation
-
-The Scrapy factories default to `scheduler-queue:{project}:{spider}` and
-`dupefilter:{project}:{spider}`. `{project}` is Scrapy's `BOT_NAME` (or
-`default` when no crawler settings exist), and `{spider}` is the spider name.
-Template substitution is single-pass, so placeholder-looking text inside a
-project or spider name is inserted literally and not expanded again.
-This prevents two spiders or projects sharing a backend from consuming each
-other's requests or fingerprints. Requests written by current versions also
-carry these identities in their serialized envelope; a mismatched envelope is
-nacked (or re-published for an atomic-pop backend) rather than acknowledged as
-poison data. A malformed identity stamp (for example a non-string project or
-spider value) cannot be routed to any owner, so it follows the deterministic
-poison path instead: the delivery is terminally acked/dropped when a broker
-token exists and `SerializationError` is raised, with `scheduler/queue/poison_dropped`
-incremented only when that terminal transition succeeds.
-
-For a deliberate legacy/shared-key migration, set explicit literal
-`SCRAPY_QUEUE_KEY` and `SCRAPY_DUPEFILTER_KEY` values. Legacy envelopes without
-identity tags remain readable. To intentionally let current envelopes cross
-spider boundaries, additionally set `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER = True`;
-use this only with an application-level routing contract. Prefer draining the
-old shared queue and re-enqueueing into the new namespaced keys.
+#### Buffer limits and shutdown
 
 Set `SCRAPY_STORAGE_BUFFER_MAX_PENDING` to an integer no smaller than the
 batch threshold when a tighter or larger live backlog is appropriate. The cap
@@ -563,6 +520,30 @@ call raises before that barrier, the pipeline enters a retry-only closing state:
 `process_item()` and `open_spider()` reject new admissions, the connection
 manager remains owned, and the caller **must retry close** until it succeeds. A
 successful retry drains the retained tail before releasing the manager.
+
+### Queue and dupefilter isolation
+
+The Scrapy factories default to `scheduler-queue:{project}:{spider}` and
+`dupefilter:{project}:{spider}`. `{project}` is Scrapy's `BOT_NAME` (or
+`default` when no crawler settings exist), and `{spider}` is the spider name.
+Template substitution is single-pass, so placeholder-looking text inside a
+project or spider name is inserted literally and not expanded again.
+This prevents two spiders or projects sharing a backend from consuming each
+other's requests or fingerprints. Requests written by current versions also
+carry these identities in their serialized envelope; a mismatched envelope is
+nacked (or re-published for an atomic-pop backend) rather than acknowledged as
+poison data. A malformed identity stamp (for example a non-string project or
+spider value) cannot be routed to any owner, so it follows the deterministic
+poison path instead: the delivery is terminally acked/dropped when a broker
+token exists and `SerializationError` is raised, with `scheduler/queue/poison_dropped`
+incremented only when that terminal transition succeeds.
+
+For a deliberate legacy/shared-key migration, set explicit literal
+`SCRAPY_QUEUE_KEY` and `SCRAPY_DUPEFILTER_KEY` values. Legacy envelopes without
+identity tags remain readable. To intentionally let current envelopes cross
+spider boundaries, additionally set `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER = True`;
+use this only with an application-level routing contract. Prefer draining the
+old shared queue and re-enqueueing into the new namespaced keys.
 
 ### Ack and durability matrix
 
@@ -603,14 +584,17 @@ depth is unavailable) and continues polling, but depth-driven backpressure and
 
 ## Backend Configuration
 
-Precedence runs explicit nested component/global dictionary, then flat Scrapy setting, then environment variable, then model default; unknown or malformed values fail fast rather than falling back to a default. Backend sections below list the exact settings, endpoints, and topology constraints.
+Set `SCRAPY_BACKEND_TYPE` to the backend that covers all enabled roles, or
+use [per-component settings](#multi-backend-coexistence). For individual
+fields, the first explicit value wins:
 
-Each backend's documented `SCRAPY_...` names work as flat Scrapy settings and as OS environment variables; explicit `*_BACKEND_SETTINGS` dictionaries override flat Scrapy values.
+1. Nested Scrapy `*_BACKEND_SETTINGS` dictionary
+2. Flat Scrapy setting, such as `SCRAPY_REDIS_HOST`
+3. Environment variable of the same name
+4. Model default
 
-Scrapy project settings therefore take precedence over same-named environment
-variables. See the [configuration reference](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/configuration.md)
-for the shared scalar grammar, error-family contract, and component/manager
-startup behavior.
+Unknown or malformed values fail at startup. See the [configuration reference](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/configuration.md)
+for accepted values and error types.
 
 ### Reactor and scheduler latency contract
 
@@ -659,13 +643,11 @@ Redis topology settings are deliberately explicit:
 | `sentinel` | Sentinel-discovered primary | non-empty `sentinels` and `sentinel_master_name`; data and control credentials are configured separately |
 | `cluster` | redis-py Cluster discovery/sharding | `db=0`; startup seeds are optional and otherwise fall back to `host:port` |
 
-The historical replica fields never routed reads. They now reject non-empty/
-true values instead of silently accepting unsupported intent, and the first
-validated connection that uses the `master_slave` alias emits `FutureWarning`;
-use `standalone` for one static primary or Sentinel for discovery and failover.
-Redis replication is
-asynchronous, so suddenly enabling the old default would also make queue-depth,
-deduplication, and storage reads stale.
+Use `standalone` for a static primary or Sentinel for discovery and failover.
+The first validated `master_slave` connection emits `FutureWarning`. Replica
+settings never routed reads; non-empty replica lists and replica reads are
+rejected because asynchronous replication can leave queue depth, duplicate
+checks and stored items stale.
 
 `SCRAPY_REDIS_CLUSTER_MAX_REDIRECTS` (default 5, range 0–100) controls each
 Cluster client's own MOVED/ASK/TRYAGAIN continuation budget. It does not enable
@@ -812,7 +794,7 @@ rejected; canonical IPv4, DNS names, and bracketed IPv6 remain valid.
 ### Kafka (standalone, cluster, confluent)
 
 ```python
-SCRAPY_BACKEND_TYPE = "kafka"
+SCRAPY_QUEUE_BACKEND_TYPE = "kafka"
 SCRAPY_KAFKA_BOOTSTRAP_SERVERS = "localhost:9092"
 ```
 
@@ -875,7 +857,7 @@ tooling to stop producers/consumers and drain or delete the topic.
 ### RabbitMQ (standalone, cluster, mirrored_queues)
 
 ```python
-SCRAPY_BACKEND_TYPE = "rabbitmq"
+SCRAPY_QUEUE_BACKEND_TYPE = "rabbitmq"
 SCRAPY_RABBITMQ_URL = "amqp://localhost:5672/"
 SCRAPY_RABBITMQ_USERNAME = "guest"
 SCRAPY_RABBITMQ_PASSWORD = "guest"
@@ -941,7 +923,7 @@ paths are rejected at startup instead of being silently dropped.
 ### RocketMQ (standalone, cluster, cloud)
 
 ```python
-SCRAPY_BACKEND_TYPE = "rocketmq"
+SCRAPY_QUEUE_BACKEND_TYPE = "rocketmq"
 # Point at the broker's gRPC PROXY (port 8081), not the legacy NameServer.
 # The broker must run with --enable-proxy (apache rocketmq-python-client 5.1.1).
 SCRAPY_ROCKETMQ_NAMESRV_ADDRESS = "localhost:8081"
@@ -1031,7 +1013,7 @@ usually unreachable from the host.
 ### Pulsar (standalone, cluster)
 
 ```python
-SCRAPY_BACKEND_TYPE = "pulsar"
+SCRAPY_QUEUE_BACKEND_TYPE = "pulsar"
 SCRAPY_PULSAR_SERVICE_URL = "pulsar://localhost:6650"
 ```
 
@@ -1075,7 +1057,7 @@ so real-broker deployments must use idempotent payloads.
 ### Amazon SQS (standalone=LocalStack, cloud=AWS)
 
 ```python
-SCRAPY_BACKEND_TYPE = "sqs"
+SCRAPY_QUEUE_BACKEND_TYPE = "sqs"
 SCRAPY_SQS_MODE = "standalone"
 SCRAPY_SQS_REGION_NAME = "us-east-1"
 SCRAPY_SQS_ENDPOINT_URL = "http://localhost:4566"  # optional standalone override
@@ -1124,7 +1106,7 @@ Session is intentionally not inherited; see the
 ### Memcached (standalone, NoSQL KV)
 
 ```python
-SCRAPY_BACKEND_TYPE = "memcached"
+SCRAPY_STORAGE_BACKEND_TYPE = "memcached"
 SCRAPY_MEMCACHED_HOST = "127.0.0.1"
 SCRAPY_MEMCACHED_PORT = 11211
 # Required only for a non-loopback server on an isolated trusted network:
@@ -1165,7 +1147,7 @@ backend.
 ### DynamoDB (standalone=LocalStack, cloud=AWS, NoSQL KV)
 
 ```python
-SCRAPY_BACKEND_TYPE = "dynamodb"
+SCRAPY_STORAGE_BACKEND_TYPE = "dynamodb"
 SCRAPY_DYNAMODB_MODE = "standalone"
 SCRAPY_DYNAMODB_TABLE_NAME = "scrapy-extension"
 SCRAPY_DYNAMODB_REGION_NAME = "us-east-1"
@@ -1226,7 +1208,9 @@ See the [examples directory](https://github.com/azwpayne/scrapy-extension/tree/m
 
 ## Architecture
 
-The design rests on four capability ABCs — `Backend`, `QueueBackend`, `SetBackend`, and `StorageBackend` — with connection management, per-spider setup, and Scrapy components layered on top. Backends implement only the capabilities they can honor; unsupported operations fail explicitly.
+Each backend implements `Backend` for connection management and one or more
+interfaces for the roles it supports. The Scrapy components request those
+interfaces through `ConnectionManager`.
 
 ### Interface Hierarchy
 
@@ -1257,12 +1241,9 @@ Backend (ABC)
     └── clear_storage(prefix)
 ```
 
-All backends implement `Backend` plus the capability interfaces declared in the [Backend Capabilities](#backend-capabilities) matrix. Redis, MongoDB, and ElasticSearch implement all three capability interfaces; queue-only and storage-only backends are rejected at config time when selected for an unsupported component.
-
-An interface does not imply every optional operation can be implemented by the
-underlying service. In particular, Memcached cannot prefix-clear storage, and
-Pulsar/RocketMQ cannot report queue depth. These cases fail explicitly rather
-than returning a misleading success or zero.
+An unsupported role fails at configuration time. Some optional operations,
+such as querying Pulsar queue depth, fail explicitly at runtime. See
+[Backend Capabilities](#backend-capabilities) for the limits of each service.
 
 ### Connection Management
 
@@ -1468,7 +1449,7 @@ See the [examples guide](https://github.com/azwpayne/scrapy-extension/blob/main/
 | `quotes_rabbitmq` | RabbitMQ | RabbitMQ queue plus Redis set/storage |
 | `quotes_elasticsearch` | ElasticSearch | All three extension components |
 | `quotes_multi_mode` | Redis | Selectable Sentinel and Cluster configurations |
-| `quotes_connection_manager` | All | Low-level manager and capability accessors |
+| `quotes_connection_manager` | Redis | Low-level manager and capability accessors |
 | `quotes_programmatic` | Redis | Mixin `backend_settings` for direct manager access |
 | `quotes_crawl` | None | CrawlSpider variant with plain Scrapy components |
 | RocketMQ | examples guide recipe | Queue-only settings; pair with set/storage-capable partners as needed |
@@ -1477,7 +1458,8 @@ See the [examples guide](https://github.com/azwpayne/scrapy-extension/blob/main/
 
 ## Security
 
-The security model is to validate names before I/O, keep credentials in dedicated secret fields, serialize only JSON, and redact sensitive diagnostics. These controls do not make caller-owned payloads confidential: use TLS, least-privilege ACLs, and encryption at rest for secrets.
+Keep credentials in dedicated secret fields and encrypt sensitive payloads
+before queueing or storing them. The extension enforces these checks:
 
 - **Key name validation**: validated whole-string against
   `^[a-zA-Z0-9._:-]+\Z` (a trailing newline is rejected)

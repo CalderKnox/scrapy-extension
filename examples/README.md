@@ -1,63 +1,71 @@
 # Scrapy Extension Examples
 
-Runnable examples for
-[scrapy-extension](https://github.com/azwpayne/scrapy-extension). The example
-project enables the extension components globally with Redis as their default
-backend. Individual spiders use `custom_settings` where a different component
-topology is required.
+**Run `quotes_redis` first** to test the [Scrapy extension](https://github.com/azwpayne/scrapy-extension)
+with one service for scheduling, duplicate filtering and item storage. To test
+Scrapy and the target site without a backend, run [the plain spiders](#plain-scrapy-spiders).
 
 ## Summary
 
-This guide is for developers evaluating `scrapy-extension` or configuring its
-backends through a working Scrapy project.
-
-- **What it provides:** a runnable inventory of spiders, per-backend recipes and
-  settings, and demonstrations of the mixin and low-level connection manager.
-- **What to do first:** meet the [prerequisites](#prerequisites), start Redis,
-  then from `examples/` run `uv run --no-sync scrapy list` and
-  `uv run --no-sync scrapy crawl quotes_redis`.
-- **What to watch:** Scrapy settings take precedence over environment overrides,
-  and unsupported backend/component combinations fail at startup with
-  `ConfigurationError`.
+- [Run the example project](#prerequisites) or [find a spider](#example-inventory) for your services.
+- [Configure the Scrapy components](#how-configuration-is-split) separately from direct spider access.
+- [Troubleshoot startup](#troubleshooting) if a setting has no effect or a backend rejects a role.
 
 ## Prerequisites
 
-- Python 3.11+
-- [uv](https://docs.astral.sh/uv/) (the commands below are uv-only)
-- Redis for the default scheduler, distributed deduplication, and item storage
-- The backend named by the spider you run
+Use Python 3.11+ and [uv](https://docs.astral.sh/uv/). From the repository root,
+install dependencies and check discovery. Listing spiders does not start a
+crawl or require a running backend.
 
 ```bash
-# From the repository root
 uv sync
-docker run -d --name scrapy-redis -p 127.0.0.1:6379:6379 redis:7-alpine
-
 cd examples
 uv run --no-sync scrapy list
-uv run --no-sync scrapy crawl quotes_redis
 ```
+
+Run the remaining commands from `examples/`. A live crawl needs access to
+`quotes.toscrape.com` and the services in the [inventory](#example-inventory).
+For the default spider, start Redis if it isn't already running:
 
 > **Local development only:** The Docker commands in this guide bind services
 > to loopback; do not use them on shared, cloud, or production hosts.
+
+```bash
+docker run -d --name scrapy-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+uv run --no-sync scrapy crawl quotes_redis
+```
+
+## Example Inventory
+
+| Goal | Spider and recipe | Required services |
+| --- | --- | --- |
+| Check Scrapy without the extension | [`quotes`, `quotes_crawl`](#plain-scrapy-spiders) | None |
+| Use one backend for all three roles | [`quotes_redis`](#redis-quotes_redis) | Redis |
+| Use MongoDB for all roles | [`quotes_mongodb`](#mongodb-quotes_mongodb) | MongoDB |
+| Use Elasticsearch for all roles | [`quotes_elasticsearch`](#elasticsearch-quotes_elasticsearch) | Elasticsearch |
+| Send requests through Kafka | [`quotes_kafka`](#kafka-quotes_kafka) | Kafka and Redis for set/storage |
+| Send requests through RabbitMQ | [`quotes_rabbitmq`](#rabbitmq-quotes_rabbitmq) | RabbitMQ and Redis for set/storage |
+| Select a Redis deployment mode | [`quotes_multi_mode`](#redis-multi-mode-quotes_multi_mode) | Redis Sentinel or Cluster |
+| Configure the spider mixin | [`quotes_programmatic`](#programmatic-mixin-configuration-quotes_programmatic) | Redis |
+| Manage connections directly | [`quotes_connection_manager`](#low-level-connectionmanager-quotes_connection_manager) | Redis |
+
+The [RocketMQ recipe](#rocketmq-recipe) provides settings, not a bundled spider.
 
 ## Configuration and capabilities
 
 ### How Configuration Is Split
 
-There are two independent configuration paths:
+To change where requests or items go, edit [project settings](examples/settings.py)
+or a spider's `custom_settings`. The mixin alone does not change those routes.
 
-1. `BackendSpiderMixin.backend_type` and `backend_settings` configure the
-   spider's direct `ConnectionManager` access.
-2. `SCRAPY_QUEUE_BACKEND_*`, `SCRAPY_SET_BACKEND_*`, and
-   `SCRAPY_STORAGE_BACKEND_*` configure the Scheduler, DupeFilter, and Pipeline.
+| What you want to configure | Where to set it |
+| --- | --- |
+| Scheduler, duplicate filter and pipeline | `SCRAPY_QUEUE_BACKEND_*`, `SCRAPY_SET_BACKEND_*` and `SCRAPY_STORAGE_BACKEND_*`, respectively |
+| The spider's direct `ConnectionManager` access | `BackendSpiderMixin.backend_type` and `backend_settings` |
 
-A mixin class attribute does not retarget those Scrapy components. The bundled
-Kafka and RabbitMQ spiders therefore select their queue backend with
-`custom_settings` and keep Redis for distributed deduplication and storage.
-Normal Scrapy construction automatically calls the mixin's idempotent setup
-from `from_crawler()`. An explicit `setup_backend()` call in `__init__` is
-tolerated because `from_crawler()` re-finalizes setup once the crawler is
-attached, but it is unnecessary for Scrapy-managed spiders.
+Scrapy calls the mixin's idempotent setup from `from_crawler()`. Calling
+`setup_backend()` in `__init__` is tolerated but unnecessary: `from_crawler()`
+finishes setup after attaching the crawler. See [direct construction](#programmatic-mixin-configuration-quotes_programmatic)
+for spiders created outside Scrapy.
 
 Backend type precedence for components is:
 
@@ -73,19 +81,18 @@ environment variable does not override a value already present in
 
 ### Backend Capabilities
 
-The canonical [backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
-lists queue, set, and storage support, deployment modes, and delivery semantics
-for every backend. In short: Redis, MongoDB, and ElasticSearch support all three
-roles; Kafka, RabbitMQ, RocketMQ, Pulsar, and SQS are queue-only (RocketMQ
-guards set/storage at config time); Memcached and DynamoDB are storage-only.
+Use the [backend matrix](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/backend-matrix.md)
+to check roles, deployment modes and delivery semantics. Unsupported roles raise
+`ConfigurationError` at startup.
 
-Selecting a backend for an unsupported component raises `ConfigurationError`
-at startup. The matrix describes interface support, not every optional
-operation: Pulsar and RocketMQ cannot report queue depth, SQS depth is
-approximate, and Memcached cannot prefix-clear keys. A server-wide Memcached
-clear is disabled unless `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
+- **All roles:** Redis, MongoDB and Elasticsearch.
+- **Queue only:** Kafka, RabbitMQ, RocketMQ, Pulsar and SQS. Pulsar and RocketMQ
+  cannot report queue depth; SQS reports an approximation.
+- **Storage only:** Memcached and DynamoDB. Memcached cannot prefix-clear keys.
+  Its server-wide clear requires `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
 
-Queue-only backends should normally be deployed as a hybrid:
+For a queue-only broker, keep Redis for distributed duplicate filtering and
+item storage, as the Kafka and RabbitMQ spiders do:
 
 ```python
 SCRAPY_QUEUE_BACKEND_TYPE = "kafka"  # or rabbitmq/pulsar/sqs/rocketmq
@@ -96,29 +103,11 @@ SCRAPY_STORAGE_BACKEND_TYPE = "redis"
 A local `memory`, `bloom`, or `cuckoo` dedup strategy can run without a Set
 backend, but it does not deduplicate across workers.
 
-## Example Inventory
-
-| Spider | Demonstrates |
-|---|---|
-| `quotes_redis` | Redis for all three extension components |
-| `quotes_mongodb` | MongoDB for all three components |
-| `quotes_kafka` | Kafka queue plus Redis set/storage |
-| `quotes_rabbitmq` | RabbitMQ queue plus Redis set/storage |
-| `quotes_elasticsearch` | ElasticSearch for all three components |
-| `quotes_programmatic` | Mixin `backend_settings` for direct manager access |
-| `quotes_multi_mode` | Selectable Redis Sentinel or Cluster config |
-| `quotes_connection_manager` | Low-level manager and capability accessors |
-| `quotes`, `quotes_crawl` | Plain Scrapy scheduler/dupefilter, no extension pipeline |
-
 ## Backend Recipes
 
 ### Redis (`quotes_redis`)
 
-```bash
-uv run --no-sync scrapy crawl quotes_redis
-```
-
-Common settings:
+Use the [first crawl](#prerequisites) with these settings to isolate local data:
 
 ```python
 SCRAPY_REDIS_MODE = "standalone"
@@ -404,26 +393,29 @@ portable isolation for Cluster deployments.
 
 ### Redis Multi-Mode (`quotes_multi_mode`)
 
-The example selects Sentinel by default and Cluster when requested. Defaults use
-loopback addresses so the settings pass validation for a local development
-deployment:
+Start a Sentinel or Cluster deployment first. The standalone Redis container
+in [Prerequisites](#prerequisites) cannot provide discovery. The spider uses
+Sentinel at `127.0.0.1:26379` by default, or Cluster at `127.0.0.1:7000`:
 
 ```bash
 SCRAPY_EXAMPLE_REDIS_MODE=sentinel uv run --no-sync scrapy crawl quotes_multi_mode
 SCRAPY_EXAMPLE_REDIS_MODE=cluster uv run --no-sync scrapy crawl quotes_multi_mode
 ```
 
-Its selected dictionary is applied both to the mixin and to
-`SCRAPY_BACKEND_SETTINGS`, so the extension components use the same topology.
-Set `SCRAPY_EXAMPLE_REDIS_SENTINELS` (comma-separated `host:port` values),
-`SCRAPY_EXAMPLE_REDIS_SENTINEL_MASTER`, or
-`SCRAPY_EXAMPLE_REDIS_CLUSTER_NODES` to point at another deployment. Credentials
-come from `REDIS_PASSWORD` and `REDIS_SENTINEL_PASSWORD`; authenticated remote
-connections must also set `ssl_enabled=True` with a CA file in the spider
-configuration. For an intentionally unauthenticated trusted-network development
-connection, set `SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT=true`; otherwise
-remote plaintext is rejected by validation. Use `cluster_startup_nodes`, not
-`startup_nodes`.
+The [spider](examples/spiders/quotes_multi_mode.py) applies the selected
+configuration to both the mixin and `SCRAPY_BACKEND_SETTINGS`.
+
+- **Discovery:** Set `SCRAPY_EXAMPLE_REDIS_SENTINELS` (comma-separated
+  `host:port` values) and `SCRAPY_EXAMPLE_REDIS_SENTINEL_MASTER`, or set
+  `SCRAPY_EXAMPLE_REDIS_CLUSTER_NODES`. The Cluster settings field is
+  `cluster_startup_nodes`, not `startup_nodes`.
+- **Authentication:** Set `REDIS_PASSWORD` and, for Sentinel control access,
+  `REDIS_SENTINEL_PASSWORD`. Enable `ssl_enabled=True` and configure a CA file
+  in the spider for authenticated discovery, even with loopback seeds.
+- **Local development:** The default seed lists opt in to anonymous plaintext.
+  Overriding the endpoints removes that opt-in. Use verified TLS or explicitly
+  set `SCRAPY_EXAMPLE_REDIS_ALLOW_REMOTE_PLAINTEXT=true` only on a trusted
+  development network without credentials.
 
 ### Low-Level ConnectionManager (`quotes_connection_manager`)
 
