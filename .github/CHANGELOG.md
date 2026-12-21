@@ -9,28 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### At a glance
 
-- **What changed:** This release makes the crawl lifecycle fail closed, tightens
-  transport, mode-scoped topology, and configuration validation, moves release
-  artifacts to verified build provenance, and refreshes the supported Python and
-  dependency baseline.
-- **Who must act:** Operators using Python 3.10, remote plaintext, legacy
-  Redis/fan-out queue keys, or third-party backends must review the Breaking
-  section and follow the
-  [migration guide](../docs/06-guides/user-guides/migration-guide.md) before
-  upgrading.
-- **Operational impact:** Teardown, timeout, poison-message, and ambiguous
-  acknowledgement paths are now deterministic and bounded; use the
-  [runbook](../docs/05-runbooks/runbook.md) for recovery procedures.
-- **Where to go next:** Compare backend capabilities and limits in the
-  [backend matrix](../docs/07-reference/backend-matrix.md), then read the
-  thematic sections below for details.
+**Check configuration and persisted state before replacing workers.** This
+update rejects settings that earlier versions ignored. A worker that starts
+successfully can still miss the existing backlog if its queue names changed.
+
+| Who | Before rollout | Details |
+|---|---|---|
+| Operators | Use Python 3.11+, validate topology and TLS settings, and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
+| Teams with queued work | Match physical keys and snapshot owners to the old deployment. Plan the drain or migration before switching workers. | [Compatibility](#compatibility-and-upgrade) · [Migration guide](../docs/06-guides/user-guides/migration-guide.md) |
+| Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
+| Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
+
+**Latest [fixes](#fixed):** shutdown stops accepting new pipeline work as soon
+as close is queued, and a worker catching up on delayed requests waits for each
+slot's release tick. Neither fix requires rewriting stored requests.
 
 ### Breaking
 
-Configuration hardening introduced config-time validators that **refuse to start**
-crawlers carrying unsafe or incoherent config. Each item is security-motivated
-and was previously a silent footgun, but they ARE behavior breaks — read before
-upgrading.
+Resolve startup errors before deploying. For a persistent crawl, also check
+[storage keys](#storage-and-redis-keys) and [delivery behavior](#queues-and-delivery)
+before allowing a new worker to consume the backlog.
+
+#### Platform and configuration
 
 - **Mode-scoped topology settings now fail closed.** Kafka
   `cluster_brokers` requires `mode='cluster'` and
@@ -89,397 +89,403 @@ upgrading.
     wait, while `SCRAPY_ROCKETMQ_INVISIBLE_DURATION` (default 300s, minimum 10s)
     owns the delivery lease. Deferred-ack semantics are preserved: `pop` returns
     the body without acking; the caller acks via `ack(token=msg)`.
-- **Transport, TLS, endpoint, and credential policy.**
-  - **Remote anonymous plaintext is fail-closed across Redis, MongoDB,
-    Elasticsearch, Kafka, Pulsar, and RocketMQ.** Non-loopback plaintext now
-    requires the backend's exact `ALLOW_REMOTE_PLAINTEXT=True` trusted-network
-    override; the former warning-only transition is over. Loopback development
-    remains available. Authenticated plaintext is preserved only for direct,
-    literal-loopback standalone Redis and MongoDB development connections. Remote
-    authenticated Redis and MongoDB connections require verified TLS; the remote
-    plaintext override never weakens credential transport requirements.
-  - **Redis discovery-mode loopback seeds no longer exempt anonymous
-    plaintext.** Sentinel and Cluster can resolve non-loopback masters/shards,
-    so loopback seed addresses now require
-    `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` (or TLS) for anonymous plaintext,
-    matching the discovery-nonlocality rule already used for authenticated
-    connections; direct standalone loopback Redis (and its deprecated
-    primary-only `master_slave` alias) is unchanged.
-  - **Remote TLS verification can no longer be disabled anonymously.** Redis
-    requires hostname checks, Elasticsearch requires certificate verification,
-    and Pulsar requires certificate and hostname verification for non-loopback
-    TLS endpoints. MongoDB, Elasticsearch, and Pulsar now reject TLS material or
-    controls ignored by their selected mode/scheme. RocketMQ exposes no custom CA
-    controls in its supported SDK; only its existing TLS switch can be enforced.
-  - **Standalone SQS and DynamoDB remote HTTP endpoints are fail-closed.**
-    Loopback LocalStack remains available, while non-loopback HTTP requires the
-    backend's exact `ALLOW_REMOTE_HTTP=True` trusted-network override. Explicit
-    credentials are never permitted over remote HTTP, even with the override;
-    cloud custom endpoints remain HTTPS-only. Each generation immutably captures
-    its validated endpoint policy.
-  - **Redis deployment-mode inputs now match effective SDK behavior.** Cluster
-    rejects `db != 0` instead of silently using DB0. `master_slave` remains only
-    as a deprecated primary-only alias; its historical `replicas` and
-    `read_from_replicas` inputs are deprecated and now require empty/false rather
-    than pretending to route stale reads. Redis node lists accept only strict
-    `host:port` / `[IPv6]:port` syntax; scalar ports reject coercive bool, float,
-    bytes, sign, separator, and whitespace forms; and ambiguous legacy numeric
-    IPv4 spellings must be written as canonical dotted quads. Scheme, userinfo,
-    path, query, and control-character forms fail without retaining the address.
-    Non-selected topology inputs, the historical `masters` input, and Cluster
-    redirect budgets above 100 now fail instead of being ignored. Supplying TLS
-    certificate material while TLS is disabled also fails instead of silently
-    opening plaintext. See the migration guide before carrying an old mode
-    configuration into the next pre-1.0 minor release.
-  - **Kafka authentication is now mechanism-complete.** SASL transports require
-    an explicit mechanism; PLAIN/SCRAM require a non-empty username/password
-    pair, while GSSAPI preserves ambient Kerberos and rejects ignored PLAIN
-    fields. OAUTHBEARER now fails fast because no token-provider setting exists.
-    Empty Confluent keys/secrets can no longer fall through to SDK plaintext
-    defaults, credentials in non-Confluent modes are no longer silently ignored,
-    and post-construction credential mutation is rechecked before client I/O.
-  - **Pulsar `auth_token` now requires fully verified TLS.** Authenticated
-    settings require `pulsar+ssl://`, `allow_insecure_connection=False`, and
-    `tls_validate_hostname=True`; an empty/blank token is rejected. Service URL
-    userinfo is forbidden so credentials cannot be retained in config or logs.
-    Operators using token auth must fix the broker certificate/service hostname
-    rather than use either TLS validation escape hatch.
-  - **Pulsar TLS now validates broker hostnames by default.** The backend now
-    translates its public compatibility fields to the real pulsar-client
-    `tls_*` constructor keywords; the previous names made every TLS client
-    construction fail. New setting `SCRAPY_PULSAR_TLS_VALIDATE_HOSTNAME=True`
-    also closes the SDK's insecure default. Unauthenticated local deployments may
-    set it to `False` only as an explicit development compatibility escape hatch;
-    token authentication cannot. Each client generation now uses one validated,
-    repr-redacted snapshot for client and subscription construction, and public
-    startup tracebacks suppress driver text. Service URLs are normalized to the
-    SDK's case-sensitive scheme and single-prefix cluster syntax; see
-    [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
-  - **Remote Memcached plaintext is now explicit.** Memcached exposes neither
-    authentication nor transport encryption through this backend, so a
-    non-loopback host now requires
-    `SCRAPY_MEMCACHED_ALLOW_REMOTE_PLAINTEXT=True`. Enable it only across an
-    isolated trusted network. Connection values are revalidated into one
-    immutable snapshot, a client is not published until `stats()` succeeds,
-    repeated connect is idempotent, and startup errors suppress driver text.
-  - **Memcached mutations now wait for server replies.** pymemcache defaults to
-    `default_noreply=True`, which reports `True` after sending a command without
-    reading `STORED`, `DELETED`, or an error. The backend now constructs every
-    client generation with `default_noreply=False`, so store/delete/global-clear
-    success reflects a parsed server response; ambiguous transport failures raise
-    the existing typed storage error.
-  - **Authenticated RocketMQ connections now require TLS.** New setting
-    `SCRAPY_ROCKETMQ_TLS_ENABLED` is passed to both the Producer and
-    SimpleConsumer gRPC clients. Any explicit access/secret key must be a complete
-    non-empty pair and implies TLS; cloud mode always requires both credentials
-    and TLS. Connection setup now revalidates one coherent value snapshot and
-    repr-redacts SDK-bound credentials and sanitizes public startup failure text.
-    Anonymous standalone/cluster deployments retain the existing plaintext
-    default.
-  - **Redis `ssl_enabled=True` now requires `ssl_cafile`.** `RedisSettings(
-    ssl_enabled=True)` rejects a missing `ssl_cafile`. TLS
-    without a pinned CA is vulnerable to MITM; operators who previously relied
-    on the system CA store must now pass an explicit `SCRAPY_REDIS_SSL_CAFILE`.
-    Sentinel discovery now inherits the same TLS/CA/hostname/client-certificate
-    policy instead of silently using plaintext control connections. Client cert
-    and key must be configured together; Redis startup errors no longer include
-    raw driver text, while SDK-bound passwords are repr-redacted.
-  - **RabbitMQ remote connections now require verified TLS.** Plaintext AMQP is
-    limited to loopback-only endpoint sets; one remote primary or cluster node
-    requires `ssl_enabled=True` and `CERT_REQUIRED`. Each Pika `SSLOptions`
-    instance now receives the actual node hostname for SNI/certificate matching,
-    client certificate/key files must be paired, and the remote `guest` user is
-    rejected. AMQP URL userinfo is no longer accepted—use the explicit username
-    and password fields—and an `amqps://` URL cannot be downgraded by an explicit
-    false TLS flag. Connect-time validation uses one repr-redacted snapshot and
-    public startup tracebacks suppress raw driver text.
-- **Redis and datastore storage contracts.**
-  - **Redis now uses a namespaced, domain-separated physical-key layout.** Queue,
-    set, and storage operations no longer address legacy raw keys. The default
-    namespace is `scrapy-extension`; independent applications sharing a Redis
-    database must choose distinct `SCRAPY_REDIS_NAMESPACE` values. There is no
-    implicit legacy fallback because it could read or delete another
-    application's key. Drain or explicitly migrate persistent data before
-    upgrading; see [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
-  - **Redis clients and namespaces now belong to immutable connection
-    generations.** While a generation is published, `connect()` is idempotent
-    instead of replacing its client; use `disconnect()` / `connect()` after a
-    failed health probe or to apply changed connection-used endpoint,
-    credential, TLS, mode, or namespace values. Candidates remain private
-    through their health check, and disconnect fences both in-progress and
-    already queued connection intents. Every bundled queue, set, storage, and
-    health operation leases one client and namespace snapshot; timed pop is
-    interrupted by teardown, while other admitted operations drain before the
-    data client and all Sentinel discovery clients close. A new operation after
-    completed teardown retains lazy reconnect, but an old loop cannot cross that
-    boundary. Direct Redis pop now rejects booleans, negative, non-finite,
-    non-numeric, and overflowing timeout values before lazy connection. A failed
-    SCAN/DELETE storage clear is explicitly reported as possibly partial. The raw
-    `client` property remains a point-in-time compatibility escape hatch and is
-    not protected after it returns. Sentinel pools now receive the configured
-    connection cap, and the cluster coverage setting is mapped to redis-py's
-    supported `require_full_coverage` parameter.
-  - **Redis data commands no longer receive automatic SDK transport retries.**
-    Across the supported redis-py 8.x range, the deprecated
-    `retry_on_timeout=False` flag does not reliably remove `TimeoutError` from
-    the default retry policy; a lost response could therefore replay an already
-    committed Lua push or pop. Standalone, master-slave, Sentinel-master, and
-    Cluster data clients now receive a fresh zero-replay policy that still runs
-    redis-py's failed-connection cleanup before raising the existing typed
-    backend error. This prevents a hidden replay after an outcome-ambiguous
-    connection, write, or response failure but does not remove ambiguity or roll
-    back the first attempt. Server-confirmed non-execution paths such as
-    NOSCRIPT and Cluster MOVED/ASK/TRYAGAIN retain their protocol continuation.
-    redis-py couples ClusterDown/SlotNotCovered recovery to the same outer retry
-    count, so those two errors now fail fast while MOVED/ASK/TRYAGAIN routing is
-    unchanged. The Stable
-    `SCRAPY_REDIS_RETRY_ON_TIMEOUT` input retains its historical default and both
-    values remain parseable for compatibility, but it is deprecated, ignored by
-    the data plane, and emits `FutureWarning` when explicitly supplied. Remove it
-    from configurations rather than replacing it with manager connection-retry
-    settings. `SCRAPY_REDIS_SENTINEL_RETRY_ON_TIMEOUT` now controls only
-    read-only discovery and permits at most one immediate SDK retry per control
-    request after a timeout when enabled. This Retry policy does not retry
-    authentication failures, although Sentinel may continue to another
-    configured endpoint; manager-level connection attempts remain separate.
-  - **Storage TTL inputs and results are uniform across all five backends.** Direct
-    `StorageBackend.store` calls accept only `None` or a positive integer number
-    of seconds; zero, negatives, floats, and booleans now raise `ValueError`.
-    `ttl()` returns a non-negative integer or `None`; Redis/MongoDB/ElasticSearch/
-    DynamoDB no longer expose backend-specific `-2`, `-1`, or expired `0`
-    sentinels. `SCRAPY_PIPELINE_TTL=0` remains the pipeline-level permanent-value
-    shorthand and is normalized to `None`.
-  - **Memcached global clear is disabled by default.** Because Memcached cannot
-    scope deletion to this extension, `clear_storage(None)` now raises
-    `NotImplementedError` unless `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
-    Prefix clearing remains unsupported. Enabling the flag issues server-wide
-    `flush_all` and is intended only for dedicated instances.
-  - **Memcached client operations are now single-socket safe.** Storage calls,
-    health probes, and disconnect were initially serialized around pymemcache's
-    ordinary client so concurrent callers could not consume each other's
-    responses. A disconnect fences an in-progress private connection probe,
-    preventing later resurrection. `allow_flush_all` is an exact,
-    connection-generation-scoped capability, and a non-successful flush reply
-    raises `StorageError`. The serialization was later replaced by per-thread
-    clients (see the Memcached transactions entry above).
-  - **MongoDB mutations now require an acknowledged write concern.** `w=0`,
-    negative or boolean values, and unsupported write-concern strings fail at
-    settings construction and again before client I/O. Supported values are a
-    positive integer or `"majority"`; numeric environment text is normalized to
-    an integer. Negative and boolean write timeouts are also rejected.
-  - **MongoDB capability domains now require distinct collections.** Queue, set,
-    and storage collection names must be pairwise distinct at settings
-    construction and are revalidated from one immutable per-connect snapshot
-    before client I/O. Each physical collection receives a durable reserved
-    capability-domain marker, so independently configured components and
-    processes cannot claim the same collection for different roles. Replicated
-    marker claims use an isolated primary/majority read and majority write fence,
-    independent of the business write concern. A storage-wide clear preserves
-    that marker but deletes every other document; an old mixed collection could
-    therefore lose queue or set documents (including dedup fingerprints) and
-    must be split before upgrading.
-  - **DynamoDB Session/Resource/Table handles now belong to one generation.**
-    Every candidate owns a private boto3 Session instead of the process-wide
-    default. A live `connect()` is idempotent and candidates are published only
-    after the table reaches a data-plane-usable state. Disconnect fences
-    in-progress and queued connect attempts, drains admitted storage operations
-    and table creation, and closes the retired botocore client. All boto3 Resource
-    calls are serialized, and paginated clear plus lazy TTL cleanup stay on their
-    issuing table. Settings mutations take effect only after an explicit
-    `disconnect()` / `connect()`.
-  - **DynamoDB ambient custom endpoint URLs are now ignored.**
-    Every private Resource receives botocore's
-    `ignore_configured_endpoint_urls` guard. Ambient `AWS_ENDPOINT_URL`,
-    `AWS_ENDPOINT_URL_DYNAMODB`, and shared-config custom endpoints can no longer
-    bypass cloud-mode HTTPS validation; the normal credential provider chain and
-    FIPS/dual-stack endpoint selection remain available.
-  - **DynamoDB clear now reports a non-transactional, possibly partial
-    outcome.** Clear walks its strongly consistent Scan and sends one
-    revision-conditioned `DeleteItem(ALL_OLD)` per observed row, validating the
-    returned old-item identity; each delete RPC is bounded only by botocore's
-    own configured retries and network timeouts. Clear raises
-    `StorageError(operation="clear_storage", key=None)` on a lost revision
-    condition (concurrent write), a malformed Scan or conditional delete
-    response, a repeated pagination cursor, or an SDK failure. An error may
-    follow accepted deletes and no rollback is attempted; callers must treat it
-    as a possibly partial clear and rerun it as a new convergent pass. Success
-    means every row observed by that Scan was conditionally deleted, not that an
-    externally written table is empty.
-  - **Memcached / DynamoDB / MongoDB storage ops now RAISE `StorageError`
-    instead of returning a silent sentinel.** A failed `store()` previously
-    returned `None` (memcached/dynamodb) — the item pipeline believed the item
-    was stored (data-loss contract bug). Failed ops now raise
-    `StorageError(BackendError)` so `except BackendError` catches them
-    uniformly. Code that swallowed the sentinel must now
-    handle the exception; the prior behavior was a silent data-loss bug.
-- **Queue, broker, delivery, and configuration semantics.**
-  - **Cuckoo item-level deletion is now fail-safe unsupported.** Calling
-    `CuckooMembershipFilter.remove()` now raises `NotImplementedError` without
-    mutating the filter. The former behavior could delete a resident item when an
-    arbitrary, never-inserted item had the same fingerprint and bucket pair,
-    creating a false negative. Bundled `BackendDupeFilter` failed-push
-    compensation now retains the Cuckoo marker and grants the same bounded,
-    concurrent one-shot retry allowance used by Bloom filters. To migrate direct
-    callers, use `clear()` for an intentional whole-filter reset or choose an
-    exact `memory`/`set` strategy when item-level removal is required. Cuckoo
-    state is process-local, so existing tables require no persisted-state drain
-    and disappear when old workers stop; successful insertion, `FilterFull`, and
-    wire behavior are unchanged.
-  - **Fan-out queue strategies now default to versioned `v2` physical names.**
-    `priority` and `work_stealing` previously published colon-delimited physical
-    names (`{queue}:p{n}` / `{queue}:{worker}`); their default is now the
-    versioned `scrapyext-v2-…` digest namespace, which cannot alias another
-    fan-out strategy or a literal `passthrough` queue such as `jobs:p0`. There is
-    **no dual-read**: after upgrading, a settings-driven deployment on a
-    legacy-colon backend (redis, mongodb, elasticsearch, pulsar, rabbitmq)
-    immediately reads and writes the new physical queues, and backlog left in the
-    old colon-named queues is never read again. To drain an existing backlog,
-    stop every producer and consumer, set `SCRAPY_QUEUE_NAME_GENERATION="legacy_v1"`
-    (the validated knob that selects the old names; default `v2`), drain the old
-    physical queues to the agreed empty state, stop the drainers, then remove the
-    setting and restart the full worker group on `v2`. The drain knob has two
-    explicitly excluded surfaces: strict topic/queue-name backends such as SQS
-    are not in the legacy-colon set, so `legacy_v1` is a no-op there — the
-    strategy keeps reading and writing the `v2` names and a one-time warning is
-    logged when `legacy_v1` is requested; and pre-flip hash names
-    (`scrapyext-<ns>-<blake2s16>`, including the `scrapyext-worker-<digest>`
-    names used by colon-bearing discriminator identities) are unreachable under
-    both knob values and must be located and drained manually by the old name
-    format. Never mix generations: a
-    mixed fleet splits one logical backlog across two physical namespaces.
-    Colon-bearing worker IDs also change destination under `v2` — and never
-    return to the colon layout under `legacy_v1`, which hashed them away even
-    before the flip; keep worker IDs
-    stable across the migration. See
-    [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
-  - **Pulsar and RocketMQ queue depth is explicitly unsupported.** Their
-    `queue_len()` methods raise `NotImplementedError` instead of returning false
-    zero, so scheduler idle detection remains conservative. Callers that treated
-    zero as empty must handle the unsupported signal.
-  - **`priority` and `work_stealing` are rejected with Kafka and RocketMQ.** Those
-    backends' single consumers cannot isolate a scan to one strategy-created
-    physical topic; the previous combinations could rebalance, consume from the
-    wrong topic, or invalidate ack correlation.
-  - **Kafka acknowledgement tokens are assignment- and attempt-scoped.** A
-    rebalance, topic subscription switch, or successful nack fences the prior
-    delivery attempt. A late callback holding the old token can no longer commit
-    a same-offset redelivery, and token-based pop no longer populates the legacy
-    bare-commit slot.
-  - **Kafka `clear_queue()` is explicitly unsupported.** The former asynchronous
-    topic delete/immediate recreate sequence could report success before deletion
-    propagated, delete newly accepted work, or reuse old consumer-group offsets
-    against the replacement topic. It now raises `QueueError` before admin I/O
-    (parity with Pulsar/RocketMQ `clear_queue()`); perform a stopped,
-    operator-controlled drain/reset instead. Topic creation also checks
-    the admin response's per-topic error code before caching success.
-  - **Kafka queue publication now requires broker acknowledgement.** `acks=0`
-    and unsupported acknowledgement values fail before SDK I/O; use `1` or the
-    reliable default `"all"`. Newly created topics now receive the configured
-    `retention.ms` and `min.insync.replicas`, invalid min-ISR/replication pairs
-    fail fast, and the two public partition-count settings must agree because
-    queue priority maps directly to physical partitions. Existing topics remain
-    operator-managed; their policy is verified and a mismatch fails instead of
-    being silently reconfigured or ignored.
-  - **Kafka queue depth now measures consumer-group backlog conservatively.** It
-    subtracts committed offsets rather than fetched positions, so in-flight
-    unacknowledged records remain pending. A fresh group follows the configured
-    `auto_offset_reset`: `earliest` sees existing records, `latest` begins at the
-    end, and `none` raises instead of faking an empty queue. Depth metadata calls
-    are serialized with poll/ack/nack on the non-thread-safe consumer.
-  - **RocketMQ acknowledgement tokens now have one terminal outcome.** Concurrent
-    ack/nack calls for the same delivery are serialized across the broker RPC, so
-    only one can succeed. A failed broker call restores the token to a retryable
-    local state instead of consuming it locally. Token-aware pops no longer also
-    populate the legacy last-delivery slot, which could bypass this state machine.
-  - **RabbitMQ `clear_queue()` now rejects in-flight deliveries.** Rabbit's purge
-    excludes unacknowledged messages, which could previously be nacked after a
-    successful clear and resurrect pre-clear work. Exact per-queue pending counts
-    now block purge until every local delivery is acked/nacked, or until a
-    disconnect lets the broker requeue it for a post-reconnect purge. Channel
-    operations and purge share a linearization lock; unrelated queues do not
-    block one another. Token-aware pops no longer populate the legacy ack slot.
-  - **RabbitMQ connections now have explicit generations.** Calling `connect()`
-    on a healthy backend is idempotent instead of replacing and leaking the live
-    Pika session. Connection candidates remain private until fully prepared;
-    failed or disconnect-fenced candidates close locally and cannot erase or
-    resurrect a healthy generation. Replacing an unhealthy session closes its
-    handles before constructing the successor so broker-unacknowledged work can
-    be recovered. Queue durability, auto-delete, exclusivity, maximum priority,
-    and publication mode are frozen at connect, and settings changes take effect
-    only after `disconnect()` / `connect()`.
-    A timed pop fails if teardown or reconnect changes generations instead of
-    silently continuing on the replacement channel.
-  - **SQS acknowledgement tokens now have one terminal outcome.** Repeating a
-    direct token ack/nack, or invoking the opposite action after success, no
-    longer issues another broker call. Broker and disconnect failures keep the
-    token retryable and raise `QueueError`; token-aware pops no longer populate
-    the legacy last-receipt slot. Direct callers that relied on disconnected
-    settlement being a silent success must now retry after reconnection.
-  - **SQS clients, caches, and receipts now belong to one connection generation.**
-    A live `connect()` is idempotent; changing settings takes effect only after
-    an explicit `disconnect()` / `connect()`. Every admitted queue operation
-    keeps its issuing client and QueueUrl through completion, while disconnect
-    first rejects new work, drains admitted calls, then closes that client.
-    Tokens issued by a retired generation become locally stale and never send an
-    acknowledgement through a replacement client; the legacy receipt slot also
-    uses generation-aware compare-and-clear. QueueUrl discovery is single-flight
-    per logical queue, so one slow lookup does not block another queue's receipt
-    settlement. Calls that lose admission to teardown now raise `QueueError`
-    instead of racing a closing SDK client.
-  - **SQS no longer uses boto3's process-wide default Session.** Every connection
-    generation constructs and owns a private `boto3.session.Session` plus its
-    low-level client, so independent backends cannot concurrently mutate or
-    reuse non-thread-safe default-Session state and reconnects re-resolve ambient
-    credentials. Botocore's ambient credential provider chain—including
-    credential environment variables, `AWS_PROFILE`-selected shared files, and
-    IAM/workload identities—continues to work. Region remains controlled by the
-    SQS setting, an explicit SQS key pair overrides ambient credentials, and a
-    custom endpoint URL can come only from the SQS endpoint setting. Ambient
-    `AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_SQS` and shared-config custom endpoint
-    overrides are ignored so HTTP cannot bypass cloud-mode TLS validation.
-    Botocore FIPS/dual-stack selection remains available when the SQS endpoint
-    is unset. Code that depended on `boto3.setup_default_session(...)` or event
-    hooks registered only on that global Session must migrate; see
-    [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
-  - **Pulsar acknowledgement tokens now have one terminal outcome.** A successful
-    direct token ack or nack suppresses every later terminal action, including a
-    concurrent opposite action. Client failures raise `QueueError` but restore
-    the token to a retryable state and retain diagnostic in-flight tracking.
-    Token-aware pops no longer populate the legacy last-message slot; callers
-    using `pop_with_ack()` must settle the returned token explicitly.
-  - **SQS `clear_queue()` is now a real completion barrier and takes at least 60
-    seconds.** AWS PurgeQueue can keep deleting newly sent messages during that
-    window, so same-queue operations wait while clear is active; unrelated queues
-    remain available. A possibly accepted purge that returns an error also waits
-    out the window before raising, and delivery tokens from the prior queue epoch
-    are retired without another broker call.
-  - **Malformed broker payloads are terminally consumed.** When deserialization
-    deterministically fails and an ack token exists, `BackendQueue` attempts to
-    ack/drop the delivery, increments `scheduler/queue/poison_dropped`, and still
-    raises `SerializationError`. The prior nack/redelivery behavior could pin a
-    Kafka partition or create a permanently hot poison loop.
-  - **Token-bearing replacements cannot enter volatile queue state.** A retry,
-    redirect, or user-errback replacement that still owns an unacknowledged
-    broker source now raises `QueueError` before a positive-delay `delay` /
-    `time_wheel` append or any `round_robin` / `ring_buffer` append. Previously
-    the source was acked after only an in-process write and a hard crash could
-    lose both copies. Use a backend-durable strategy/path; zero effective delay
-    still pushes directly to the backend.
-  - **`BackendQueue.push` pops `delay` / `source` from `request.meta`.** A delayed
-    request that is re-pushed (e.g. by a retry) no longer re-applies the original
-    delay. Code that re-reads `request.meta['delay']` /
-    `request.meta['source']` downstream of a push will now see them absent;
-    re-push semantics changed from "re-delay every time" to "delay once".
-  - **Strategy snapshots support stable per-worker ownership.** Without an owner,
-    the existing spider+queue key remains for single-worker compatibility. Setting
-    `SCRAPY_QUEUE_SNAPSHOT_OWNER` (or the `SCRAPY_QUEUE_WORKER_ID` fallback)
-    selects a length-prefixed v2 key so same-spider workers cannot overwrite one
-    another. A restored checkpoint now remains available until the next clean
-    close replaces it with current state or deletes it after a clean drain. This
-    makes a crash during recovery at-least-once: completed entries may replay,
-    but pending entries cannot disappear with an eagerly deleted checkpoint.
-    Enabling an owner intentionally leaves the old unowned key untouched;
-    migrate or discard it explicitly.
+
+#### Transport and credentials
+
+- **Remote anonymous plaintext is fail-closed across Redis, MongoDB,
+  Elasticsearch, Kafka, Pulsar, and RocketMQ.** Non-loopback plaintext now
+  requires the backend's exact `ALLOW_REMOTE_PLAINTEXT=True` trusted-network
+  override; the former warning-only transition is over. Loopback development
+  remains available. Authenticated plaintext is preserved only for direct,
+  literal-loopback standalone Redis and MongoDB development connections. Remote
+  authenticated Redis and MongoDB connections require verified TLS; the remote
+  plaintext override never weakens credential transport requirements.
+- **Redis discovery-mode loopback seeds no longer exempt anonymous
+  plaintext.** Sentinel and Cluster can resolve non-loopback masters/shards,
+  so loopback seed addresses now require
+  `SCRAPY_REDIS_ALLOW_REMOTE_PLAINTEXT=True` (or TLS) for anonymous plaintext,
+  matching the discovery-nonlocality rule already used for authenticated
+  connections; direct standalone loopback Redis (and its deprecated
+  primary-only `master_slave` alias) is unchanged.
+- **Remote TLS verification can no longer be disabled anonymously.** Redis
+  requires hostname checks, Elasticsearch requires certificate verification,
+  and Pulsar requires certificate and hostname verification for non-loopback
+  TLS endpoints. MongoDB, Elasticsearch, and Pulsar now reject TLS material or
+  controls ignored by their selected mode/scheme. RocketMQ exposes no custom CA
+  controls in its supported SDK; only its existing TLS switch can be enforced.
+- **Standalone SQS and DynamoDB remote HTTP endpoints are fail-closed.**
+  Loopback LocalStack remains available, while non-loopback HTTP requires the
+  backend's exact `ALLOW_REMOTE_HTTP=True` trusted-network override. Explicit
+  credentials are never permitted over remote HTTP, even with the override;
+  cloud custom endpoints remain HTTPS-only. Each generation immutably captures
+  its validated endpoint policy.
+- **Redis deployment-mode inputs now match effective SDK behavior.** Cluster
+  rejects `db != 0` instead of silently using DB0. `master_slave` remains only
+  as a deprecated primary-only alias; its historical `replicas` and
+  `read_from_replicas` inputs are deprecated and now require empty/false rather
+  than pretending to route stale reads. Redis node lists accept only strict
+  `host:port` / `[IPv6]:port` syntax; scalar ports reject coercive bool, float,
+  bytes, sign, separator, and whitespace forms; and ambiguous legacy numeric
+  IPv4 spellings must be written as canonical dotted quads. Scheme, userinfo,
+  path, query, and control-character forms fail without retaining the address.
+  Non-selected topology inputs, the historical `masters` input, and Cluster
+  redirect budgets above 100 now fail instead of being ignored. Supplying TLS
+  certificate material while TLS is disabled also fails instead of silently
+  opening plaintext. See the migration guide before carrying an old mode
+  configuration into the next pre-1.0 minor release.
+- **Kafka authentication is now mechanism-complete.** SASL transports require
+  an explicit mechanism; PLAIN/SCRAM require a non-empty username/password
+  pair, while GSSAPI preserves ambient Kerberos and rejects ignored PLAIN
+  fields. OAUTHBEARER now fails fast because no token-provider setting exists.
+  Empty Confluent keys/secrets can no longer fall through to SDK plaintext
+  defaults, credentials in non-Confluent modes are no longer silently ignored,
+  and post-construction credential mutation is rechecked before client I/O.
+- **Pulsar `auth_token` now requires fully verified TLS.** Authenticated
+  settings require `pulsar+ssl://`, `allow_insecure_connection=False`, and
+  `tls_validate_hostname=True`; an empty/blank token is rejected. Service URL
+  userinfo is forbidden so credentials cannot be retained in config or logs.
+  Operators using token auth must fix the broker certificate/service hostname
+  rather than use either TLS validation escape hatch.
+- **Pulsar TLS now validates broker hostnames by default.** The backend now
+  translates its public compatibility fields to the real pulsar-client
+  `tls_*` constructor keywords; the previous names made every TLS client
+  construction fail. New setting `SCRAPY_PULSAR_TLS_VALIDATE_HOSTNAME=True`
+  also closes the SDK's insecure default. Unauthenticated local deployments may
+  set it to `False` only as an explicit development compatibility escape hatch;
+  token authentication cannot. Each client generation now uses one validated,
+  repr-redacted snapshot for client and subscription construction, and public
+  startup tracebacks suppress driver text. Service URLs are normalized to the
+  SDK's case-sensitive scheme and single-prefix cluster syntax; see
+  [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
+- **Remote Memcached plaintext is now explicit.** Memcached exposes neither
+  authentication nor transport encryption through this backend, so a
+  non-loopback host now requires
+  `SCRAPY_MEMCACHED_ALLOW_REMOTE_PLAINTEXT=True`. Enable it only across an
+  isolated trusted network. Connection values are revalidated into one
+  immutable snapshot, a client is not published until `stats()` succeeds,
+  repeated connect is idempotent, and startup errors suppress driver text.
+- **Memcached mutations now wait for server replies.** pymemcache defaults to
+  `default_noreply=True`, which reports `True` after sending a command without
+  reading `STORED`, `DELETED`, or an error. The backend now constructs every
+  client generation with `default_noreply=False`, so store/delete/global-clear
+  success reflects a parsed server response; ambiguous transport failures raise
+  the existing typed storage error.
+- **Authenticated RocketMQ connections now require TLS.** New setting
+  `SCRAPY_ROCKETMQ_TLS_ENABLED` is passed to both the Producer and
+  SimpleConsumer gRPC clients. Any explicit access/secret key must be a complete
+  non-empty pair and implies TLS; cloud mode always requires both credentials
+  and TLS. Connection setup now revalidates one coherent value snapshot and
+  repr-redacts SDK-bound credentials and sanitizes public startup failure text.
+  Anonymous standalone/cluster deployments retain the existing plaintext
+  default.
+- **Redis `ssl_enabled=True` now requires `ssl_cafile`.** `RedisSettings(
+  ssl_enabled=True)` rejects a missing `ssl_cafile`. TLS
+  without a pinned CA is vulnerable to MITM; operators who previously relied
+  on the system CA store must now pass an explicit `SCRAPY_REDIS_SSL_CAFILE`.
+  Sentinel discovery now inherits the same TLS/CA/hostname/client-certificate
+  policy instead of silently using plaintext control connections. Client cert
+  and key must be configured together; Redis startup errors no longer include
+  raw driver text, while SDK-bound passwords are repr-redacted.
+- **RabbitMQ remote connections now require verified TLS.** Plaintext AMQP is
+  limited to loopback-only endpoint sets; one remote primary or cluster node
+  requires `ssl_enabled=True` and `CERT_REQUIRED`. Each Pika `SSLOptions`
+  instance now receives the actual node hostname for SNI/certificate matching,
+  client certificate/key files must be paired, and the remote `guest` user is
+  rejected. AMQP URL userinfo is no longer accepted—use the explicit username
+  and password fields—and an `amqps://` URL cannot be downgraded by an explicit
+  false TLS flag. Connect-time validation uses one repr-redacted snapshot and
+  public startup tracebacks suppress raw driver text.
+
+#### Storage and Redis keys
+
+- **Redis now uses a namespaced, domain-separated physical-key layout.** Queue,
+  set, and storage operations no longer address legacy raw keys. The default
+  namespace is `scrapy-extension`; independent applications sharing a Redis
+  database must choose distinct `SCRAPY_REDIS_NAMESPACE` values. There is no
+  implicit legacy fallback because it could read or delete another
+  application's key. Drain or explicitly migrate persistent data before
+  upgrading; see [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
+- **Redis clients and namespaces now belong to immutable connection
+  generations.** While a generation is published, `connect()` is idempotent
+  instead of replacing its client; use `disconnect()` / `connect()` after a
+  failed health probe or to apply changed connection-used endpoint,
+  credential, TLS, mode, or namespace values. Candidates remain private
+  through their health check, and disconnect fences both in-progress and
+  already queued connection intents. Every bundled queue, set, storage, and
+  health operation leases one client and namespace snapshot; timed pop is
+  interrupted by teardown, while other admitted operations drain before the
+  data client and all Sentinel discovery clients close. A new operation after
+  completed teardown retains lazy reconnect, but an old loop cannot cross that
+  boundary. Direct Redis pop now rejects booleans, negative, non-finite,
+  non-numeric, and overflowing timeout values before lazy connection. A failed
+  SCAN/DELETE storage clear is explicitly reported as possibly partial. The raw
+  `client` property remains a point-in-time compatibility escape hatch and is
+  not protected after it returns. Sentinel pools now receive the configured
+  connection cap, and the cluster coverage setting is mapped to redis-py's
+  supported `require_full_coverage` parameter.
+- **Redis data commands no longer receive automatic SDK transport retries.**
+  Across the supported redis-py 8.x range, the deprecated
+  `retry_on_timeout=False` flag does not reliably remove `TimeoutError` from
+  the default retry policy; a lost response could therefore replay an already
+  committed Lua push or pop. Standalone, master-slave, Sentinel-master, and
+  Cluster data clients now receive a fresh zero-replay policy that still runs
+  redis-py's failed-connection cleanup before raising the existing typed
+  backend error. This prevents a hidden replay after an outcome-ambiguous
+  connection, write, or response failure but does not remove ambiguity or roll
+  back the first attempt. Server-confirmed non-execution paths such as
+  NOSCRIPT and Cluster MOVED/ASK/TRYAGAIN retain their protocol continuation.
+  redis-py couples ClusterDown/SlotNotCovered recovery to the same outer retry
+  count, so those two errors now fail fast while MOVED/ASK/TRYAGAIN routing is
+  unchanged. The Stable
+  `SCRAPY_REDIS_RETRY_ON_TIMEOUT` input retains its historical default and both
+  values remain parseable for compatibility, but it is deprecated, ignored by
+  the data plane, and emits `FutureWarning` when explicitly supplied. Remove it
+  from configurations rather than replacing it with manager connection-retry
+  settings. `SCRAPY_REDIS_SENTINEL_RETRY_ON_TIMEOUT` now controls only
+  read-only discovery and permits at most one immediate SDK retry per control
+  request after a timeout when enabled. This Retry policy does not retry
+  authentication failures, although Sentinel may continue to another
+  configured endpoint; manager-level connection attempts remain separate.
+- **Storage TTL inputs and results are uniform across all five backends.** Direct
+  `StorageBackend.store` calls accept only `None` or a positive integer number
+  of seconds; zero, negatives, floats, and booleans now raise `ValueError`.
+  `ttl()` returns a non-negative integer or `None`; Redis/MongoDB/ElasticSearch/
+  DynamoDB no longer expose backend-specific `-2`, `-1`, or expired `0`
+  sentinels. `SCRAPY_PIPELINE_TTL=0` remains the pipeline-level permanent-value
+  shorthand and is normalized to `None`.
+- **Memcached global clear is disabled by default.** Because Memcached cannot
+  scope deletion to this extension, `clear_storage(None)` now raises
+  `NotImplementedError` unless `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`.
+  Prefix clearing remains unsupported. Enabling the flag issues server-wide
+  `flush_all` and is intended only for dedicated instances.
+- **Memcached client operations are now single-socket safe.** Storage calls,
+  health probes, and disconnect were initially serialized around pymemcache's
+  ordinary client so concurrent callers could not consume each other's
+  responses. A disconnect fences an in-progress private connection probe,
+  preventing later resurrection. `allow_flush_all` is an exact,
+  connection-generation-scoped capability, and a non-successful flush reply
+  raises `StorageError`. The serialization was later replaced by per-thread
+  clients (see the Memcached transactions entry above).
+- **MongoDB mutations now require an acknowledged write concern.** `w=0`,
+  negative or boolean values, and unsupported write-concern strings fail at
+  settings construction and again before client I/O. Supported values are a
+  positive integer or `"majority"`; numeric environment text is normalized to
+  an integer. Negative and boolean write timeouts are also rejected.
+- **MongoDB capability domains now require distinct collections.** Queue, set,
+  and storage collection names must be pairwise distinct at settings
+  construction and are revalidated from one immutable per-connect snapshot
+  before client I/O. Each physical collection receives a durable reserved
+  capability-domain marker, so independently configured components and
+  processes cannot claim the same collection for different roles. Replicated
+  marker claims use an isolated primary/majority read and majority write fence,
+  independent of the business write concern. A storage-wide clear preserves
+  that marker but deletes every other document; an old mixed collection could
+  therefore lose queue or set documents (including dedup fingerprints) and
+  must be split before upgrading.
+- **DynamoDB Session/Resource/Table handles now belong to one generation.**
+  Every candidate owns a private boto3 Session instead of the process-wide
+  default. A live `connect()` is idempotent and candidates are published only
+  after the table reaches a data-plane-usable state. Disconnect fences
+  in-progress and queued connect attempts, drains admitted storage operations
+  and table creation, and closes the retired botocore client. All boto3 Resource
+  calls are serialized, and paginated clear plus lazy TTL cleanup stay on their
+  issuing table. Settings mutations take effect only after an explicit
+  `disconnect()` / `connect()`.
+- **DynamoDB ambient custom endpoint URLs are now ignored.**
+  Every private Resource receives botocore's
+  `ignore_configured_endpoint_urls` guard. Ambient `AWS_ENDPOINT_URL`,
+  `AWS_ENDPOINT_URL_DYNAMODB`, and shared-config custom endpoints can no longer
+  bypass cloud-mode HTTPS validation; the normal credential provider chain and
+  FIPS/dual-stack endpoint selection remain available.
+- **DynamoDB clear now reports a non-transactional, possibly partial
+  outcome.** Clear walks its strongly consistent Scan and sends one
+  revision-conditioned `DeleteItem(ALL_OLD)` per observed row, validating the
+  returned old-item identity; each delete RPC is bounded only by botocore's
+  own configured retries and network timeouts. Clear raises
+  `StorageError(operation="clear_storage", key=None)` on a lost revision
+  condition (concurrent write), a malformed Scan or conditional delete
+  response, a repeated pagination cursor, or an SDK failure. An error may
+  follow accepted deletes and no rollback is attempted; callers must treat it
+  as a possibly partial clear and rerun it as a new convergent pass. Success
+  means every row observed by that Scan was conditionally deleted, not that an
+  externally written table is empty.
+- **Memcached / DynamoDB / MongoDB storage ops now RAISE `StorageError`
+  instead of returning a silent sentinel.** A failed `store()` previously
+  returned `None` (memcached/dynamodb) — the item pipeline believed the item
+  was stored (data-loss contract bug). Failed ops now raise
+  `StorageError(BackendError)` so `except BackendError` catches them
+  uniformly. Code that swallowed the sentinel must now
+  handle the exception; the prior behavior was a silent data-loss bug.
+
+#### Queues and delivery
+
+- **Cuckoo item-level deletion is now fail-safe unsupported.** Calling
+  `CuckooMembershipFilter.remove()` now raises `NotImplementedError` without
+  mutating the filter. The former behavior could delete a resident item when an
+  arbitrary, never-inserted item had the same fingerprint and bucket pair,
+  creating a false negative. Bundled `BackendDupeFilter` failed-push
+  compensation now retains the Cuckoo marker and grants the same bounded,
+  concurrent one-shot retry allowance used by Bloom filters. To migrate direct
+  callers, use `clear()` for an intentional whole-filter reset or choose an
+  exact `memory`/`set` strategy when item-level removal is required. Cuckoo
+  state is process-local, so existing tables require no persisted-state drain
+  and disappear when old workers stop; successful insertion, `FilterFull`, and
+  wire behavior are unchanged.
+- **Fan-out queue strategies now default to versioned `v2` physical names.**
+  `priority` and `work_stealing` previously published colon-delimited physical
+  names (`{queue}:p{n}` / `{queue}:{worker}`); their default is now the
+  versioned `scrapyext-v2-…` digest namespace, which cannot alias another
+  fan-out strategy or a literal `passthrough` queue such as `jobs:p0`. There is
+  **no dual-read**: after upgrading, a settings-driven deployment on a
+  legacy-colon backend (redis, mongodb, elasticsearch, pulsar, rabbitmq)
+  immediately reads and writes the new physical queues, and backlog left in the
+  old colon-named queues is never read again. To drain an existing backlog,
+  stop every producer and consumer, set `SCRAPY_QUEUE_NAME_GENERATION="legacy_v1"`
+  (the validated knob that selects the old names; default `v2`), drain the old
+  physical queues to the agreed empty state, stop the drainers, then remove the
+  setting and restart the full worker group on `v2`. The drain knob has two
+  explicitly excluded surfaces: strict topic/queue-name backends such as SQS
+  are not in the legacy-colon set, so `legacy_v1` is a no-op there — the
+  strategy keeps reading and writing the `v2` names and a one-time warning is
+  logged when `legacy_v1` is requested; and pre-flip hash names
+  (`scrapyext-<ns>-<blake2s16>`, including the `scrapyext-worker-<digest>`
+  names used by colon-bearing discriminator identities) are unreachable under
+  both knob values and must be located and drained manually by the old name
+  format. Never mix generations: a
+  mixed fleet splits one logical backlog across two physical namespaces.
+  Colon-bearing worker IDs also change destination under `v2` — and never
+  return to the colon layout under `legacy_v1`, which hashed them away even
+  before the flip; keep worker IDs
+  stable across the migration. See
+  [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
+- **Pulsar and RocketMQ queue depth is explicitly unsupported.** Their
+  `queue_len()` methods raise `NotImplementedError` instead of returning false
+  zero, so scheduler idle detection remains conservative. Callers that treated
+  zero as empty must handle the unsupported signal.
+- **`priority` and `work_stealing` are rejected with Kafka and RocketMQ.** Those
+  backends' single consumers cannot isolate a scan to one strategy-created
+  physical topic; the previous combinations could rebalance, consume from the
+  wrong topic, or invalidate ack correlation.
+- **Kafka acknowledgement tokens are assignment- and attempt-scoped.** A
+  rebalance, topic subscription switch, or successful nack fences the prior
+  delivery attempt. A late callback holding the old token can no longer commit
+  a same-offset redelivery, and token-based pop no longer populates the legacy
+  bare-commit slot.
+- **Kafka `clear_queue()` is explicitly unsupported.** The former asynchronous
+  topic delete/immediate recreate sequence could report success before deletion
+  propagated, delete newly accepted work, or reuse old consumer-group offsets
+  against the replacement topic. It now raises `QueueError` before admin I/O
+  (parity with Pulsar/RocketMQ `clear_queue()`); perform a stopped,
+  operator-controlled drain/reset instead. Topic creation also checks
+  the admin response's per-topic error code before caching success.
+- **Kafka queue publication now requires broker acknowledgement.** `acks=0`
+  and unsupported acknowledgement values fail before SDK I/O; use `1` or the
+  reliable default `"all"`. Newly created topics now receive the configured
+  `retention.ms` and `min.insync.replicas`, invalid min-ISR/replication pairs
+  fail fast, and the two public partition-count settings must agree because
+  queue priority maps directly to physical partitions. Existing topics remain
+  operator-managed; their policy is verified and a mismatch fails instead of
+  being silently reconfigured or ignored.
+- **Kafka queue depth now measures consumer-group backlog conservatively.** It
+  subtracts committed offsets rather than fetched positions, so in-flight
+  unacknowledged records remain pending. A fresh group follows the configured
+  `auto_offset_reset`: `earliest` sees existing records, `latest` begins at the
+  end, and `none` raises instead of faking an empty queue. Depth metadata calls
+  are serialized with poll/ack/nack on the non-thread-safe consumer.
+- **RocketMQ acknowledgement tokens now have one terminal outcome.** Concurrent
+  ack/nack calls for the same delivery are serialized across the broker RPC, so
+  only one can succeed. A failed broker call restores the token to a retryable
+  local state instead of consuming it locally. Token-aware pops no longer also
+  populate the legacy last-delivery slot, which could bypass this state machine.
+- **RabbitMQ `clear_queue()` now rejects in-flight deliveries.** Rabbit's purge
+  excludes unacknowledged messages, which could previously be nacked after a
+  successful clear and resurrect pre-clear work. Exact per-queue pending counts
+  now block purge until every local delivery is acked/nacked, or until a
+  disconnect lets the broker requeue it for a post-reconnect purge. Channel
+  operations and purge share a linearization lock; unrelated queues do not
+  block one another. Token-aware pops no longer populate the legacy ack slot.
+- **RabbitMQ connections now have explicit generations.** Calling `connect()`
+  on a healthy backend is idempotent instead of replacing and leaking the live
+  Pika session. Connection candidates remain private until fully prepared;
+  failed or disconnect-fenced candidates close locally and cannot erase or
+  resurrect a healthy generation. Replacing an unhealthy session closes its
+  handles before constructing the successor so broker-unacknowledged work can
+  be recovered. Queue durability, auto-delete, exclusivity, maximum priority,
+  and publication mode are frozen at connect, and settings changes take effect
+  only after `disconnect()` / `connect()`.
+  A timed pop fails if teardown or reconnect changes generations instead of
+  silently continuing on the replacement channel.
+- **SQS acknowledgement tokens now have one terminal outcome.** Repeating a
+  direct token ack/nack, or invoking the opposite action after success, no
+  longer issues another broker call. Broker and disconnect failures keep the
+  token retryable and raise `QueueError`; token-aware pops no longer populate
+  the legacy last-receipt slot. Direct callers that relied on disconnected
+  settlement being a silent success must now retry after reconnection.
+- **SQS clients, caches, and receipts now belong to one connection generation.**
+  A live `connect()` is idempotent; changing settings takes effect only after
+  an explicit `disconnect()` / `connect()`. Every admitted queue operation
+  keeps its issuing client and QueueUrl through completion, while disconnect
+  first rejects new work, drains admitted calls, then closes that client.
+  Tokens issued by a retired generation become locally stale and never send an
+  acknowledgement through a replacement client; the legacy receipt slot also
+  uses generation-aware compare-and-clear. QueueUrl discovery is single-flight
+  per logical queue, so one slow lookup does not block another queue's receipt
+  settlement. Calls that lose admission to teardown now raise `QueueError`
+  instead of racing a closing SDK client.
+- **SQS no longer uses boto3's process-wide default Session.** Every connection
+  generation constructs and owns a private `boto3.session.Session` plus its
+  low-level client, so independent backends cannot concurrently mutate or
+  reuse non-thread-safe default-Session state and reconnects re-resolve ambient
+  credentials. Botocore's ambient credential provider chain—including
+  credential environment variables, `AWS_PROFILE`-selected shared files, and
+  IAM/workload identities—continues to work. Region remains controlled by the
+  SQS setting, an explicit SQS key pair overrides ambient credentials, and a
+  custom endpoint URL can come only from the SQS endpoint setting. Ambient
+  `AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_SQS` and shared-config custom endpoint
+  overrides are ignored so HTTP cannot bypass cloud-mode TLS validation.
+  Botocore FIPS/dual-stack selection remains available when the SQS endpoint
+  is unset. Code that depended on `boto3.setup_default_session(...)` or event
+  hooks registered only on that global Session must migrate; see
+  [`docs/06-guides/user-guides/migration-guide.md`](../docs/06-guides/user-guides/migration-guide.md).
+- **Pulsar acknowledgement tokens now have one terminal outcome.** A successful
+  direct token ack or nack suppresses every later terminal action, including a
+  concurrent opposite action. Client failures raise `QueueError` but restore
+  the token to a retryable state and retain diagnostic in-flight tracking.
+  Token-aware pops no longer populate the legacy last-message slot; callers
+  using `pop_with_ack()` must settle the returned token explicitly.
+- **SQS `clear_queue()` is now a real completion barrier and takes at least 60
+  seconds.** AWS PurgeQueue can keep deleting newly sent messages during that
+  window, so same-queue operations wait while clear is active; unrelated queues
+  remain available. A possibly accepted purge that returns an error also waits
+  out the window before raising, and delivery tokens from the prior queue epoch
+  are retired without another broker call.
+- **Malformed broker payloads are terminally consumed.** When deserialization
+  deterministically fails and an ack token exists, `BackendQueue` attempts to
+  ack/drop the delivery, increments `scheduler/queue/poison_dropped`, and still
+  raises `SerializationError`. The prior nack/redelivery behavior could pin a
+  Kafka partition or create a permanently hot poison loop.
+- **Token-bearing replacements cannot enter volatile queue state.** A retry,
+  redirect, or user-errback replacement that still owns an unacknowledged
+  broker source now raises `QueueError` before a positive-delay `delay` /
+  `time_wheel` append or any `round_robin` / `ring_buffer` append. Previously
+  the source was acked after only an in-process write and a hard crash could
+  lose both copies. Use a backend-durable strategy/path; zero effective delay
+  still pushes directly to the backend.
+- **`BackendQueue.push` pops `delay` / `source` from `request.meta`.** A delayed
+  request that is re-pushed (e.g. by a retry) no longer re-applies the original
+  delay. Code that re-reads `request.meta['delay']` /
+  `request.meta['source']` downstream of a push will now see them absent;
+  re-push semantics changed from "re-delay every time" to "delay once".
+- **Strategy snapshots support stable per-worker ownership.** Without an owner,
+  the existing spider+queue key remains for single-worker compatibility. Setting
+  `SCRAPY_QUEUE_SNAPSHOT_OWNER` (or the `SCRAPY_QUEUE_WORKER_ID` fallback)
+  selects a length-prefixed v2 key so same-spider workers cannot overwrite one
+  another. A restored checkpoint now remains available until the next clean
+  close replaces it with current state or deletes it after a clean drain. This
+  makes a crash during recovery at-least-once: completed entries may replay,
+  but pending entries cannot disappear with an eagerly deleted checkpoint.
+  Enabling an owner intentionally leaves the old unowned key untouched;
+  migrate or discard it explicitly.
 
 ### Compatibility and upgrade
 
@@ -706,12 +712,6 @@ upgrading.
     and length-prefixed digest helpers are also shared across backends and
     physical naming, and untrusted mapping reads preserve a caller-supplied
     malformed sentinel instead of collapsing it to the default value.
-  - **Wheel and sdist manifest verification is one tool.** CI and release
-    workflows now invoke `tools/verify_dist_manifests.py`, which owns the
-    forbidden-path patterns and required archive entries; action refs are
-    pinned to release tags with least-privilege permissions, and CI concurrency
-    groups distinguish pull-request refs from push/schedule runs so only pull
-    requests cancel in place.
   - **CI evidence and provenance gates share one implementation per rule.**
     Coverage and benchmark gates invoke `tools/evaluate_ci_evidence.py`, the
     attested-digest cross-check lives in `tools/verify_attested_digests.py`, and
@@ -940,6 +940,14 @@ upgrading.
   - Kafka SASL password is wrapped in a redacting `str` subclass so
     `repr(producer_config)` no longer leaks it.
 - **Tooling, CI, packaging, and documentation policy.**
+  - **CI and release now verify the wheel and sdist as a pair.**
+    `tools/verify_dist_manifests.py` rejects mismatched versions, ambiguous
+    paths, extra wheel roots and files outside the sdist's versioned directory.
+    The source archive must include the verifier, test setup, documentation
+    index and every evidence fixture named by the checked-in audit policy.
+    An unreadable policy stops verification rather than dropping requirements.
+  - Workflow actions are pinned to release tags with least-privilege permissions.
+    Only superseded pull-request runs cancel in place, not pushes or scheduled runs.
   - CI now validates evidence with integer coverage arithmetic, credentialless
     checkouts, pinned interpreter versions, strict artifact manifests, and a
     release-evidence gate requiring at least one successful `push`-event CI
@@ -1029,6 +1037,13 @@ upgrading.
 
 ### Fixed
 
+- **Pipeline shutdown and delayed dispatch.**
+  - `BackendPipeline` rejects new items and another open while shutdown waits
+    for an async open to finish. Previously, new work could slip in between
+    worker completion and the reactor callback. Already admitted work can finish.
+  - `time_wheel` no longer publishes a fractional delay before its release tick
+    when an idle worker scans a full rotation. An overdue request in the same
+    slot still goes out immediately on that poll.
 - **Teardown, lifecycle, ownership, and close reliability.**
   - Queue, snapshot, dupefilter, pipeline, scheduler, and spider teardown now
     recover from interrupted waits without leaking reservations, leases, handles,
