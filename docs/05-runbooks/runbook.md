@@ -325,6 +325,13 @@ SCRAPY_QUEUE_STRATEGY = "delay"
 SCRAPY_QUEUE_DELAY_DEFAULT = 2.0  # seconds
 ```
 
+**Allow for tick rounding when measuring short delays.** A request in a
+`time_wheel` slot becomes eligible on the first tick at or after its deadline.
+At one tick per second, a deadline of 4.25 seconds becomes eligible at 5, even
+if a worker catches up at 4.5 and scans the entire wheel. The worker still
+needs to poll. Delays longer than one rotation use the overflow heap and
+are checked against their deadlines directly.
+
 **Caveat:** every non-`passthrough` queue strategy keeps at least some state in-process. Only `passthrough` is distributed-exact. Treat delay heaps, timing wheels, rate limiters, work-stealing cursors, and ring buffers as performance/fairness tools rather than durable scheduling logs.
 
 When a strategy accepts only into process-local state, the bundled duplicate

@@ -440,13 +440,13 @@ def test_mixed_future_slot_drain_never_rotates_business_entries():
             raise AssertionError(f"slot drain must not rotate by {n}")
 
     s, qb, clock = _strategy(wheel_size=4, clock_value=0.0)
-    clock[0] = 100.0
-    s.push("q", b"first", delay=0.9)  # ready=100.9, slot=1
-    clock[0] = 100.1
-    s.push("q", b"second", delay=0.3)  # ready=100.4, slot=1
+    clock[0] = 100.25
+    s.push("q", b"first", delay=4.0)  # tick 105, slot 1
+    clock[0] = 100.5
+    s.push("q", b"second", delay=0.25)  # tick 101, slot 1
     s._wheel[1] = RotationForbiddenDeque(s._wheel[1])
 
-    clock[0] = 100.5
+    clock[0] = 101.0
     s.pop("q")
 
     assert [item for _ready_at, item, _priority in s._wheel[1]] == [
@@ -454,7 +454,7 @@ def test_mixed_future_slot_drain_never_rotates_business_entries():
     ]
     assert [published.args[1] for published in qb.push.call_args_list] == [b"second"]
 
-    clock[0] = 101.0
+    clock[0] = 105.0
     s.pop("q")
 
     assert [published.args[1] for published in qb.push.call_args_list] == [
@@ -693,6 +693,22 @@ def test_long_idle_drain_does_not_release_future_wheel_item_early():
     clock[0] = 8.0
     s.pop("q")
     qb.push.assert_called_once_with("q", b"future", 0.0)
+
+
+def test_catch_up_respects_release_tick_for_entries_sharing_a_slot():
+    """A full scan can visit the next tick's slot via an earlier rotation."""
+    s, qb, clock = _strategy(wheel_size=4, clock_value=0.0)
+    s.push("q", b"overdue", delay=0.25)  # tick 1, slot 1
+    clock[0] = 4.0
+    s.push("q", b"next", delay=0.25)  # tick 5, also slot 1
+
+    clock[0] = 4.5
+    s.pop("q")
+    qb.push.assert_called_once_with("q", b"overdue", 0.0)
+
+    clock[0] = 5.0
+    s.pop("q")
+    assert [call.args[1] for call in qb.push.call_args_list] == [b"overdue", b"next"]
 
 
 def test_wrap_around_drains_correct_slot():

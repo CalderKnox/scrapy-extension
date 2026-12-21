@@ -585,7 +585,12 @@ class TimeWheelQueueStrategy(QueueStrategy):
                     entries_iter = ()
                 for index, (entry, sequence) in enumerate(entries_iter):
                     ready_at, item, priority = entry
-                    if ready_at <= now:
+                    # A catch-up scan can touch next tick's slot one rotation
+                    # early. Require its release tick, not just the raw delay.
+                    if (
+                        ready_at <= now
+                        and ready_at * self._ticks_per_second <= now_tick
+                    ):
                         wheel_origin[(slot, sequence)] = index
                         candidates.append(
                             (
