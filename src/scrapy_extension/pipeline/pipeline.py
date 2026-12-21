@@ -655,11 +655,16 @@ class BackendPipeline:
         del spider
         return None
 
+    def _close_in_progress_locked(self) -> bool:
+        # A close queued behind an open remains pending after the open worker
+        # clears _opening, until the reactor continuation claims _closing.
+        return self._closing or self._close_async_pending
+
     def _open_spider_async(self, spider: Spider | None) -> Deferred[None]:
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("pipeline is closed")
-            if self._closing or self._opening:
+            if self._close_in_progress_locked() or self._opening:
                 raise RuntimeError(
                     "pipeline lifecycle transition is already in progress"
                 )
@@ -790,8 +795,9 @@ class BackendPipeline:
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("pipeline is closed")
-            if (self._closing or self._pending_close_error is not None) and (
-                opening_generation is None
+            if opening_generation is None and (
+                self._close_in_progress_locked()
+                or self._pending_close_error is not None
             ):
                 raise RuntimeError("pipeline close must be retried")
             if opening_generation is None and self._opening:
@@ -1477,7 +1483,10 @@ class BackendPipeline:
             with self._lifecycle_lock:
                 if self._closed:
                     raise RuntimeError("pipeline is closed")
-                if self._closing or self._pending_close_error is not None:
+                if (
+                    self._close_in_progress_locked()
+                    or self._pending_close_error is not None
+                ):
                     raise RuntimeError("pipeline close must be retried")
                 if self._opening:
                     raise RuntimeError("pipeline open is still in progress")
@@ -1629,7 +1638,8 @@ class BackendPipeline:
                 if self._opening and not admitted_before_close:
                     raise RuntimeError("pipeline open is still in progress")
                 if (
-                    self._closing or self._pending_close_error is not None
+                    self._close_in_progress_locked()
+                    or self._pending_close_error is not None
                 ) and not admitted_before_close:
                     raise RuntimeError("pipeline close must be retried")
                 resolved_spider = self._resolve_spider(spider)

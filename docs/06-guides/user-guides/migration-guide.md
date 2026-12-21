@@ -1429,12 +1429,17 @@ in-process and cannot be migrated across a restart.
 
 ## Pipeline and Spider Lifecycle Cleanup
 
-Duplicate `BackendPipeline.open_spider()` calls are now explicit: opening the
-same already-open spider is idempotent, a different spider raises
-`RuntimeError`, and a duplicate concurrent async open returns a settled Deferred
-without starting a second lifecycle attempt. A concurrent synchronous open while
-another open is still in progress is rejected, and `spider_opened` does not
-connect while a close owns the manager. In synchronous mode a close waiting
+**Stop submitting items as soon as shutdown starts.** If `close_spider()` is
+waiting for an async open, both `process_item()` and `open_spider()` reject
+new work, even after the worker returns but before the reactor delivers its
+completion. Already admitted items can finish. Wait for close to complete
+rather than using another open to probe readiness.
+
+While `BackendPipeline.open_spider()` is in progress, another open raises
+`RuntimeError`. Once open, calling it again for the same spider is idempotent
+(the async path returns a settled Deferred); a different spider raises
+`RuntimeError`. `spider_opened` does not connect while a close owns the
+manager. In synchronous mode a close waiting
 on an in-progress open receives the single teardown transaction; if that open
 fails, rollback keeps the opening fence until its close completes before waking
 the close waiter. A close waiting on an async operation that cannot be observed

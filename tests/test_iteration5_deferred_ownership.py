@@ -448,7 +448,10 @@ def test_pipeline_close_rejects_unrelated_concurrent_attempts():
     assert pipeline._closed is False
 
 
-def test_pipeline_close_waits_for_late_open_success_without_failure(monkeypatch):
+@pytest.mark.parametrize("reactor_running", [False, True])
+def test_pipeline_close_waits_for_late_open_success_without_failure(
+    monkeypatch, reactor_running
+):
     fake_reactor = _FakeReactor()
     workers: list[tuple[Deferred[object], object, tuple, dict]] = []
     close_calls: list[tuple[Deferred[object], Deferred[object], object, tuple]] = []
@@ -476,6 +479,19 @@ def test_pipeline_close_waits_for_late_open_success_without_failure(monkeypatch)
     closing = pipeline.close_spider(spider)
     worker, function, args, kwargs = workers[0]
     function(*args, **kwargs)
+
+    # The open worker has returned, but the reactor has not delivered its
+    # completion to the waiting close yet. Neither entry point may admit work.
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline_module, "reactor_is_running", lambda: reactor_running)
+        with pytest.raises(RuntimeError, match="pipeline close"):
+            pipeline.process_item({"value": "late"}, spider)
+        with pytest.raises(RuntimeError, match="pipeline (close|lifecycle)"):
+            pipeline.open_spider(spider)
+    assert not close_calls
+    assert len(workers) == 1
+    manager.get_storage_backend.return_value.store.assert_not_called()
+
     worker.callback(None)
     operation, bounded, close_function, close_args = close_calls[0]
     close_function(*close_args)
