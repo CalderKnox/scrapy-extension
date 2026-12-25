@@ -199,6 +199,8 @@ or cancel an SDK call already in progress.
 | Where time is spent | Check first |
 |---|---|
 | One backend request | The driver's native timeout and retry settings. |
+| Throttled pops | Check [the interval since the last delivery](#diagnose-throttled-pops) separately from the time spent waiting for another caller or the backend. |
+| Work stealing | Compare the [total pop budget](#diagnose-work-stealing) with backend setup, the local probe and the per-peer wait limit. |
 | Priority queue pops | Backend acquisition and the cost of [scanning each bucket](#diagnose-priority-queue-latency), even with `timeout=0`. |
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
@@ -307,7 +309,7 @@ required.
 | `passthrough` (default) | Backend queue semantics unchanged; distributed-exact. | — |
 | `delay` | Per-request polite delay (e.g. rate-limit per domain). In-process; lost on crash. | `SCRAPY_QUEUE_DELAY_DEFAULT` |
 | `round_robin` | Fair dispatch across `request.meta['source']`; no starvation. In-process. | — |
-| `throttle` | Rate-limited pops. Effective rate under N workers = `N × (1 / min_interval)`. | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` |
+| `throttle` | Space successful deliveries on one strategy instance. [Check the scope](#diagnose-throttled-pops) before adding workers. | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` |
 | `priority` | Strategy-layer priority buckets for backends without native priority. Not supported with Kafka or RocketMQ. | `SCRAPY_QUEUE_PRIORITY_LEVELS` |
 | `time_wheel` | Hashed timing wheel for many short delays. In-process. | `SCRAPY_QUEUE_DELAY_DEFAULT`, `SCRAPY_QUEUE_TIME_WHEEL_SIZE`, `SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND` |
 | `work_stealing` | Own queue first, then peer queues when idle. Not supported with Kafka or RocketMQ. | `SCRAPY_QUEUE_WORKER_ID`, `SCRAPY_QUEUE_PEER_IDS`, `SCRAPY_QUEUE_STEAL_TIMEOUT` |
@@ -371,6 +373,33 @@ until the 65,536-entry shadow evicts it or the queue lifecycle ends. Choose
 `full_policy="block"` is rejected by `BackendScheduler`; direct pushes on the
 reactor thread degrade to rejection, while worker threads retain true blocking
 semantics.
+
+### Diagnose throttled pops
+
+**Count strategy instances, not processes.** With a two-second minimum
+interval, one instance can deliver at most once every two seconds. Two
+instances in the same process can each deliver immediately, even if they
+share a backend. Use a shared limiter upstream for a deployment-wide cap.
+
+| Symptom | What to check |
+|---|---|
+| The queue has work but a pop returns empty | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` starts when a delivery completes. During the interval, the strategy returns empty rather than sleeping. Zero disables throttling. |
+| A different queue appears throttled | `pop` and `pop_with_ack` share one delivery history across all names served by the instance. A token without a payload counts as a delivery; an empty poll does not. |
+| The backend gets less time than requested | With throttling enabled, waiting for another caller and acquiring the backend consume the same timeout. An eligible caller that holds the gate can still probe once with no wait. A zero-timeout caller skips a busy gate. |
+
+### Diagnose work stealing
+
+**An empty pop does not mean every peer was empty.** Check how much time
+remains after acquiring the backend and probing the local queue. With a
+one-second timeout, 750 ms of setup leaves at most 250 ms for all remaining
+waits, including contention with another thread scanning the same peers.
+
+| Observation | What happens next |
+|---|---|
+| One empty peer consumes the entire 20 ms budget | The next scan starts at the first unprobed peer. `SCRAPY_QUEUE_STEAL_TIMEOUT` (default 50 ms) limits each peer wait, not the total. |
+| The peer scan finds nothing and time remains | The worker spends at most the remainder waiting on its own queue. An empty wait triggers one more local and peer scan without waiting, even if the driver returned early. |
+| Another thread holds the peer lock | Both a `timeout=0` call and the final rescan check the local queue but skip the entire peer scan rather than waiting for the lock. |
+| A peer delivers work | The next scan starts after that peer, including on a rescan. `pop_with_ack` keeps the token bound to the issuing backend and physical queue, even for a token-only delivery. |
 
 ### Diagnose priority queue latency
 
@@ -826,17 +855,6 @@ once after the drain batch, including failure paths, so the surviving tail's
 deadline stays observable. An accept-then-process-control interruption before
 local removal is outcome-ambiguous and may replay the current entry, so
 downstream handling must be idempotent.
-
-**A timed `work_stealing` pop can return empty while a peer has work.** Check
-whether the caller's timeout is shorter than `steal_timeout`. For example, if
-an empty peer uses all 20 ms of a 20 ms budget, the next peer scan starts at
-the first unprobed peer. There is no need to lengthen the timeout just to
-reach later peers.
-
-Both `pop` and `pop_with_ack` check the local queue first. A successful steal
-advances the round-robin cursor past that peer, including on the non-blocking
-rescan after a blocking wait. With `timeout=0`, a worker skips a contended
-peer scan rather than waiting for the steal lock.
 
 The `DelayQueueStrategy` `queue/delay_depth` gauge is refreshed on push, drain,
 and snapshot restore, and cleared when explicit clear or close discards held

@@ -220,7 +220,7 @@ separately from how workers share it.
 | Queue | `passthrough` (default) | Yes | Items remain in the backend queue. Redis/MongoDB/ElasticSearch remove atomically; Kafka/RabbitMQ/RocketMQ/Pulsar/SQS lease or deliver with a per-message ack token. |
 | Queue | `delay` | Per-process | In-process `heapq`; clean-close state snapshots use the queue backend's storage capability, or the configured storage component when the queue is queue-only. Hard crashes lose state since the last clean checkpoint. In multi-worker deployments set a stable, unique `SCRAPY_QUEUE_SNAPSHOT_OWNER` (or `SCRAPY_QUEUE_WORKER_ID` fallback) to prevent workers from sharing a snapshot key. |
 | Queue | `round_robin` | Per-process | Fair dispatch across `request.meta['source']` using a per-worker index. |
-| Queue | `throttle` | Per-process | Effective rate under N workers = `N × (1 / min_interval)`. |
+| Queue | `throttle` | Per strategy instance | Requests stay in the backend. Separate instances have independent limits, even in the same process. |
 | Queue | `priority` | Yes | Items live in backend-side priority buckets; Kafka and RocketMQ are rejected because their consumers cannot isolate a scan across strategy-created topics. |
 | Queue | `time_wheel` | Per-process | Timing wheel and overflow heap are local; the same snapshot capability and owner requirements as `delay` apply. |
 | Queue | `work_stealing` | Yes, with explicit topology | Worker queues live in the backend; use stable worker IDs and a complete peer list. Kafka and RocketMQ are rejected. |
@@ -268,7 +268,7 @@ stats.
 
 ### What is **not** promised
 
-- **Cross-worker behavior of `delay` / `throttle` / `round_robin` / `time_wheel` / `ring_buffer` / `memory` / `bloom` / `cuckoo` strategies** — they are per-process by design (see table above).
+- **Shared scheduling or filtering state.** `delay`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom` and `cuckoo` keep local state. `throttle` limits each strategy instance independently (see table above).
 - **Cross-worker single-winner enqueue for a new fingerprint.** The safe order
   is membership read → durable queue push → marker publication, so concurrent
   workers may both enqueue before either marker exists. Consumers must tolerate
@@ -374,7 +374,7 @@ deduplicate across workers. For distributed exact dedup, bind
 | `passthrough` (default) | delegates directly to `QueueBackend` |
 | `delay` | holds items until `now + delay`; per-request via `request.meta['delay']` or `SCRAPY_QUEUE_DELAY_DEFAULT` |
 | `round_robin` | fair dispatch across `request.meta['source']` (no starvation) |
-| `throttle` | rate-limited pops (`SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL`); limiter state is per-process |
+| `throttle` | spaces successful deliveries per strategy instance (`SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL`) |
 | `priority` | strategy-layer priority buckets for backends without native priority |
 | `time_wheel` | hashed timing wheel for many short delays (`SCRAPY_QUEUE_DELAY_DEFAULT` when no per-request delay is set); in-process timing state |
 | `work_stealing` | own queue first, then steal from peer queues when idle |
@@ -419,16 +419,22 @@ buckets from highest to lowest and spend only the remaining timeout waiting
 on the highest bucket. After an empty wait, they check all buckets again
 without waiting. [More buckets mean more backend calls on an empty queue](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-priority-queue-latency).
 
-**Use `work_stealing` to check peer queues after the local queue.** If the
-local queue is empty, `pop` and `pop_with_ack` scan peers in round-robin order:
+**Use `throttle` to space deliveries on one strategy instance.** A successful
+`pop` or `pop_with_ack` starts the interval. Until it ends, calls return empty
+rather than sleeping. Separate instances can deliver at the same time, even in
+one process. [Check the limit before adding workers](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-throttled-pops).
 
-- **Timed scan:** if the deadline expires, the next scan starts at the first
-  unprobed peer. Short timeouts no longer favor the first empty peer.
-- **Successful steal:** the next scan starts after that peer, even when the
-  steal happens on the non-blocking rescan after a blocking wait. With no
-  peers, a blocking pop still rechecks the local queue after the wait.
-- **Zero timeout:** if another thread holds the steal lock, skip the peer scan
-  rather than waiting.
+**Use `work_stealing` to check peer queues after the local queue.** Both pop
+methods scan peers in round-robin order. Backend lookup, the local probe,
+lock contention and peer waits all count against [one caller timeout](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-work-stealing).
+
+- **Time runs out:** the next scan starts at the first unprobed peer. After a
+  successful steal, it starts after the peer that delivered work.
+- **Time remains after an empty scan:** wait on the local queue for at most
+  the remainder. If that wait returns empty, recheck the local queue and any
+  configured peers once without waiting.
+- **Peer lock is busy:** a zero-timeout call or final rescan still checks
+  the local queue but skips the peer scan.
 
 #### When a push counts as durable
 

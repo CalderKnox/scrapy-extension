@@ -22,9 +22,10 @@ successfully can still miss the existing backlog if its queue names changed.
 
 **What changes without a data migration:**
 
-- **Queue timeouts:** [priority scans](../docs/05-runbooks/runbook.md#diagnose-priority-queue-latency)
-  and [delayed publication](../docs/05-runbooks/runbook.md#diagnose-delayed-requests)
-  now count against the time a worker can spend waiting for a request.
+- **[Queue timeouts](../docs/05-runbooks/runbook.md#timeout-ownership):** backend
+  setup and lock waits now count against timed work-stealing and throttled pops.
+  Priority scans and delayed publication also reduce the remaining wait. Keep
+  driver timeouts in place: a pop deadline cannot interrupt a backend call.
 - **[Delivery and shutdown](#fixed):** Kafka ignores another backend's delivery
   token. Timed work stealing resumes at the first missed peer. A queued close
   stops new pipeline work.
@@ -1111,10 +1112,19 @@ before allowing a new worker to consume the backlog.
   - **Kafka ignores tokens from other backend instances.** Two consumers can
     issue their first delivery for the same topic, partition and offset. Passing
     one consumer's token to the other can no longer commit or rewind its record.
-  - **Short work-stealing timeouts no longer starve later peers.** When a timed
-    `pop` or `pop_with_ack` runs out of time mid-scan, the next scan starts at
-    the first unprobed peer. With `timeout=0`, both methods skip a contended
-    peer scan instead of waiting for the steal lock.
+  - **[Work stealing](../docs/05-runbooks/runbook.md#diagnose-work-stealing) counts
+    backend lookup against the caller's timeout.** Both pop methods resume at
+    the first unprobed peer if time runs out. A zero-timeout scan and the rescan
+    after an empty local wait skip a busy peer lock, even if the driver returned early.
+  - **[Throttled pops](../docs/05-runbooks/runbook.md#diagnose-throttled-pops)
+    deduct gate contention and backend lookup from the receive wait.** A clock
+    interruption no longer leaves the gate locked. A zero-timeout caller still
+    skips a busy gate. Each instance accepts the next delivery at the end of its
+    interval, including decimal boundaries such as 0.1 seconds.
+  - **Short waits survive clock rounding.** Priority, work stealing and throttle
+    preserve small positive timeouts but no longer request an extra wait at the
+    deadline. Work stealing and throttle split oversized lock waits instead of
+    falling back to an indefinite wait.
 - **Pipeline shutdown stops new work.** `BackendPipeline` rejects new items
   and another open while shutdown waits for an async open to finish. Previously,
   new work could slip in between worker completion and the reactor callback.
@@ -1134,10 +1144,6 @@ before allowing a new worker to consume the backlog.
     the mixin's dupefilter to the candidate, the candidate owns teardown and the
     mixin clears its reference so the next `get_dupefilter()` cannot return a
     closed/owned filter.
-  - **Throttled non-blocking pops stay non-blocking.** `ThrottleQueueStrategy`
-    (`pop`/`pop_with_ack` with `timeout=0`) returns no item immediately when
-    another thread holds the rate gate, instead of blocking behind that
-    caller's long backend pop.
   - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.
@@ -1151,11 +1157,9 @@ before allowing a new worker to consume the backlog.
     diagnostics, closing the off-mode configuration gaps including MongoDB
     `replica_set_name` and RabbitMQ HA settings.
   - **Async lifecycle and strategy edges are fenced.** Pipeline open outcomes
-    ignore stale generations and close-while-opening waits are deadline-bounded;
-    work-stealing stops when its deadline expires; throttle overflow fallback
-    computes a non-negative remaining wait; ring-buffer rollback restores by
-    observed length; spider-mixin queue claims re-check close state; and
-    time-wheel restore validates snapshots outside its state lock.
+    ignore stale generations and close-while-opening waits are deadline-bounded.
+    Spider-mixin queue claims re-check close state, and time-wheel restore
+    validates snapshots outside its state lock.
   - **Backend replies parse without subclass dispatch.** DynamoDB and Memcached
     normalize replies and binary views through exact-type checks and mapping
     copies; health probes fail closed for unrecognized replies; Redis ping
