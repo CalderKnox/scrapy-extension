@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 from scrapy import Spider
 from scrapy.http import Request, Response
-from scrapy.utils.request import request_from_dict
 
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.queue.queue import BackendQueue
@@ -127,12 +126,10 @@ def test_full_roundtrip_is_lossless(
     request = _make_request(bench_spider)
     serializer = JSONSerializer()
 
-    restored_dict = serializer.deserialize(
-        serializer.serialize(backend_queue._request_to_dict(request))
-    )
-    backend_queue._decode_body(restored_dict)
-    restored = request_from_dict(restored_dict, spider=bench_spider)
+    wire = serializer.serialize(backend_queue._request_to_dict(request))
+    restored = backend_queue._process_pop(wire, ack_token=None)
 
+    assert restored is not None
     assert restored.url == request.url
     assert restored.method == request.method
     assert restored.body == request.body
@@ -140,6 +137,7 @@ def test_full_roundtrip_is_lossless(
     assert restored.encoding == request.encoding
     assert restored.callback == bench_spider.parse_item
     assert restored.cb_kwargs == request.cb_kwargs
-    assert dict(restored.headers.to_unicode_dict()) == dict(
-        request.headers.to_unicode_dict(),
-    )
+    assert restored.cookies == request.cookies
+    assert restored.flags == request.flags
+    assert restored.dont_filter == request.dont_filter
+    assert dict(restored.headers.items()) == dict(request.headers.items())
