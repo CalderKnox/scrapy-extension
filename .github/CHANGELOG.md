@@ -22,9 +22,9 @@ successfully can still miss the existing backlog if its queue names changed.
 
 **What changes without a data migration:**
 
-- **[Delayed requests](../docs/05-runbooks/runbook.md#diagnose-delayed-requests):**
-  `delay` and `time_wheel` share one timeout across publication and polling.
-  A release due at the deadline gets a final check without another wait.
+- **Queue timeouts:** [priority scans](../docs/05-runbooks/runbook.md#diagnose-priority-queue-latency)
+  and [delayed publication](../docs/05-runbooks/runbook.md#diagnose-delayed-requests)
+  now count against the time a worker can spend waiting for a request.
 - **[Delivery and shutdown](#fixed):** Kafka ignores another backend's delivery
   token. Timed work stealing resumes at the first missed peer. A queued close
   stops new pipeline work.
@@ -1100,6 +1100,14 @@ before allowing a new worker to consume the backlog.
   - A catch-up scan after a full rotation still releases overdue requests
     without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
+  - **Priority queues no longer start a fresh timeout after scanning.** `pop`
+    and `pop_with_ack` deduct backend acquisition and the first scan from the
+    wait on the highest bucket. They still check lower buckets if the budget
+    expires mid-scan and rescan once without waiting after an empty wait.
+  - **Fractional priorities just above a half-step reach the more urgent
+    bucket.** Direct strategy calls still round exact ties toward the lower
+    priority. Integer priorities, bucket names and existing backlogs are
+    unchanged.
   - **Kafka ignores tokens from other backend instances.** Two consumers can
     issue their first delivery for the same topic, partition and offset. Passing
     one consumer's token to the other can no longer commit or rewind its record.
@@ -1443,6 +1451,10 @@ before allowing a new worker to consume the backlog.
   - Kafka `pop()` re-subscribed the consumer on every call (even for the
     same queue); now caches the subscription, mirroring RocketMQ's pattern.
 - **Serialization, discovery, and test tooling.**
+  - **Pipeline tests now assert the expected observer failure.** A passing
+    test no longer leaves an unhandled Deferred error in the logs. A separate
+    test checks that a retried close observer reports success only after the
+    caller's operation completes.
   - **`poe audit` and `poe full` no longer report transitive imports as
     missing.** The isolated dependency check now includes the locked runtime
     packages alongside deptry. No dependency rules or exceptions changed.

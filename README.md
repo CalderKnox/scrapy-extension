@@ -413,6 +413,12 @@ due work and checks once. Neither mode interrupts a synchronous backend call.
 See [Diagnose delayed requests](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-delayed-requests)
 for timing examples.
 
+**Use `priority` when urgent requests should go first.** The default three
+buckets separate positive, zero and negative Scrapy priorities. Workers check
+buckets from highest to lowest and spend only the remaining timeout waiting
+on the highest bucket. After an empty wait, they check all buckets again
+without waiting. [More buckets mean more backend calls on an empty queue](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-priority-queue-latency).
+
 **Use `work_stealing` to check peer queues after the local queue.** If the
 local queue is empty, `pop` and `pop_with_ack` scan peers in round-robin order:
 

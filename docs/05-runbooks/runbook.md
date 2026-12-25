@@ -199,6 +199,7 @@ or cancel an SDK call already in progress.
 | Where time is spent | Check first |
 |---|---|
 | One backend request | The driver's native timeout and retry settings. |
+| Priority queue pops | Backend acquisition and the cost of [scanning each bucket](#diagnose-priority-queue-latency), even with `timeout=0`. |
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
@@ -370,6 +371,28 @@ until the 65,536-entry shadow evicts it or the queue lifecycle ends. Choose
 `full_policy="block"` is rejected by `BackendScheduler`; direct pushes on the
 reactor thread degrade to rejection, while worker threads retain true blocking
 semantics.
+
+### Diagnose priority queue latency
+
+**Measure the first scan before raising the timeout.** An empty scan makes
+one backend probe per configured bucket (`SCRAPY_QUEUE_PRIORITY_LEVELS`).
+Even a zero-wait probe takes a round trip. With `timeout=2.5`, two 750 ms probes leave
+at most one second to wait on the highest-priority bucket (`p0`).
+
+| Symptom | What to check |
+|---|---|
+| A pop takes longer than its timeout | Check [driver timeouts](#timeout-ownership) and backend acquisition. `pop` and `pop_with_ack` finish the first scan even if the budget expires, so a slow probe cannot hide a ready request in a later bucket. |
+| The worker never blocks | If acquisition and the first scan use up the timeout, the worker skips the wait. `timeout=0` always means one scan. |
+| Work arrives in a lower bucket during the wait | Only `p0` can wake that wait. An empty wait triggers one more scan from `p0` without waiting. A payload or an acknowledgement token ends the scan. |
+
+**Drain before reducing the bucket count.** Stop producers and drain with the
+old configuration first. Workers configured for fewer levels never visit the
+removed buckets. Keep producers and consumers on the same count: priority
+zero maps to index `levels // 2`, so changing the count can move the middle
+bucket. With three levels, integer priorities `1`, `0` and `-1` map to `p0`,
+`p1` and `p2`. Larger magnitudes stay at the ends. Direct strategy callers
+can also pass fractions: ties round toward the lower priority, so `0.5`
+goes to `p1` and `-0.5` goes to `p2`.
 
 ### Diagnose delayed requests
 
