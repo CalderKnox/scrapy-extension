@@ -990,7 +990,9 @@ before allowing a new worker to consume the backlog.
     checkouts, pinned interpreter versions, strict artifact manifests, and a
     release-evidence gate requiring at least one successful `push`-event CI
     run and no completed non-successful CI run from any event for the tagged
-    commit.
+    commit. The gate checks all pages, not just the latest 20 runs. It stops
+    publication if the history is incomplete, inconsistent or reaches GitHub's
+    1,000-result search limit.
   - **Ruff now targets Python 3.11 and stdlib syntax is modernized.** The lint
     target matches `requires-python = ">=3.11"`; UP017 (`datetime.UTC`), UP035
     (alphabetized `collections.abc` imports), and I001 import ordering are

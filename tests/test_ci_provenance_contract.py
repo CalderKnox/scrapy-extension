@@ -412,11 +412,14 @@ def test_release_workflow_requires_a_green_ci_run_for_the_tagged_commit() -> Non
     release = _load("release.yml")["jobs"]["release"]
     run = _job_runs(release)
 
-    assert "gh run list" in run
-    assert '--commit "$GITHUB_SHA"' in run
-    assert "--workflow ci.yml" in run
-    assert "--json headSha,status,conclusion,event,url" in run
-    assert "select(.headSha == $sha)" in run
+    assert "gh api --paginate --slurp" in run
+    assert (
+        "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA"
+        in run
+    )
+    assert "select(.head_sha == $sha)" in run
+    assert "$total >= 1000" in run
+    assert "($runs | unique_by(.id) | length) != $total" in run
     assert 'select(.status == "completed")' in run
     assert 'select(.event == "push" and .conclusion == "success")' in run
     assert '[.[] | select(.conclusion != "success")] | length' in run
@@ -424,7 +427,7 @@ def test_release_workflow_requires_a_green_ci_run_for_the_tagged_commit() -> Non
     assert '[[ "$green" -lt 1 || "$red" -ne 0 ]]' in run
 
     # The gate must run before the release object exists.
-    assert run.index("gh run list") < run.index("gh release create")
+    assert run.index("gh api --paginate") < run.index("gh release create")
 
     # Reading workflow runs is exactly what the extra read scope is for.
     assert release["permissions"]["actions"] == "read"

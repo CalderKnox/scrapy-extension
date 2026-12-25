@@ -1376,20 +1376,26 @@ not the files from your workstation.
    `--allow-hosts=localhost,127.0.0.1,::1`.
 5. **Tag:** `git tag vX.Y.Z` and push the tag after all verification succeeds.
 6. **The tag creates the release:** that push runs
-   [`release.yml`](../../.github/workflows/release.yml), which refuses a tag
-   that disagrees with `[project] version` in `pyproject.toml` (checked
-   against the wheel and sdist filenames it just built), rebuilds the tagged
-   commit twice, runs the same wheel/sdist manifest guard as CI before
-   attesting, diffs the two `sha256sum` passes, attests the wheel, the
-   sdist, and `SHA256SUMS`, verifies those attestations (bound to this tag's
-   commit and this tag ref), requires that the tag still points at the commit
-   this run built, requires at least one completed successful `push`-event CI
-   run for that commit (a PR or merge-ref run is not release evidence) and no
-   completed non-successful run from any event, and only then creates the GitHub
-   Release for `vX.Y.Z` with those three files attached. Do not rebuild,
-   replace, or add artifacts after inspection. Nothing is published to a
-   package index: the GitHub Release is the delivery channel, and a tag push is
-   the only way to create one.
+   [`release.yml`](../../.github/workflows/release.yml). Before publication:
+
+   - **Version and build:** the tag must match `[project] version` in
+     `pyproject.toml` and the wheel and sdist filenames. The workflow builds
+     the commit twice, checks the manifests as in CI and compares both
+     `sha256sum` passes.
+   - **Provenance:** the workflow attests the wheel, sdist and `SHA256SUMS`,
+     verifies the attestations against this commit and tag ref, and confirms
+     the tag still points to the same commit.
+   - **CI evidence:** the exact commit needs a completed successful `push` run.
+     A PR or merge-ref run alone does not qualify. Any completed non-success
+     from any event blocks release. The workflow checks every page of CI runs.
+     If counts change or pages are incomplete, recheck the run history before
+     retrying. At GitHub's 1,000-result search limit, the workflow stops rather
+     than accepting potentially incomplete evidence.
+
+   Only then does the workflow create the GitHub Release for `vX.Y.Z` with
+   those three files attached. Do not rebuild, replace, or add artifacts after
+   inspection. Nothing is published to a package index: the GitHub Release is
+   the delivery channel, and a tag push is the only way to create one.
 7. **Verify the released install:** download the release assets to a fresh
    directory, verify their provenance
    ([below](#verify-an-artifacts-provenance)), then in a fresh venv install

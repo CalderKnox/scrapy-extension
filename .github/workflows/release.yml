@@ -197,7 +197,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      # `gh run list` (the release precondition) reads workflow runs.
+      # The release precondition reads the tagged commit's CI run history.
       actions: read
     steps:
       - name: Require the build and provenance gates
@@ -222,14 +222,19 @@ jobs:
         # the tag could name an unmerged branch commit that only ever saw PR CI.
         run: |
           set -euo pipefail
-          runs=$(gh run list \
-            --repo "${{ github.repository }}" \
-            --commit "$GITHUB_SHA" \
-            --workflow ci.yml \
-            --limit 20 \
-            --json headSha,status,conclusion,event,url)
-          completed=$(printf '%s' "$runs" | jq -c --arg sha "$GITHUB_SHA" \
-            '[.[] | select(.headSha == $sha) | select(.status == "completed")]')
+          # Filtered workflow searches expose at most 1,000 runs. Reject the
+          # cap and inconsistent pages rather than trusting a partial history.
+          completed=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" |
+            jq -ce --arg sha "$GITHUB_SHA" '
+              .[0].total_count as $total
+              | [.[].workflow_runs[] | select(.head_sha == $sha)] as $runs
+              | if $total >= 1000 or any(.[]; .total_count != $total)
+                   or ($runs | length) != $total
+                   or ($runs | unique_by(.id) | length) != $total
+                then error("Incomplete or inconsistent CI run history for \($sha)")
+                else [$runs[] | select(.status == "completed") | {event, conclusion, html_url}]
+                end')
           green=$(printf '%s' "$completed" | jq -r \
             '[.[] | select(.event == "push" and .conclusion == "success")] | length')
           red=$(printf '%s' "$completed" | jq -r \
@@ -237,7 +242,7 @@ jobs:
           {
             printf '### CI evidence for %s\n\n' "$GITHUB_SHA"
             printf '%s' "$completed" | jq -r \
-              'if length == 0 then "- no completed CI run for this commit" else .[] | "- \\(.event) \\(.conclusion): \\(.url)" end'
+              'if length == 0 then "- no completed CI run for this commit" else .[] | "- \(.event) \(.conclusion): \(.html_url)" end'
             printf '\n'
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "$green" -lt 1 || "$red" -ne 0 ]]; then
