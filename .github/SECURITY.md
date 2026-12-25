@@ -189,8 +189,11 @@ path before client construction.
   (`timeout must be a finite non-negative number` and
   `priority must be a finite non-boolean number`) before I/O and never echo
   rejected values or invoke hostile numeric subclass methods.
-- Request callbacks/errbacks whose names begin with `__` are rejected during
-  push serialization and pop reconstruction before any queue mutation.
+- **Callback validation prevents dispatch, not dequeue.** `BackendQueue`
+  rejects callback and errback names beginning with `__` before enqueueing.
+  On pop, it checks after dequeue or claim but before callback lookup. For a
+  malformed delivery with an ack token, it attempts to acknowledge and drop
+  the payload rather than redeliver the same invalid request.
   `BackendQueue.push()` also rejects wire-invalid request fields (boolean or
   huge priorities, non-boolean `dont_filter`, non-string flags, malformed
   cookies, and empty callbacks) before enqueueing, matching the pop-side wire

@@ -714,11 +714,17 @@ dropped to avoid a permanent poison loop; monitor
 Legacy unmarked body migration emits its `DeprecationWarning` best-effort: a
 warnings-as-errors policy no longer rejects a valid legacy body or turns it into
 a poison deserialization failure. Unsupported wire codec values, non-string
-body values, and malformed priority remain deterministic poison. Request
-callbacks or errbacks whose names begin with `__` are rejected during push
-serialization and pop reconstruction before any queue mutation. Deserialized
-request meta cannot smuggle `_backend_ack_token`: any serialized copy is removed
-and only the authoritative token returned by `pop_with_ack()` is installed.
+body values, and malformed priority remain deterministic poison.
+
+**Check existing payloads before the upgrade.** Push rejects callback and
+errback names beginning with `__` before enqueueing. Pop validates those names
+after dequeue or claim but before callback lookup. An invalid name follows the
+poison path: the queue attempts to acknowledge a deferred delivery rather than
+retry it. Do not rely on redelivery to recover those requests.
+
+Deserialized request meta cannot smuggle `_backend_ack_token`: any serialized
+copy is removed and only the authoritative token returned by `pop_with_ack()`
+is installed.
 
 The Redis, MongoDB, and ElasticSearch `push()` methods validate `priority` as a
 finite non-boolean number before I/O (`ValueError`) and accept the public

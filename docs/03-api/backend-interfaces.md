@@ -3,7 +3,7 @@
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
 - **Version:** unversioned
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [backend matrix](../07-reference/backend-matrix.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), `scrapy_extension.backends.base`
 
 ## At a glance
@@ -91,12 +91,18 @@ plugins** (`requires_ack=False`) may inherit the acknowledgement defaults.
 synchronous `pop_with_ack`, `ack`, and `nack` methods. Inheriting the
 `QueueBackend` defaults fails [plugin validation](../06-guides/developer-guides/backend-plugins.md#deferred-acknowledgement-migration-fail-closed).
 
-`BackendQueue` rejects request callbacks and errbacks whose serialized names
-begin with `__` during request serialization and pop reconstruction, before any
-queue mutation. Deserialization removes any serialized
-`_backend_ack_token` metadata key and the queue installs only the authoritative
-token returned by `pop_with_ack()`; wire payloads cannot smuggle or settle an
-ack token.
+**A failed pop does not imply the payload is still queued.** `BackendQueue`
+rejects callback and errback names beginning with `__` at two different points:
+
+- **Push:** serialization rejects the request before enqueueing it.
+- **Pop:** reconstruction checks the name after dequeue or claim, before
+  callback lookup. An atomic pop has already removed the bytes. For a malformed
+  delivery with a token, the queue attempts to acknowledge it to prevent an
+  endless retry, then raises `SerializationError`.
+
+Deserialization removes any serialized `_backend_ack_token` metadata key and
+installs only the authoritative token returned by `pop_with_ack()`; wire
+payloads cannot smuggle or settle an ack token.
 
 Logical queue, set, storage, and clear-prefix names must be exact built-in
 strings within each backend's grammar, anchored at the absolute end of the

@@ -1860,10 +1860,11 @@ class TestBackendQueuePop:
             "test_queue", token="token-1"
         )
 
+    @pytest.mark.parametrize("field", ["callback", "errback"])
     def test_pop_rejects_dunder_callback_that_would_reinit_spider(
-        self, mock_connection_manager, mocker
+        self, mock_connection_manager, mocker, field
     ):
-        """R25-A: a crafted payload with callback='__init__' must be rejected
+        """R25-A: a callback or errback named '__init__' must be rejected
         BEFORE getattr. ``getattr(spider, '__init__')`` is a bound method whose
         ``__self__`` is the spider, so the existing instance-method guard does NOT
         catch it — without the dunder reject, Scrapy would dispatch
@@ -1880,7 +1881,7 @@ class TestBackendQueuePop:
             queue_strategy=strategy,
         )
         payload = queue._request_to_dict(Request("https://example.com"))
-        payload["callback"] = "__init__"
+        payload[field] = "__init__"
         strategy.pop_with_ack.return_value = (
             JSONSerializer().serialize(payload),
             "token-1",
@@ -1889,9 +1890,10 @@ class TestBackendQueuePop:
         with pytest.raises(SerializationError, match="Failed to deserialize request"):
             queue.pop()
 
-        mock_connection_manager.get_queue_backend().ack.assert_called_once_with(
-            "test_queue", token="token-1"
-        )
+        strategy.pop_with_ack.assert_called_once()
+        backend = mock_connection_manager.get_queue_backend()
+        backend.ack.assert_called_once_with("test_queue", token="token-1")
+        backend.nack.assert_not_called()
 
     def test_pop_roundtrips_binary_body_without_corruption(
         self, mock_connection_manager
