@@ -277,8 +277,7 @@ class _RabbitMQGenerationHandles:
     declared_queues: set[str]
     in_flight_tags: set[_RabbitMQAckToken]
     pending_deliveries: dict[str, int]
-    last_delivery_tag: int | None = None
-    last_delivery_queue: str | None = None
+    legacy_delivery: _RabbitMQAckToken | None = None
     in_flight_overflow_warned: bool = False
 
 
@@ -381,11 +380,8 @@ class RabbitMQBackend(Backend, QueueBackend):
         # external callers that pop() then ack() without a token still work.
         self._last_delivery_tag: int | None = None
         self._last_delivery_queue: str | None = None
-        # In-flight ack tokens for correctness under CONCURRENT_REQUESTS>1.
-        # Every pop_with_ack adds its token here; ack(token) basic_acks the
-        # specific tag and removes it. Without this, N pops before any ack
-        # overwrite _last_delivery_tag and only the last-popped message is
-        # ackable — silent at-least-once violation.
+        # Bounded diagnostics only. The issued token carries the settlement
+        # state even when this set has reached its cap.
         self._in_flight_tags: set[_RabbitMQAckToken] = set()
         # Exact O(number-of-queues) accounting for clear safety. Unlike the
         # diagnostic token set, this counter is never capped: a clear must not
@@ -410,8 +406,6 @@ class RabbitMQBackend(Backend, QueueBackend):
                 declared_queues=self._declared_queues,
                 in_flight_tags=self._in_flight_tags,
                 pending_deliveries=self._pending_deliveries,
-                last_delivery_tag=self._last_delivery_tag,
-                last_delivery_queue=self._last_delivery_queue,
                 in_flight_overflow_warned=self._in_flight_overflow_warned,
             )
         )
@@ -439,9 +433,23 @@ class RabbitMQBackend(Backend, QueueBackend):
                     handles.in_flight_tags = self._in_flight_tags
                 if handles.pending_deliveries is not self._pending_deliveries:
                     handles.pending_deliveries = self._pending_deliveries
-                handles.last_delivery_tag = self._last_delivery_tag
-                handles.last_delivery_queue = self._last_delivery_queue
                 handles.in_flight_overflow_warned = self._in_flight_overflow_warned
+                # Keep the original token (including its reentry guard) unless
+                # a private caller explicitly replaced the legacy mirrors.
+                legacy = handles.legacy_delivery
+                if self._last_delivery_tag is None:
+                    handles.legacy_delivery = None
+                elif (
+                    legacy is None
+                    or legacy.delivery_tag != self._last_delivery_tag
+                    or legacy.queue_name != self._last_delivery_queue
+                ):
+                    handles.legacy_delivery = _RabbitMQAckToken(
+                        self._last_delivery_tag,
+                        handles.channel_generation,
+                        self._last_delivery_queue,
+                        generation_key=current.key,
+                    )
         if current is None:
             yield None
             return
@@ -1532,11 +1540,9 @@ class RabbitMQBackend(Backend, QueueBackend):
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
         """Pop highest priority item from queue.
 
-        Tracks the popped delivery tag in ``_last_delivery_tag`` for the
-        legacy ``ack(token=None)`` path. Prefer :meth:`pop_with_ack` under
-        ``CONCURRENT_REQUESTS > 1`` — that path tracks every popped delivery
-        tag in the in-flight set so ack(token) acks the *specific* message,
-        not merely the last-popped one.
+        Settle this delivery before the next legacy pop on this backend.
+        For overlapping deliveries, use :meth:`pop_with_ack` and return each
+        token to :meth:`ack` or :meth:`nack`.
 
         Args:
             queue_name: Name of the queue.
@@ -1564,10 +1570,8 @@ class RabbitMQBackend(Backend, QueueBackend):
     ) -> tuple[bytes | None, _RabbitMQAckToken | None]:
         """Pop an item together with a channel-scoped ack token.
 
-        Records the delivery tag in the in-flight set so :meth:`ack` can
-        ``basic_ack`` the specific message — correct under
-        ``CONCURRENT_REQUESTS > 1`` (no single-slot overwrite, no message
-        lost/skipped).
+        Each token identifies one delivery independently of the bounded
+        diagnostic set. This does not replace the legacy :meth:`pop` slot.
 
         Args:
             queue_name: Name of the queue.
@@ -1681,9 +1685,8 @@ class RabbitMQBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue.
-            track_in_flight: When True (pop_with_ack path), add the delivery
-                token to the in-flight set so ack(token) can ack it. When False
-                (legacy pop path), only set ``_last_delivery_tag``.
+            track_in_flight: Track the issued token for diagnostics instead of
+                installing it as the sole legacy delivery.
 
         Returns:
             ``(body, token)``. ``body`` is ``None`` when the queue is empty.
@@ -1746,19 +1749,16 @@ class RabbitMQBackend(Backend, QueueBackend):
                                     handles=handles,
                                 )
                             else:
-                                handles.last_delivery_tag = delivery_tag
-                                handles.last_delivery_queue = queue_name
+                                handles.legacy_delivery = token
+                                if self._mirrors_belong_to_handles_locked(handles):
+                                    self._last_delivery_tag = delivery_tag
+                                    self._last_delivery_queue = queue_name
                             if not self._generation_is_current(generation):
                                 raise QueueError(
                                     "RabbitMQ connection changed while waiting for a message",
                                     queue_name=queue_name,
                                     operation="pop",
                                 )
-                            # Keep compatibility mirrors coherent only while this
-                            # exact generation still owns the live mirrors.
-                            if self._mirrors_belong_to_handles_locked(handles):
-                                self._last_delivery_tag = handles.last_delivery_tag
-                                self._last_delivery_queue = handles.last_delivery_queue
                             return (body, token)
                     if deadline is None:
                         return (None, None)
@@ -1813,71 +1813,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         Raises:
             QueueError: If ``basic_ack`` fails at the AMQP layer.
         """
-        if token is not None and type(token) is not _RabbitMQAckToken:
-            return
-        with self._lease_generation("ack", queue_name) as generation:
-            if generation is None:
-                return
-            handles = generation.value
-            with self._delivery_lock:
-                if token is not None:
-                    if (
-                        token._completed
-                        or token._settlement_in_progress
-                        or token.channel_generation != handles.channel_generation
-                        or (
-                            token.generation_key is not None
-                            and token.generation_key is not generation.key
-                        )
-                    ):
-                        return
-                    token._settlement_in_progress = True
-                    try:
-                        try:
-                            handles.channel.basic_ack(
-                                delivery_tag=token.delivery_tag, multiple=False
-                            )
-                        except AMQPError as e:
-                            msg = f"Failed to ack RabbitMQ message: {e}"
-                            raise QueueError(
-                                msg, queue_name=queue_name, operation="ack"
-                            ) from e
-                        token._completed = True
-                        handles.in_flight_tags.discard(token)
-                        self._settle_pending_delivery(
-                            token.queue_name, handles.pending_deliveries
-                        )
-                    finally:
-                        token._settlement_in_progress = False
-                    if not self._generation_is_current(generation):
-                        raise QueueError(
-                            "RabbitMQ connection changed during publish.",
-                            queue_name=queue_name,
-                            operation="ack",
-                        )
-                    return
-                tag = handles.last_delivery_tag
-                if tag is None:
-                    return
-                try:
-                    handles.channel.basic_ack(delivery_tag=tag)
-                except AMQPError as e:
-                    msg = f"Failed to ack RabbitMQ message: {e}"
-                    raise QueueError(msg, queue_name=queue_name, operation="ack") from e
-                self._settle_pending_delivery(
-                    handles.last_delivery_queue, handles.pending_deliveries
-                )
-                handles.last_delivery_tag = None
-                handles.last_delivery_queue = None
-                if self._mirrors_belong_to_handles_locked(handles):
-                    self._last_delivery_tag = None
-                    self._last_delivery_queue = None
-                if not self._generation_is_current(generation):
-                    raise QueueError(
-                        "RabbitMQ connection changed during publish.",
-                        queue_name=queue_name,
-                        operation="ack",
-                    )
+        self._settle("ack", queue_name, token)
 
     @queue_operation_error_boundary(
         "nack",
@@ -1899,72 +1835,64 @@ class RabbitMQBackend(Backend, QueueBackend):
         Raises:
             QueueError: If ``basic_nack`` fails at the AMQP layer.
         """
+        self._settle("nack", queue_name, token)
+
+    def _settle(
+        self,
+        operation: Literal["ack", "nack"],
+        queue_name: str,
+        token: object | None,
+    ) -> None:
+        """Settle the selected delivery once, even if the SDK calls back into us."""
         if token is not None and type(token) is not _RabbitMQAckToken:
             return
-        with self._lease_generation("nack", queue_name) as generation:
+        with self._lease_generation(operation, queue_name) as generation:
             if generation is None:
                 return
             handles = generation.value
             with self._delivery_lock:
-                if token is not None:
-                    if (
-                        token._completed
-                        or token._settlement_in_progress
-                        or token.channel_generation != handles.channel_generation
-                        or (
-                            token.generation_key is not None
-                            and token.generation_key is not generation.key
-                        )
-                    ):
-                        return
-                    token._settlement_in_progress = True
-                    try:
-                        try:
-                            handles.channel.basic_nack(
-                                delivery_tag=token.delivery_tag, requeue=True
-                            )
-                        except AMQPError as e:
-                            msg = f"Failed to nack RabbitMQ message: {e}"
-                            raise QueueError(
-                                msg, queue_name=queue_name, operation="nack"
-                            ) from e
-                        token._completed = True
-                        handles.in_flight_tags.discard(token)
-                        self._settle_pending_delivery(
-                            token.queue_name, handles.pending_deliveries
-                        )
-                    finally:
-                        token._settlement_in_progress = False
-                    if not self._generation_is_current(generation):
-                        raise QueueError(
-                            "RabbitMQ connection changed during publish.",
-                            queue_name=queue_name,
-                            operation="nack",
-                        )
+                delivery = handles.legacy_delivery if token is None else token
+                if (
+                    delivery is None
+                    or delivery._completed
+                    or delivery._settlement_in_progress
+                    or delivery.channel_generation != handles.channel_generation
+                    or (
+                        delivery.generation_key is not None
+                        and delivery.generation_key is not generation.key
+                    )
+                ):
                     return
-                tag = handles.last_delivery_tag
-                if tag is None:
-                    return
+
+                delivery._settlement_in_progress = True
                 try:
-                    handles.channel.basic_nack(delivery_tag=tag, requeue=True)
-                except AMQPError as e:
-                    msg = f"Failed to nack RabbitMQ message: {e}"
-                    raise QueueError(
-                        msg, queue_name=queue_name, operation="nack"
-                    ) from e
-                self._settle_pending_delivery(
-                    handles.last_delivery_queue, handles.pending_deliveries
-                )
-                handles.last_delivery_tag = None
-                handles.last_delivery_queue = None
-                if self._mirrors_belong_to_handles_locked(handles):
-                    self._last_delivery_tag = None
-                    self._last_delivery_queue = None
+                    tag = delivery.delivery_tag
+                    if operation == "nack":
+                        handles.channel.basic_nack(delivery_tag=tag, requeue=True)
+                    elif token is None:
+                        handles.channel.basic_ack(delivery_tag=tag)
+                    else:
+                        handles.channel.basic_ack(delivery_tag=tag, multiple=False)
+
+                    delivery._completed = True
+                    self._settle_pending_delivery(
+                        delivery.queue_name, handles.pending_deliveries
+                    )
+                    if token is not None:
+                        handles.in_flight_tags.discard(delivery)
+                    elif handles.legacy_delivery is delivery:
+                        # A callback may have already installed a newer delivery.
+                        handles.legacy_delivery = None
+                        if self._mirrors_belong_to_handles_locked(handles):
+                            self._last_delivery_tag = None
+                            self._last_delivery_queue = None
+                finally:
+                    delivery._settlement_in_progress = False
                 if not self._generation_is_current(generation):
                     raise QueueError(
                         "RabbitMQ connection changed during publish.",
                         queue_name=queue_name,
-                        operation="nack",
+                        operation=operation,
                     )
 
     @queue_operation_error_boundary(

@@ -112,6 +112,83 @@ def test_legacy_pop_blocks_clear_until_legacy_ack_succeeds() -> None:
     channel.queue_purge.assert_called_once_with(queue="queue-a")
 
 
+@pytest.mark.parametrize("operation", ["ack", "nack"])
+def test_legacy_settlement_keeps_a_callback_delivery_on_its_own_queue(
+    operation: str,
+) -> None:
+    backend, channel = _connected_backend()
+    _deliver(channel, 1)
+    assert backend.pop("queue-a") == b"body"
+
+    def pop_next(**_kwargs) -> None:
+        _deliver(channel, 2, b"next")
+        assert backend.pop("queue-b") == b"next"
+
+    settle = getattr(channel, f"basic_{operation}")
+    settle.side_effect = pop_next
+    getattr(backend, operation)("queue-a")
+    settle.side_effect = None
+
+    with pytest.raises(QueueError, match="in-flight"):
+        backend.clear_queue("queue-b")
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-a")
+    backend.ack("queue-b")
+    channel.basic_ack.assert_called_with(delivery_tag=2)
+    assert backend._pending_deliveries == {}
+
+
+@pytest.mark.parametrize("operation", ["ack", "nack"])
+def test_legacy_settlement_cannot_reenter_or_release_the_barrier_early(
+    operation: str,
+) -> None:
+    backend, channel = _connected_backend()
+    _deliver(channel, 1)
+    backend.pop("queue-a")
+    settle = getattr(channel, f"basic_{operation}")
+
+    def settle_again(**_kwargs) -> None:
+        settle.side_effect = None
+        backend.ack("queue-a")
+        backend.nack("queue-a")
+        with pytest.raises(QueueError, match="in-flight"):
+            backend.clear_queue("queue-a")
+
+    settle.side_effect = settle_again
+    getattr(backend, operation)("queue-a")
+
+    settle.assert_called_once()
+    assert channel.basic_ack.call_count + channel.basic_nack.call_count == 1
+    channel.queue_purge.assert_not_called()
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-a")
+
+
+@pytest.mark.parametrize("operation", ["ack", "nack"])
+@pytest.mark.parametrize("failure", [AMQPError, KeyboardInterrupt])
+def test_failed_legacy_settlement_keeps_original_delivery_retryable(
+    operation: str, failure: type[BaseException]
+) -> None:
+    backend, channel = _connected_backend()
+    _deliver(channel, 3)
+    backend.pop("queue-a")
+    settle = getattr(channel, f"basic_{operation}")
+    error = failure()
+    settle.side_effect = [error, None]
+
+    with pytest.raises(QueueError if failure is AMQPError else failure) as caught:
+        getattr(backend, operation)("queue-a")
+    if failure is KeyboardInterrupt:
+        assert caught.value is error
+    with pytest.raises(QueueError, match="in-flight"):
+        backend.clear_queue("queue-a")
+
+    getattr(backend, operation)("queue-a")
+    assert [call.kwargs["delivery_tag"] for call in settle.call_args_list] == [3, 3]
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-a")
+
+
 def test_disconnect_resets_local_barrier_for_broker_requeue_and_reconnect() -> None:
     backend, old_channel = _connected_backend()
     _deliver(old_channel, 1)
