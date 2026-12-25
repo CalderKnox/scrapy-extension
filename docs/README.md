@@ -13,6 +13,7 @@ unread.
 | Choose a backend for each role | [Backend matrix](07-reference/backend-matrix.md) | [Settings and defaults](07-reference/configuration.md) |
 | Add workers | [Which strategies share state](../README.md#per-feature-cross-worker-behavior) | [When requests are acknowledged](../README.md#ack-and-durability-matrix) |
 | Diagnose a stalled crawl or interrupted shutdown | [Runbook](05-runbooks/runbook.md) | [Recovery checks](05-runbooks/runbook.md#recovery-checks) |
+| Upgrade or cut a release | [Changelog](../.github/CHANGELOG.md) | [Migration guide](06-guides/user-guides/migration-guide.md) · [Release runbook](05-runbooks/runbook.md#cutting-a-release) |
 | Implement a backend | [Backend interfaces](03-api/backend-interfaces.md) | [Plugin guide](06-guides/developer-guides/backend-plugins.md) |
 | Propose a change | [Requests for comments](00-rfcs/) | [Architecture decision records](01-adrs/) |
 
