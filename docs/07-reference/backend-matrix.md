@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
 ## At a glance

@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [migration guide](../06-guides/user-guides/migration-guide.md), [runbook](../05-runbooks/runbook.md), `scrapy_extension.settings`
 
 ## At a glance

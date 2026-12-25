@@ -3,7 +3,7 @@
 - **Status:** active
 - **Audience:** new users running a first Redis-backed project
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Duration:** about 10 minutes
 - **Related:** [configuration reference](../../07-reference/configuration.md), [runbook](../../05-runbooks/runbook.md)
 

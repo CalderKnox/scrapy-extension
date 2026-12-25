@@ -3,7 +3,7 @@
 - **Status:** active
 - **Audience:** contributors authoring backend plugins
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [backend interfaces](../../03-api/backend-interfaces.md), [current architecture](../../02-design/00-architecture/current-architecture.md)
 
 > Back to [Architecture checks](../../02-design/00-architecture/current-architecture.md) · [README](../../../README.md)

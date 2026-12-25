@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [architecture index](README.md), [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
 
 This page is the map of executable architecture contracts. Start with the

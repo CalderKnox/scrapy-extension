@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [Decision 0001](0001-generation-fenced-delivery.md), [architecture checks](../00-architecture/current-architecture.md)
 - **Scope:** lifecycle ownership, settlement, validation, redaction, and snapshots
 

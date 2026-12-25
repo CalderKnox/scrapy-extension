@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [Decision 0002](0002-fail-closed-lifecycle-boundaries.md), `scrapy_extension.backends._generation`
 - **Scope:** broker delivery acknowledgement and deduplication marker publication
 

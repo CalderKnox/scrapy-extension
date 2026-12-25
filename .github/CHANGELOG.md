@@ -1050,7 +1050,7 @@ before allowing a new worker to consume the backlog.
   - License metadata migrated to PEP 639: `license = "MIT"` SPDX expression
     - `license-files = ["LICENSE"]` (deprecated `License ::` classifier
     removed). Distributions now bundle the license text.
-  - `uv_build` build backend is pinned exactly (`uv_build==0.13.15`) so
+  - `uv_build` build backend is pinned exactly (`uv_build==0.13.17`) so
     isolated builds are reproducible and cannot float onto a newer backend.
 
 ### Fixed

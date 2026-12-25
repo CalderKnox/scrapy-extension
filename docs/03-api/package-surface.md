@@ -3,7 +3,7 @@
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
 - **Version:** unversioned
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [stability tiers](../../.github/STABILITY.md), [backend interfaces](backend-interfaces.md)
 
 ## At a glance

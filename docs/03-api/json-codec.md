@@ -3,7 +3,7 @@
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
 - **Version:** unversioned
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [package surface](package-surface.md), `scrapy_extension.backends._json_codec`
 
 ## At a glance
