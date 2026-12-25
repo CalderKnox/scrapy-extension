@@ -218,6 +218,92 @@ def test_clear_barrier_remains_exact_after_diagnostic_token_cap() -> None:
         backend.clear_queue("queue-a")
 
 
+@pytest.mark.parametrize("stage", ["queue_declare", "queue_purge"])
+@pytest.mark.parametrize("nested", ["pop", "pop_with_ack", "clear_queue"])
+def test_clear_excludes_same_queue_callback_until_purge_returns(
+    stage: str, nested: str
+) -> None:
+    backend, channel = _connected_backend()
+    _deliver(channel, 10)
+    hook = getattr(channel, stage)
+
+    def during_clear(**_kwargs) -> None:
+        hook.side_effect = None
+        with pytest.raises(QueueError, match="re-enter") as caught:
+            getattr(backend, nested)("queue-a")
+        assert caught.value.operation == (
+            "clear_queue" if nested == "clear_queue" else "pop"
+        )
+
+    hook.side_effect = during_clear
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-a")
+    channel.basic_get.assert_not_called()
+    assert backend.pop("queue-a") == b"body"
+    backend.ack("queue-a")
+
+
+@pytest.mark.parametrize("stage", ["queue_declare", "basic_get"])
+def test_get_excludes_callback_clear_until_delivery_is_registered(stage: str) -> None:
+    backend, channel = _connected_backend()
+    _deliver(channel, 11)
+    hook = getattr(channel, stage)
+
+    def during_get(**_kwargs):
+        hook.side_effect = None
+        with pytest.raises(QueueError, match="re-enter"):
+            backend.clear_queue("queue-a")
+        backend.clear_queue("queue-b")
+        return hook.return_value
+
+    hook.side_effect = during_get
+    body, token = backend.pop_with_ack("queue-a")
+    assert body == b"body"
+    assert token is not None
+    with pytest.raises(QueueError, match="in-flight"):
+        backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-b")
+    backend.ack("queue-a", token=token)
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_with(queue="queue-a")
+
+
+def test_nested_empty_probe_does_not_release_the_outer_clear_barrier() -> None:
+    backend, channel = _connected_backend()
+    channel.basic_get.return_value = (None, None, None)
+
+    def during_declaration(**_kwargs) -> None:
+        channel.queue_declare.side_effect = None
+        assert backend.pop("queue-a") is None
+        with pytest.raises(QueueError, match="re-enter"):
+            backend.clear_queue("queue-a")
+
+    channel.queue_declare.side_effect = during_declaration
+    assert backend.pop_with_ack("queue-a") == (None, None)
+    assert channel.basic_get.call_count == 2
+    channel.queue_purge.assert_not_called()
+    backend.clear_queue("queue-a")
+    channel.queue_purge.assert_called_once_with(queue="queue-a")
+
+
+@pytest.mark.parametrize("stage", ["basic_get", "queue_purge"])
+def test_interrupted_delivery_transition_releases_queue(stage: str) -> None:
+    backend, channel = _connected_backend()
+    hook = getattr(channel, stage)
+    interrupt = KeyboardInterrupt()
+    hook.side_effect = interrupt
+    with pytest.raises(KeyboardInterrupt) as caught:
+        if stage == "basic_get":
+            backend.pop("queue-a")
+        else:
+            backend.clear_queue("queue-a")
+    assert caught.value is interrupt
+    hook.side_effect = None
+    backend.clear_queue("queue-a")
+    _deliver(channel, 12)
+    assert backend.pop("queue-a") == b"body"
+
+
 def test_clear_and_pop_are_linearized_around_broker_purge() -> None:
     backend, channel = _connected_backend()
     purge_started = threading.Event()

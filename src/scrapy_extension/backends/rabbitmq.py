@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any, Literal, cast
 
@@ -97,8 +97,12 @@ _RABBITMQ_SAFE_CONFIGURATION_MESSAGES: frozenset[str] = frozenset(
 _RABBITMQ_SAFE_CONNECTION_MESSAGES: frozenset[str] = frozenset(
     {f"Failed to connect to RabbitMQ ({mode.value})" for mode in RabbitMQMode}
 )
+_DELIVERY_REENTRY = (
+    "Cannot re-enter RabbitMQ delivery or purge during a conflicting operation."
+)
 _RABBITMQ_SAFE_QUEUE_MESSAGES: frozenset[str] = frozenset(
     {
+        _DELIVERY_REENTRY,
         "Not connected to RabbitMQ",
         "RabbitMQ publish was not confirmed.",
         "RabbitMQ connection changed while waiting for a message",
@@ -279,6 +283,29 @@ class _RabbitMQGenerationHandles:
     pending_deliveries: dict[str, int]
     legacy_delivery: _RabbitMQAckToken | None = None
     in_flight_overflow_warned: bool = False
+    delivery_transitions: dict[str, Literal["pop", "clear_queue"]] = field(
+        default_factory=dict
+    )
+
+    @contextmanager
+    def delivery_transition(
+        self, queue_name: str, operation: Literal["pop", "clear_queue"]
+    ) -> Generator[None, None, None]:
+        """Exclude same-queue purge reentry under the channel's reentrant lock."""
+        outer = self.delivery_transitions.get(queue_name)
+        if outer is not None:
+            if outer == "clear_queue" or operation == "clear_queue":
+                raise QueueError(
+                    _DELIVERY_REENTRY, queue_name=queue_name, operation=operation
+                )
+            # A nested get is already covered by the outer get's reservation.
+            yield
+            return
+        try:
+            self.delivery_transitions[queue_name] = operation
+            yield
+        finally:
+            self.delivery_transitions.pop(queue_name, None)
 
 
 @dataclass(frozen=True)
@@ -1709,7 +1736,10 @@ class RabbitMQBackend(Backend, QueueBackend):
             channel = handles.channel
             try:
                 while True:
-                    with self._delivery_lock:
+                    with (
+                        self._delivery_lock,
+                        handles.delivery_transition(queue_name, "pop"),
+                    ):
                         if not self._generation_is_current(generation):
                             raise QueueError(
                                 "RabbitMQ connection changed while waiting for a message",
@@ -1978,7 +2008,10 @@ class RabbitMQBackend(Backend, QueueBackend):
                     operation="clear_queue",
                 )
             handles = generation.value
-            with self._delivery_lock:
+            with (
+                self._delivery_lock,
+                handles.delivery_transition(queue_name, "clear_queue"),
+            ):
                 pending = handles.pending_deliveries.get(queue_name, 0)
                 if pending:
                     raise QueueError(
