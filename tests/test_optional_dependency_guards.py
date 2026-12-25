@@ -57,6 +57,7 @@ def test_module_guard_hints_only_when_dependency_is_missing(
     try:
         with pytest.raises(ImportError) as exc_info:
             importlib.import_module(module_path)
+        assert exc_info.value.__cause__ is missing
         message = str(exc_info.value)
         assert f"pip install -e '.[{extra}]'" in message
         assert (
