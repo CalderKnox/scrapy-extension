@@ -312,11 +312,24 @@ negative tests inject dates to exercise expiry deterministically. `uv audit` the
 ignores only the ID emitted by the successful checker, so all other findings
 remain fatal.
 
-The checked-in fixture records the evidence reviewed for this lock. It is not
-fabricated proof that the network advisory is still present: an ignored audit
-cannot distinguish an absent advisory from a suppressed one deterministically.
-The owner must manually re-check upstream and remove the waiver no later than
-expiry. Renewal requires fresh evidence and a new atomic commit; editing the
-expiry in place without that review is not an approved process.
+**Retire the exception before 2026-12-31 UTC.** The owner must recheck the
+upstream records and run `uv audit --locked` **without** `--ignore`. A passing
+filtered audit cannot distinguish an absent advisory from a suppressed one.
+The checked-in fixture records the review, not the current upstream status.
+
+If the unfiltered audit is clean, remove the waiver in one coordinated change.
+Deleting only the policy entry will break CI:
+
+1. Switch both gating audits and the retained report in `ci.yml` to the
+   unfiltered command.
+2. Retire the single-waiver check and its evidence requirements together with
+   the policy and fixture. Update the sdist manifest guard and contract tests
+   so they no longer require the retired files.
+3. Verify the unfiltered audit, rebuild both distributions and check their
+   manifests before merging. Keep the Scrapy version floor in place.
+
+If the discrepancy persists, renewal requires fresh evidence and a new
+atomic commit. Editing the expiry without that review is not an approved
+process.
 
 See [`STABILITY.md`](STABILITY.md) for the per-backend maturity tiers.
