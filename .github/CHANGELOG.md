@@ -1451,6 +1451,9 @@ before allowing a new worker to consume the backlog.
   - Kafka `pop()` re-subscribed the consumer on every call (even for the
     same queue); now caches the subscription, mirroring RocketMQ's pattern.
 - **Serialization, discovery, and test tooling.**
+  - **The pipeline close-retry test no longer depends on thread ID reuse.**
+    The original caller retries while a store is still active. The test checks
+    that only this caller closes the strategy and the manager closes once.
   - **Pipeline tests now assert the expected observer failure.** A passing
     test no longer leaves an unhandled Deferred error in the logs. A separate
     test checks that a retried close observer reports success only after the

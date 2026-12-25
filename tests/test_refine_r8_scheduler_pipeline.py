@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -22,118 +21,76 @@ from scrapy_extension.spider.spider_mixin import BackendSpiderMixin
 from scrapy_extension.storage.strategies.batched import BatchedStorageStrategy
 
 
-class _StoreStrategy:
-    """Synchronous strategy used to reproduce cross-thread store/close races."""
-
-    emits_store_events = False
-
-    def __init__(self, events: dict[str, threading.Event]) -> None:
-        self.entered = events
-        self.release_c = threading.Event()
-        self.close_calls: list[int] = []
-
-    def open(self) -> None:
-        pass
-
-    def store(
-        self, backend: Any, key: str, data: bytes, ttl: int | None = None
-    ) -> None:
-        del backend, data, ttl
-        self.entered[key].set()
-        if key == "C":
-            assert self.release_c.wait(5)
-
-    def close(self) -> None:
-        self.close_calls.append(threading.get_ident())
-
-
 def test_pipeline_close_retry_while_store_outstanding_does_not_double_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale same-thread wait flag must not let a store claim a fresh close."""
+    """A retry by the original owner must not race the last store to close."""
     monkeypatch.setattr(pipeline_module, "reactor_is_running", lambda: False)
-    events = {"B": threading.Event(), "C": threading.Event()}
-    strategy = _StoreStrategy(events)
-    manager = SimpleNamespace(
-        get_storage_backend=lambda: object(),
-        close=lambda: None,
-    )
-    pipeline = BackendPipeline(manager, storage_strategy=strategy)
+    owner = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    close_calls: list[int] = []
+    recursive_results: list[Any] = []
+    errors: list[BaseException] = []
     spider = SimpleNamespace(name="r8-close-retry", crawler=None)
+
+    def store(*_args: Any, **_kwargs: Any) -> None:
+        if threading.get_ident() == owner:
+            recursive_results.append(pipeline.close_spider(spider))
+        else:
+            entered.set()
+            if not release.wait(5):
+                errors.append(TimeoutError("store was not released by close retry"))
+
+    strategy = SimpleNamespace(
+        emits_store_events=False,
+        store=store,
+        close=lambda: close_calls.append(threading.get_ident()),
+    )
+    manager = SimpleNamespace(get_storage_backend=object, close=MagicMock())
+    pipeline = BackendPipeline(manager, storage_strategy=strategy)
     pipeline._opened = True
     pipeline._opened_spider = spider
     pipeline._storage_supported = True
-    pipeline._generate_item_key = lambda _spider: threading.current_thread().name
 
-    errors: list[BaseException] = []
-    b_close_results: list[Any] = []
-    original_store = strategy.store
-
-    def store(
-        backend: Any,
-        key: str,
-        data: bytes,
-        ttl: int | None = None,
-    ) -> None:
-        if key == "B":
-            # A same-thread reentrant close sets the resume flag and returns
-            # while another store (C) is still active.
-            b_close_results.append(pipeline.close_spider(spider))
-        original_store(backend, key, data, ttl)
-
-    strategy.store = store  # type: ignore[method-assign]
-
-    def run_c() -> None:
+    def run_store() -> None:
         try:
-            pipeline.process_item({"value": "c"}, spider)
+            pipeline.process_item({"value": "outstanding"}, spider)
         except BaseException as exc:  # noqa: BLE001 - captured for assertion
             errors.append(exc)
 
-    def run_b() -> None:
-        try:
-            pipeline.process_item({"value": "b"}, spider)
-        except BaseException as exc:  # noqa: BLE001 - captured for assertion
-            errors.append(exc)
+    # Release the other store only once the retry owns the condition wait.
+    # Its completion cannot notify until wait() releases the lifecycle lock.
+    wait = pipeline._store_condition.wait
 
-    c_thread = threading.Thread(target=run_c, name="C")
-    c_thread.start()
-    assert events["C"].wait(5)
+    def wait_for_store() -> None:
+        assert pipeline._close_owner_thread_id == owner
+        assert not pipeline._close_waiting_for_stores
+        release.set()
+        assert wait(timeout=5)
 
-    b_thread = threading.Thread(target=run_b, name="B")
-    b_thread.start()
-    assert events["B"].wait(5)
-    b_thread.join(5)
-    assert not b_thread.is_alive()
-    assert b_close_results == [None]
-    assert pipeline._closing is True
+    monkeypatch.setattr(pipeline._store_condition, "wait", wait_for_store)
+    worker = threading.Thread(target=run_store)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        # Retry on this same live thread, not a new thread that might happen
+        # to reuse the original owner's identifier.
+        pipeline.process_item({"value": "owner"}, spider)
+        assert recursive_results == [None]
+        assert pipeline._closing
+        assert pipeline._close_waiting_for_stores
+        assert not close_calls
+        assert pipeline.close_spider(spider) is None
+        assert release.is_set()
+    finally:
+        release.set()
+        worker.join(5)
 
-    second_result: list[Any] = []
-
-    def run_second_close() -> None:
-        try:
-            second_result.append(pipeline.close_spider(spider))
-        except BaseException as exc:  # noqa: BLE001 - captured for assertion
-            second_result.append(exc)
-
-    second_thread = threading.Thread(target=run_second_close, name="second")
-    second_thread.start()
-    deadline = time.monotonic() + 5
-    while (
-        pipeline._close_owner_thread_id != second_thread.ident
-        and time.monotonic() < deadline
-    ):
-        time.sleep(0.005)
-    assert pipeline._close_owner_thread_id == second_thread.ident
-
-    strategy.release_c.set()
-    c_thread.join(5)
-    second_thread.join(5)
-
-    assert not c_thread.is_alive()
-    assert not second_thread.is_alive()
+    assert not worker.is_alive()
     assert errors == []
-    assert second_result == [None]
-    assert len(strategy.close_calls) == 1
+    assert close_calls == [owner]
+    manager.close.assert_called_once_with()
     assert pipeline._closed is True
     assert pipeline._closing is False
 
