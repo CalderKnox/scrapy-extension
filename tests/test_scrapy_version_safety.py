@@ -11,10 +11,8 @@ from pathlib import Path
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.version import Version
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-AFFECTED_SCRAPY = SpecifierSet(">=0.7,<=2.15.2")
 
 
 def _scrapy_requires_dist(metadata: str) -> SpecifierSet:
@@ -87,13 +85,6 @@ def test_release_artifacts_exclude_affected_scrapy_versions(tmp_path: Path) -> N
     wheel_req = _wheel_requires_dist(wheel)
     sdist_req = _sdist_requires_dist(sdist)
 
-    assert wheel_req == sdist_req
-    affected_versions = (
-        Version("2.14.2"),
-        Version("2.15.0"),
-        Version("2.15.2"),
-    )
-    for version in affected_versions:
-        assert version in AFFECTED_SCRAPY
-        assert version not in wheel_req
-    assert Version("2.17.0") in wheel_req
+    # GHSA-h7wm-ph43-c39p affects all earlier supported releases, including
+    # 2.19.0. Check the entire install range, not a sample of vulnerable pins.
+    assert wheel_req == sdist_req == SpecifierSet(">=2.20.0,<3")

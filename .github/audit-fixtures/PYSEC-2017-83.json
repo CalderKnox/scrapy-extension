@@ -5,9 +5,12 @@
     "GHSA-h7wm-ph43-c39p"
   ],
   "package": "scrapy",
-  "reported_version": "2.19.0",
-  "affected_range": ">=0.7,<=2.15.2",
+  "reported_version": "2.20.0",
+  "affected_range": ">=0.7,<2.20.0",
   "fix_versions": [],
+  "report_source": "https://osv.dev/vulnerability/PYSEC-2017-83",
+  "first_patched_version": "2.20.0",
+  "reviewed_on": "2026-12-25",
   "source": "https://github.com/advisories/GHSA-h7wm-ph43-c39p",
   "captured_for_lock": "uv.lock"
 }

@@ -40,6 +40,13 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 
 ## Preflight
 
+**Check worker dependencies before rollout.** Use Python 3.11+ and
+`Scrapy>=2.20.0,<3` to pick up the [response memory limit fix](https://github.com/advisories/GHSA-h7wm-ph43-c39p).
+Update application pins and regenerate downstream lockfiles. If you tuned
+`SCRAPER_SLOT_MAX_ACTIVE_SIZE`, review its replacement, `RESPONSE_MAX_ACTIVE_SIZE`,
+which covers all responses in memory. This dependency update alone requires no
+queue or storage migration.
+
 1. Inventory every Queue, Set, Storage, and strategy-snapshot key used by each
    spider and worker.
 2. Record current backend types, component-specific settings, queue strategy,

@@ -50,7 +50,8 @@ dependencies = [
     # Scrapy currently permits Protego 0.6.0, which has a ReDoS vulnerability.
     # Keep the transitive dependency on the patched release line.
     "protego>=0.6.2,<0.8",
-    "scrapy>=2.17.0,<3",
+    # First release patched for GHSA-h7wm-ph43-c39p (CVE-2017-14158).
+    "scrapy>=2.20.0,<3",
 ]
 
 [project.urls]

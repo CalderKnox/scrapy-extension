@@ -15,7 +15,7 @@ successfully can still miss the existing backlog if its queue names changed.
 
 | Who | Before rollout | Details |
 |---|---|---|
-| Operators | Use Python 3.11+, validate topology and TLS settings, and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
+| Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners to the old deployment. Plan the drain or migration before switching workers. | [Compatibility](#compatibility-and-upgrade) · [Migration guide](../docs/06-guides/user-guides/migration-guide.md) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
@@ -502,6 +502,12 @@ before allowing a new worker to consume the backlog.
 
 ### Security
 
+- **Upgrade Scrapy before rolling out workers.** The wheel and source distribution
+  now require `Scrapy>=2.20.0,<3` and the lock selects 2.20.0, the first release
+  with the [CVE-2017-14158 fix](https://github.com/advisories/GHSA-h7wm-ph43-c39p).
+  Update downstream pins and [review response memory limits](../docs/06-guides/user-guides/migration-guide.md#preflight).
+  The [temporary audit exception](SECURITY.md#dependency-audit-waiver) for
+  `PYSEC-2017-83` now covers only 2.20.0 and still expires on 2026-12-31.
 - **TLS intent, credential handling, and exception boundaries.**
   - **TLS intent, credential wrappers, and exception redaction fail closed.**
     Blank TLS file paths (Elasticsearch `ca_certs`, Kafka `ssl_cafile`/
@@ -562,23 +568,20 @@ before allowing a new worker to consume the backlog.
     and `setting_value=None`, not an unattributed failure; direct explicit-argument
     construction keeps Pydantic `ValidationError` for field bounds/enums. Kafka
     Confluent mode also rejects `localhost:9092` case-insensitively.
-- **Physical naming, poison hygiene, and the dependency graph are deterministic and advisory-free.**
+- **Deterministic queue names, payload validation, and dependency floors.**
   - **Deterministic physical naming for arbitrary Python strings and
     deterministic poison hygiene.** Kafka topic, SQS queue, and strategy fan-out
     digests encode parts with UTF-8 `surrogatepass`, so lone-surrogate identities
     map deterministically while legacy Kafka mapping rejects unrepresentable
     identities. Queue push rejects dunder callback/errback names before enqueue,
     and deserialized wire meta cannot smuggle `_backend_ack_token`.
-  - **The locked dependency graph is advisory-free, and Python 3.10 support is
-    retired.** `uv audit --locked` reported findings across aiohttp, brotli,
-    brotlicffi, certifi, dnspython, filelock, multidict, opentelemetry-api,
-    pyasn1, pymongo, setuptools, twisted, and urllib3. Every package now
-    resolves to a release with the advisory fixed, and
-    `[tool.uv].constraint-dependencies` records the first fixed version so a
-    future re-resolve cannot silently regress. dnspython 2.9.x and filelock
-    4.2.x require Python >=3.11, so the vulnerable 3.10-only resolutions were
-    removed rather than waived. The single documented `PYSEC-2017-83`
-    Scrapy-record waiver remains in force.
+  - **Patched dependencies require Python 3.11+.** `uv audit --locked`
+    reported findings across aiohttp, brotli, brotlicffi, certifi, dnspython,
+    filelock, multidict, opentelemetry-api, pyasn1, pymongo, setuptools,
+    twisted, and urllib3. Version floors prevent vulnerable releases from
+    returning on re-resolution. The patched dnspython and filelock releases
+    require Python 3.11+, so Python 3.10 support ended rather than keeping
+    vulnerable pins.
 
 ### Added
 
@@ -611,12 +614,6 @@ before allowing a new worker to consume the backlog.
     published to PyPI**: the GitHub Release is the delivery channel. The build
     and the attestation share one hosted-runner job, so the trust statement is
     SLSA Build Level 2 and explicitly not Level 3.
-  - Locked Scrapy 2.19.0 and setuptools 84.2.1. The dependency audit documents
-    one exact exception, `PYSEC-2017-83`: the reviewed
-    [GHSA-h7wm-ph43-c39p](https://github.com/advisories/GHSA-h7wm-ph43-c39p)
-    affected range ends at Scrapy 2.15.2, so locked 2.19.0 is outside it even
-    though the PyPA record lacks a fixed-version event. CI suppresses only that
-    advisory ID and continues auditing the rest of the locked graph.
   - `[project.urls]` metadata for PyPI.
   - `CHANGELOG.md`.
   - Explicit `__all__` on `base.py`, `backends/__init__.py`, and verified
@@ -761,9 +758,6 @@ before allowing a new worker to consume the backlog.
     request envelopes carry the same identity and foreign deliveries are nacked
     or re-published;
     literal legacy/shared keys remain an explicit migration path.
-  - **Scrapy support now starts at 2.17.** The dependency floor excludes the
-    advisory-affected 2.15.2-and-earlier releases; release tests verify the wheel
-    and sdist metadata independently.
   - SQS and DynamoDB region validation now accepts the multi-label region
     identifiers used by GovCloud, ISO, and the European Sovereign Cloud.
     Validation remains an ASCII structural check rather than a frozen

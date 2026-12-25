@@ -271,26 +271,29 @@ Two bundled backends currently carry supply-chain caveats:
   2022-10-17). Marked Experimental in [`STABILITY.md`](STABILITY.md);
   tracked as U20.
 
-### Dependency-audit waiver
+### TLS dependency floor
 
 The core dependency floor requires `pyasn1>=0.6.5,<0.7`, excluding
 CVE-2026-59884/59885/59886 and the later decoder advisories from Scrapy's
-service-identity TLS path. At the time
-of this update, OSV misspells the package name for CVE-2026-59884, so a clean
-scanner result for that one advisory is not sufficient without the explicit
-version floor.
+service-identity TLS path. At the time of this update, OSV misspells the
+package name for CVE-2026-59884, so a clean scanner result for that one
+advisory is not sufficient without the explicit version floor.
 
-The locked dependency graph contains Scrapy 2.19.0 and setuptools 84.2.1.
-`uv audit --locked` reports `PYSEC-2017-83` for Scrapy because the PyPA record
-has no fixed-version event. The reviewed
-[GitHub advisory](https://github.com/advisories/GHSA-h7wm-ph43-c39p) limits the
-affected range to `>=0.7, <=2.15.2`; locked Scrapy 2.19.0 is outside that range.
-This is a record-specific false positive, not a blanket waiver.
+### Dependency-audit waiver
 
-The temporary waiver is declared in [`audit-waivers.toml`](audit-waivers.toml):
+**Require `Scrapy>=2.20.0,<3` in every deployment.** The
+[GitHub advisory](https://github.com/advisories/GHSA-h7wm-ph43-c39p) for
+CVE-2017-14158 covers `>=0.7,<2.20.0`. Scrapy 2.20.0 is the first release to
+limit memory across all responses by default. Both distribution formats enforce
+that floor, and `uv.lock` selects 2.20.0.
 
-- package and upstream affected range: `scrapy >=0.7,<=2.15.2`;
-- allowed locked range while the PyPA record remains over-broad: `>2.15.2,<3`;
+**Why CI still needs one exception:** on 2026-12-25, an unfiltered
+`uv audit --locked` reported [PYSEC-2017-83](https://osv.dev/vulnerability/PYSEC-2017-83)
+for 2.20.0 with no fixed version. The [waiver](audit-waivers.toml) applies only
+to that record and the reviewed lock. It cannot authorize 2.19.0 or a future
+update without a new review.
+
+- reviewed lock: `scrapy==2.20.0`;
 - accountable owner: `@azwpayne`;
 - expiry: **2026-12-31** (CI fails on and after this date).
 
@@ -300,8 +303,8 @@ non-substantive rationale, anything other than exactly one waiver, a lock
 version inside the affected range or outside the narrow waived range, multiple
 locked versions of the waived package, malformed waiver or fixture field types,
 evidence fixtures outside `.github/audit-fixtures/`, fixture drift, and
-expiry. Unit tests inject the evaluation date rather than depending on the wall
-clock. `uv audit` then
+expiry. The checked-in policy is tested against the current UTC date;
+negative tests inject dates to exercise expiry deterministically. `uv audit` then
 ignores only the ID emitted by the successful checker, so all other findings
 remain fatal.
 

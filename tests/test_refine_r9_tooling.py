@@ -156,12 +156,12 @@ def _rewrite_file(path: Path, old: str, new: str) -> None:
     ("old", "new", "message"),
     [
         (
-            'affected-range = ">=0.7,<=2.15.2"',
+            'affected-range = ">=0.7,<2.20.0"',
             'affected-range = ">=not-a-version"',
             "affected-range is not a valid version specifier",
         ),
         (
-            'waived-lock-range = ">2.15.2,<3"',
+            'waived-lock-range = "==2.20.0"',
             'waived-lock-range = ">not-a-version"',
             "waived-lock-range is not a valid version specifier",
         ),

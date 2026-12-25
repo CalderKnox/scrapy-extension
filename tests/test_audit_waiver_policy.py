@@ -46,12 +46,10 @@ def test_waiver_fails_when_locked_package_leaves_justified_range(
     checkout = _policy_checkout(tmp_path)
     lock_path = checkout / "uv.lock"
     original = lock_path.read_text(encoding="utf-8")
-    # Mutation must track whatever version is currently locked so the
-    # negative test keeps exercising the "left waiver range" branch across
-    # routine lock updates instead of silently no-op'ing on a stale literal.
+    # Even a post-release of the current lock needs a new review.
     mutated = re.sub(
-        r'(name = "scrapy"\nversion = ")[^"]+(")',
-        r"\g<1>3.0.0\g<2>",
+        r'(name = "scrapy"\nversion = "[^"]+)(")',
+        r"\g<1>.post1\g<2>",
         original,
         count=1,
     )
@@ -102,7 +100,7 @@ def test_waiver_fails_when_locked_package_enters_affected_range(
     original = lock_path.read_text(encoding="utf-8")
     mutated = re.sub(
         r'(name = "scrapy"\nversion = ")[^"]+(")',
-        r"\g<1>2.15.2\g<2>",
+        r"\g<1>2.19.0\g<2>",
         original,
         count=1,
     )
@@ -120,7 +118,7 @@ def test_waiver_rejects_multiple_locked_versions_for_a_package(
     lock_path = checkout / "uv.lock"
     lock_path.write_text(
         lock_path.read_text(encoding="utf-8")
-        + '\n[[package]]\nname = "scrapy"\nversion = "2.20.0"\n',
+        + '\n[[package]]\nname = "scrapy"\nversion = "2.19.0"\n',
         encoding="utf-8",
     )
 
@@ -149,7 +147,7 @@ def test_waiver_allows_unrelated_package_with_multiple_locked_versions(
     [
         ('package = "scrapy"', "package = 1"),
         ("expires = 2026-12-31", "expires = 2026-12-31T00:00:00"),
-        ('affected-range = ">=0.7,<=2.15.2"', "affected-range = 1"),
+        ('affected-range = ">=0.7,<2.20.0"', "affected-range = 1"),
         (
             'evidence-fixture = ".github/audit-fixtures/PYSEC-2017-83.json"',
             "evidence-fixture = 1",
@@ -249,21 +247,11 @@ def test_waiver_rejects_multiple_waivers(tmp_path: Path) -> None:
         json.dumps(fixture), encoding="utf-8"
     )
     waiver_path = checkout / ".github" / "audit-waivers.toml"
-    waiver_path.write_text(
-        waiver_path.read_text(encoding="utf-8")
-        + """
-[[waivers]]
-advisory = "PYSEC-2017-84"
-package = "scrapy"
-affected-range = ">=0.7,<=2.15.2"
-waived-lock-range = ">2.15.2,<3"
-rationale = "Second waiver fixture used only to verify the single-waiver CI invariant."
-owner = "@azwpayne"
-expires = 2026-12-31
-evidence-fixture = ".github/audit-fixtures/PYSEC-2017-84.json"
-""",
-        encoding="utf-8",
-    )
+    policy = waiver_path.read_text(encoding="utf-8")
+    # Keep both entries valid even when the reviewed lock or its range changes.
+    waiver = policy[policy.index("[[waivers]]") :]
+    second = waiver.replace("PYSEC-2017-83", "PYSEC-2017-84")
+    waiver_path.write_text(f"{policy}\n{second}", encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="exactly one waiver"):
         validate_waivers(checkout, today=date(2026, 8, 18))
