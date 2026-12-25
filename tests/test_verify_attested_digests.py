@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from tools.verify_attested_digests import (
     attested_digests,
     main,
@@ -76,6 +77,27 @@ def test_starred_filenames_and_uppercase_digests_normalize(tmp_path: Path) -> No
     path.write_text(f"{'A' * 64}  *artifact.whl\n", encoding="utf-8")
     assert read_checksums(path) == {"artifact.whl": "a" * 64}
     assert attested_digests({"digest": {"sha256": "A" * 64}}) == {"a" * 64}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "not-a-digest  artifact.whl",
+        f"{'a' * 63}  artifact.whl",
+        f"{'a' * 64}  ../artifact.whl",
+        f"{'a' * 64}  artifact/other.whl",
+        f"{'a' * 64}  artifact\\other.whl",
+        f"{'a' * 64}  artifact.whl\n{'b' * 64}  artifact.whl",
+    ],
+)
+def test_checksums_reject_malformed_digest_names_and_duplicates(
+    tmp_path: Path, line: str
+) -> None:
+    path = tmp_path / "SHA256SUMS"
+    path.write_text(line + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        read_checksums(path)
 
 
 def test_malformed_checksums_and_payload_are_reported_without_traceback(

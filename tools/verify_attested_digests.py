@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+
+_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def read_checksums(path: Path) -> dict[str, str]:
@@ -19,8 +22,19 @@ def read_checksums(path: Path) -> dict[str, str]:
         parts = line.split()
         if len(parts) != 2:
             raise ValueError(f"{path}:{number}: expected '<digest> <filename>'")
-        digest, name = parts
-        checksums[name.lstrip("*")] = digest.lower()
+        digest, raw_name = parts
+        if _SHA256_PATTERN.fullmatch(digest) is None:
+            raise ValueError(
+                f"{path}:{number}: digest must be exactly 64 hexadecimal characters"
+            )
+        name = raw_name[1:] if raw_name.startswith("*") else raw_name
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            raise ValueError(
+                f"{path}:{number}: filename must be a single relative basename"
+            )
+        if name in checksums:
+            raise ValueError(f"{path}:{number}: duplicate filename {name!r}")
+        checksums[name] = digest.lower()
     if not checksums:
         raise ValueError(f"{path}: no checksum entries")
     return checksums
