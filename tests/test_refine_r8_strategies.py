@@ -694,20 +694,16 @@ def test_throttle_rejects_invalid_clock_before_backend_lookup(
     manager.get_queue_backend.assert_not_called()
 
 
-def test_throttle_pop_with_ack_rejects_invalid_clock_before_delegation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_throttle_pop_with_ack_rejects_invalid_clock_before_delegation() -> None:
     manager, _backend = _manager()
     strategy = ThrottleQueueStrategy(
         manager, min_interval=1.0, clock=lambda: float("nan")
     )
-    delegate = MagicMock(side_effect=AssertionError("backend delegation reached"))
-    monkeypatch.setattr(strategy, "_pop_backend_with_ack", delegate)
-
     with pytest.raises(ValueError, match="clock must return a finite number"):
         strategy.pop_with_ack("q")
 
-    delegate.assert_not_called()
+    manager.get_queue_backend.assert_not_called()
+    assert not strategy._gate_lock.locked()
 
 
 @pytest.mark.parametrize("post_failure", ["raises", "nan"])
@@ -737,10 +733,8 @@ def test_throttle_post_pop_clock_failure_preserves_delivery(
     assert backend.pop.call_count == 1
 
 
-def test_throttle_pop_with_ack_post_pop_clock_failure_preserves_item_and_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager, _backend = _manager()
+def test_throttle_post_pop_clock_failure_preserves_item_and_token() -> None:
+    manager, backend = _manager()
     calls = 0
 
     def clock() -> float:
@@ -751,12 +745,12 @@ def test_throttle_pop_with_ack_post_pop_clock_failure_preserves_item_and_token(
         raise RuntimeError(_MARKER)
 
     strategy = ThrottleQueueStrategy(manager, min_interval=5.0, clock=clock)
-    delegate = MagicMock(return_value=(b"item", "ack-token"))
-    monkeypatch.setattr(strategy, "_pop_backend_with_ack", delegate)
+    backend.pop_with_ack.return_value = (b"item", "ack-token")
 
     assert strategy.pop_with_ack("q") == (b"item", "ack-token")
     assert strategy._last_pop == 100.0
-    delegate.assert_called_once_with("q", 0.0)
+    backend.pop_with_ack.assert_called_once_with("q", 0.0)
+    assert not strategy._gate_lock.locked()
 
 
 # ---------------------------------------------------------------------------

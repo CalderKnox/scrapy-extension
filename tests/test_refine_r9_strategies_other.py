@@ -147,17 +147,24 @@ def test_throttle_nonblocking_pop_returns_immediately_when_gate_held() -> None:
     backend.pop.assert_not_called()
 
 
-def test_throttle_expired_deadline_still_probes_nonblocking() -> None:
+def test_throttle_expired_deadline_still_probes_nonblocking(monkeypatch) -> None:
     """An already-expired deadline must not skip the backend probe entirely."""
-    manager, _backend = _manager()
-    strategy = ThrottleQueueStrategy(
-        manager,
-        min_interval=5.0,
-        clock=lambda: 100.0,
-    )
-    deadline = time.monotonic() - 1.0
-    assert strategy._acquire_gate(deadline, 5.0) == 0.0
-    strategy._gate_lock.release()
+    from scrapy_extension.queue.strategies import throttle
+
+    manager, backend = _manager()
+    wall = MagicMock()
+    wall.monotonic.return_value = 100.0
+    monkeypatch.setattr(throttle, "time", wall)
+
+    def rate_clock():
+        wall.monotonic.return_value = 106.0
+        return 100.0
+
+    strategy = ThrottleQueueStrategy(manager, min_interval=5.0, clock=rate_clock)
+    backend.pop.return_value = b"ready"
+    assert strategy.pop("q", timeout=5.0) == b"ready"
+    backend.pop.assert_called_once_with("q", 0.0)
+    assert not strategy._gate_lock.locked()
 
 
 # ---------------------------------------------------------------------------

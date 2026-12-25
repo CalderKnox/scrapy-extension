@@ -26,39 +26,50 @@ class TestThrottleQueueStrategy:
         assert strat.pop("q") == b"a"
         assert strat.pop("q") == b"b"
 
-    def test_pop_with_ack_threads_mq_token(
-        self, mock_connection_manager, mocker
-    ) -> None:
-        # throttle.pop_with_ack must delegate to _pop_backend_with_ack (which
-        # threads the MQ per-message ack token) -- pre-fix the inherited base
-        # default dropped it and silently fell back to atomic pop() (at-most-once
-        # for MQ backends).
-        now = [100.0]
-        strat = ThrottleQueueStrategy(
-            mock_connection_manager, min_interval=5.0, clock=_clock(now)
-        )
-        deleg = mocker.patch.object(
-            strat, "_pop_backend_with_ack", return_value=(b"item", "ack-token-123")
-        )
-        data, token = strat.pop_with_ack("q")
-        assert (data, token) == (b"item", "ack-token-123")
-        deleg.assert_called_once_with("q", 0.0)
+    def test_pop_with_ack_threads_mq_token(self, mock_connection_manager) -> None:
+        backend = mock_connection_manager.get_queue_backend.return_value
+        backend.pop_with_ack.return_value = (b"item", "ack-token-123")
+        strat = ThrottleQueueStrategy(mock_connection_manager, min_interval=5.0)
+
+        assert strat.pop_with_ack("q") == (b"item", "ack-token-123")
+        backend.pop_with_ack.assert_called_once_with("q", 0.0)
+        backend.pop.assert_not_called()
 
     def test_pop_with_ack_throttled_returns_none_none(
-        self, mock_connection_manager, mocker
+        self, mock_connection_manager
     ) -> None:
         now = [100.0]
         strat = ThrottleQueueStrategy(
             mock_connection_manager, min_interval=5.0, clock=_clock(now)
         )
-        deleg = mocker.patch.object(
-            strat, "_pop_backend_with_ack", return_value=(b"first", "t1")
-        )
+        backend = mock_connection_manager.get_queue_backend.return_value
+        backend.pop_with_ack.return_value = (b"first", "t1")
         assert strat.pop_with_ack("q") == (b"first", "t1")
         now[0] = 103.0  # within min_interval
-        # Throttled pop must NOT touch the backend (no delegation).
         assert strat.pop_with_ack("q") == (None, None)
-        deleg.assert_called_once_with("q", 0.0)
+        mock_connection_manager.get_queue_backend.assert_called_once_with()
+        backend.pop_with_ack.assert_called_once_with("q", 0.0)
+
+    def test_rate_limit_is_shared_by_pop_methods_but_not_by_instances(
+        self, mock_connection_manager
+    ) -> None:
+        now = [100.0]
+        first = ThrottleQueueStrategy(
+            mock_connection_manager, min_interval=5.0, clock=_clock(now)
+        )
+        second = ThrottleQueueStrategy(
+            mock_connection_manager, min_interval=5.0, clock=_clock(now)
+        )
+        backend = mock_connection_manager.get_queue_backend.return_value
+        backend.pop_with_ack.return_value = (None, "receipt")
+        backend.pop.return_value = b"next"
+
+        assert first.pop_with_ack("q") == (None, "receipt")
+        assert first.pop("other") is None
+        assert second.pop("q") == b"next"
+        assert second.pop_with_ack("q") == (None, None)
+        backend.pop.assert_called_once_with("q", 0.0)
+        backend.pop_with_ack.assert_called_once_with("q", 0.0)
 
     def test_throttled_within_interval(self, mock_connection_manager) -> None:
         now = [100.0]
@@ -229,38 +240,97 @@ class TestFactoryThrottle:
         assert isinstance(strat, ThrottleQueueStrategy)
 
 
-def test_throttle_overflow_fallback_returns_remaining_budget(
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("gate_cost", "lookup_cost", "remaining"),
+    [(0.0, 0.75, 0.25), (0.25, 0.5, 0.25), (0.25, 0.75, 0.0), (0.0, 1.25, 0.0)],
+    ids=["uncontended", "contended", "at-deadline", "over-budget"],
+)
+def test_gate_and_backend_lookup_share_one_wait_budget(
+    mock_connection_manager, mocker, method, gate_cost, lookup_cost, remaining
+):
+    wall = mocker.patch.object(throttle_module, "time")
+    wall.monotonic.return_value = 100.0
+    strategy = ThrottleQueueStrategy(
+        mock_connection_manager, min_interval=1.0, clock=lambda: 50.0
+    )
+    backend = mock_connection_manager.get_queue_backend.return_value
+    gate = mocker.patch.object(strategy, "_gate_lock")
+
+    def acquire(blocking=True, timeout=None):
+        if not blocking:
+            return gate_cost == 0.0
+        assert timeout == 1.0
+        wall.monotonic.return_value += gate_cost
+        return True
+
+    def lookup():
+        wall.monotonic.return_value += lookup_cost
+        return backend
+
+    gate.acquire.side_effect = acquire
+    mock_connection_manager.get_queue_backend.side_effect = lookup
+    delivery = b"" if method == "pop" else (None, "receipt")
+    poll = getattr(backend, method)
+    poll.return_value = delivery
+
+    assert getattr(strategy, method)("q", timeout=1.0) == delivery
+    mock_connection_manager.get_queue_backend.assert_called_once_with()
+    poll.assert_called_once_with("q", remaining)
+    gate.release.assert_called_once_with()
+    assert strategy._last_pop == 50.0
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_interrupted_wait_measurement_releases_the_gate(
+    mock_connection_manager, mocker, method
+):
+    wall = mocker.patch.object(throttle_module, "time")
+    wall.monotonic.side_effect = [100.0, KeyboardInterrupt("interrupted")]
+    strategy = ThrottleQueueStrategy(
+        mock_connection_manager, min_interval=1.0, clock=lambda: 50.0
+    )
+    backend = mock_connection_manager.get_queue_backend.return_value
+    with pytest.raises(KeyboardInterrupt, match="interrupted"):
+        getattr(strategy, method)("q", timeout=1.0)
+
+    assert not strategy._gate_lock.locked()
+    assert strategy._last_pop is None
+    backend.pop.assert_not_called()
+    backend.pop_with_ack.assert_not_called()
+    backend.pop.return_value = b"retry"
+    assert strategy.pop("q") == b"retry"
+
+
+def test_throttle_splits_oversized_gate_waits_and_rechecks_the_budget(
     mock_connection_manager, mocker
 ) -> None:
     strategy = ThrottleQueueStrategy(
-        mock_connection_manager,
-        min_interval=5.0,
-        clock=lambda: 100.0,
+        mock_connection_manager, min_interval=5.0, clock=lambda: 100.0
     )
+    wall = mocker.patch.object(throttle_module, "time")
+    wall.monotonic.return_value = 0.0
+    gate = mocker.patch.object(strategy, "_gate_lock")
+    backend = mock_connection_manager.get_queue_backend.return_value
+    backend.pop.return_value = b"ready"
 
-    class _OverflowThenAcquire:
-        def __init__(self) -> None:
-            self.blocking_calls = 0
+    def acquire(blocking=True, timeout=None):
+        if not blocking:
+            return False
+        assert timeout is not None
+        assert 0 < timeout <= threading.TIMEOUT_MAX
+        if timeout == threading.TIMEOUT_MAX:
+            wall.monotonic.return_value += timeout
+            return False
+        wall.monotonic.return_value += 7.0
+        return True
 
-        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
-            if timeout is not None:
-                raise OverflowError("platform timeout limit")
-            if not blocking:
-                return False
-            self.blocking_calls += 1
-            return True
-
-        def release(self) -> None:
-            pass
-
-    gate = _OverflowThenAcquire()
-    strategy._gate_lock = gate  # type: ignore[assignment]
-    clock_values = iter([100.0, 107.0])
-    mocker.patch.object(
-        throttle_module.time,
-        "monotonic",
-        side_effect=lambda: next(clock_values),
-    )
-
-    assert strategy._acquire_gate(110.0, 20.0) == 3.0
-    assert gate.blocking_calls == 1
+    gate.acquire.side_effect = acquire
+    assert strategy.pop("q", timeout=threading.TIMEOUT_MAX + 10.0) == b"ready"
+    assert gate.acquire.call_args_list == [
+        mocker.call(blocking=False),
+        mocker.call(timeout=threading.TIMEOUT_MAX),
+        mocker.call(timeout=10.0),
+    ]
+    backend.pop.assert_called_once_with("q", 3.0)
+    gate.release.assert_called_once_with()

@@ -80,6 +80,35 @@ def normalize_queue_timeout(timeout: float) -> float:
     return normalize_pop_timeout(timeout)
 
 
+class _PopBudget:
+    """Share one normalized timeout across lock waits, setup and backend polls."""
+
+    __slots__ = ("_clock", "_started", "timeout")
+
+    def __init__(self, timeout: float, clock: Callable[[], float]) -> None:
+        self.timeout = timeout
+        self._clock = clock
+        self._started = clock() if timeout > 0.0 else None
+
+    def remaining(self) -> float:
+        """Subtract elapsed time, avoiding rounding a short timeout into the epoch."""
+        if self._started is None:
+            return 0.0
+        return max(0.0, self.timeout - (self._clock() - self._started))
+
+    def acquire(self, lock: threading.Lock) -> bool:
+        """Always try once. Never read the clock while handing off a held lock."""
+        if lock.acquire(blocking=False):
+            return True
+        remaining = self.remaining()
+        # Keep finite waits bounded even on platforms with a small timeout limit.
+        while remaining > threading.TIMEOUT_MAX:
+            if lock.acquire(timeout=threading.TIMEOUT_MAX):
+                return True
+            remaining = self.remaining()
+        return remaining > 0.0 and lock.acquire(timeout=remaining)
+
+
 class _QueueAckToken(ABC):
     """Internal process-local token with explicit terminal operations."""
 
