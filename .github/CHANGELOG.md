@@ -20,9 +20,12 @@ successfully can still miss the existing backlog if its queue names changed.
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
-**Latest [fixes](#fixed):** shutdown stops accepting new pipeline work as soon
-as close is queued, and a worker catching up on delayed requests waits for each
-slot's release tick. Neither fix requires rewriting stored requests.
+**Latest [fixes and delivery safeguards](#fixed):** shutdown stops accepting new
+pipeline work as soon as close is queued, and a worker catching up on delayed
+requests waits for each slot's release tick. [Release verification](#changed) now
+also rejects mismatched artifact roots and incomplete policy evidence. The runtime
+fixes require no rewrite of stored requests; the packaging safeguard requires no
+change to application configuration.
 
 ### Breaking
 
