@@ -26,7 +26,7 @@ def test_rabbitmq_import_error_pika_not_installed():
                 "    sys.exit(1)\n"
                 "except ImportError as e:\n"
                 "    msg = str(e)\n"
-                '    if "pika" in msg and "scrapy-extension[rabbitmq]" in msg:\n'
+                '    if "pika" in msg and "pip install -e \'.[rabbitmq]\'" in msg:\n'
                 "        print('PASS')\n"
                 "    else:\n"
                 "        print(f'ERROR: Wrong message: {msg}')\n"

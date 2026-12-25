@@ -32,7 +32,7 @@ def test_pulsar_import_error() -> None:
         "    import scrapy_extension.backends.pulsar\n"
         "    print('ERROR: no ImportError'); sys.exit(1)\n"
         "except ImportError as e:\n"
-        "    print('PASS') if 'scrapy-extension[pulsar]' in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
+        "    print('PASS') if \"pip install -e '.[pulsar]'\" in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
     )
 
 
@@ -45,7 +45,7 @@ def test_memcached_import_error() -> None:
         "    import scrapy_extension.backends.memcached\n"
         "    print('ERROR'); sys.exit(1)\n"
         "except ImportError as e:\n"
-        "    print('PASS') if 'scrapy-extension[memcached]' in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
+        "    print('PASS') if \"pip install -e '.[memcached]'\" in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
     )
 
 
@@ -57,7 +57,7 @@ def test_sqs_import_error() -> None:
         "    import scrapy_extension.backends.sqs\n"
         "    print('ERROR'); sys.exit(1)\n"
         "except ImportError as e:\n"
-        "    print('PASS') if 'scrapy-extension[sqs]' in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
+        "    print('PASS') if \"pip install -e '.[sqs]'\" in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
     )
 
 
@@ -69,7 +69,7 @@ def test_dynamodb_import_error() -> None:
         "    import scrapy_extension.backends.dynamodb\n"
         "    print('ERROR'); sys.exit(1)\n"
         "except ImportError as e:\n"
-        "    print('PASS') if 'scrapy-extension[dynamodb]' in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
+        "    print('PASS') if \"pip install -e '.[dynamodb]'\" in str(e) else (print(f'ERR: {e}'), sys.exit(1))\n"
     )
 
 

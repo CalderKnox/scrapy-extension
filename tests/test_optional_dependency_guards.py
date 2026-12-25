@@ -57,8 +57,13 @@ def test_module_guard_hints_only_when_dependency_is_missing(
     try:
         with pytest.raises(ImportError) as exc_info:
             importlib.import_module(module_path)
-        assert f"scrapy-extension[{extra}]" in str(exc_info.value)
-        assert exc_info.value.__cause__ is missing
+        message = str(exc_info.value)
+        assert f"pip install -e '.[{extra}]'" in message
+        assert (
+            f"pip install './scrapy_extension-<version>-py3-none-any.whl[{extra}]'"
+            in message
+        )
+        assert "This project is not published to PyPI." in message
     finally:
         if cached is not None:
             sys.modules[module_path] = cached
@@ -78,7 +83,7 @@ def test_module_guard_preserves_dependency_internal_import_error(
         with pytest.raises(ImportError) as exc_info:
             importlib.import_module(module_path)
         assert exc_info.value is failure
-        assert f"scrapy-extension[{extra}]" not in str(exc_info.value)
+        assert "pip install -e" not in str(exc_info.value)
     finally:
         if cached is not None:
             sys.modules[module_path] = cached
