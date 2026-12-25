@@ -568,7 +568,7 @@ fidelity, never N==N; zero delivery is `pytest.fail`, not skip.
 | Doc | What it covers |
 |---|---|
 | [`README.md`](../../README.md) | install/extras contract, guarantees, testing entry |
-| [`runbook.md`](../05-runbooks/runbook.md) | operations: strategy tables, Redis namespaces, ack/durability matrix, metrics keys, tuning, release procedure |
+| [`runbook.md`](../05-runbooks/runbook.md) | operations: strategy tables, Redis namespaces, ack/durability operational essentials, metrics keys, tuning, release procedure, and a link to the canonical ack and durability matrix in the root README |
 | [`backend-plugins.md`](../06-guides/developer-guides/backend-plugins.md) | 3rd-party backend author contract (Experimental) |
 | [`migration-guide.md`](../06-guides/user-guides/migration-guide.md) | persisted-state migrations: physical keys, legacy snapshot v2/v3 key migrations and the current v7 manifest, wire codec, TTL contract, rollback |
 | `.github/CONTRIBUTING.md` / `STABILITY.md` / `CHANGELOG.md` | dev setup, semver policy, changelog |

@@ -6,7 +6,7 @@ unless you need different scheduling or storage behavior. You can move each
 role to a separate backend without changing your spider.
 
 [![CI](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/security/code-scanning)
+[![CodeQL](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/azwpayne/scrapy-extension/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://github.com/azwpayne/scrapy-extension/releases)

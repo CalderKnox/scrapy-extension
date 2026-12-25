@@ -720,7 +720,9 @@ before allowing a new worker to consume the backlog.
   identifies process-local scheduling/buffering state separately from backend-side
   `priority` buckets and `work_stealing` payloads, while retaining their topology
   and ownership caveats.
-
+- **Documentation navigation and status links corrected.** The playbook now points
+  to the root README for the canonical ack/durability matrix, and the CodeQL
+  badge links to the workflow page instead of the unavailable code-scanning path.
 - **Configuration, validation, endpoints, and security defaults.**
   - Configuration and component settings share one canonical scalar grammar and
     consistently validate transport, TLS, timeout, and backend-specific policies.
