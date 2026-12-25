@@ -720,66 +720,43 @@ def test_ping_requires_a_data_plane_usable_table_status(
     assert backend.ping() is expected
 
 
-@pytest.mark.parametrize(
-    ("method_name", "table_method"),
-    [
-        ("retrieve", "get_item"),
-        ("delete", "delete_item"),
-        ("exists", "get_item"),
-        ("ttl", "get_item"),
-        ("ping", "describe_table"),
-        ("clear_storage", "scan"),
-    ],
-)
-def test_every_sdk_operation_is_serialized_behind_store(
-    mocker, method_name: str, table_method: str
-) -> None:
+def test_independent_sdk_operations_overlap(mocker) -> None:
+    """A slow data-plane call must not serialize unrelated storage work."""
     backend = _backend()
     resource, table = _resource(mocker)
     _patch_resource(mocker, return_value=resource)
     backend.connect()
-    table.describe_table.reset_mock()
-    table.get_item.reset_mock()
-    table.delete_item.reset_mock()
-    table.scan.reset_mock()
-    table.get_item.return_value = {}
-    table.delete_item.return_value = {}
-    table.scan.return_value = {"Items": []}
-    table.describe_table.return_value = {"Table": {"TableStatus": "ACTIVE"}}
-    observed_lock = _ObservedRLock()
-    contender_attempted = observed_lock.observe(method_name)
-    backend._operation_lock = observed_lock
     put_entered = threading.Event()
     put_release = threading.Event()
+    get_entered = threading.Event()
 
     def blocked_put(**_kwargs: object) -> None:
         put_entered.set()
         assert put_release.wait(timeout=5)
 
-    def contend() -> None:
-        method = getattr(backend, method_name)
-        if method_name in {"ping", "clear_storage"}:
-            method()
-        else:
-            method("key")
+    def observed_get(**_kwargs: object) -> dict[str, Any]:
+        get_entered.set()
+        return {}
 
     table.put_item.side_effect = blocked_put
+    table.get_item.side_effect = observed_get
     errors: list[BaseException] = []
     store_thread = _thread_call(
         lambda: backend.store("key", b"value"), errors, name="store"
     )
     assert put_entered.wait(timeout=5)
-    contender_thread = _thread_call(contend, errors, name=method_name)
-    attempted = contender_attempted.wait(timeout=5)
-    calls_while_store_blocked = getattr(table, table_method).call_count
+    retrieve_thread = _thread_call(
+        lambda: backend.retrieve("other-key"), errors, name="retrieve"
+    )
+
+    assert get_entered.wait(timeout=1)
     put_release.set()
     _join(store_thread)
-    _join(contender_thread)
+    _join(retrieve_thread)
 
-    assert attempted
-    assert calls_while_store_blocked == 0
     assert errors == []
-    getattr(table, table_method).assert_called_once()
+    table.put_item.assert_called_once()
+    table.get_item.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -814,44 +791,6 @@ def test_storage_operations_after_disconnect_fail_without_stale_table_io(
     assert exc_info.value.operation == operation
     assert exc_info.value.key is None
     assert table.method_calls == []
-
-
-def test_sdk_operations_are_serialized(mocker) -> None:
-    backend = _backend()
-    resource, table = _resource(mocker)
-    _patch_resource(mocker, return_value=resource)
-    backend.connect()
-    observed_lock = _ObservedRLock()
-    contender_attempted = observed_lock.observe("retrieve")
-    backend._operation_lock = observed_lock
-    put_entered = threading.Event()
-    put_release = threading.Event()
-
-    def blocked_put(**_kwargs: object) -> None:
-        put_entered.set()
-        assert put_release.wait(timeout=5)
-
-    table.put_item.side_effect = blocked_put
-    table.get_item.return_value = {}
-    errors: list[BaseException] = []
-    store_thread = _thread_call(
-        lambda: backend.store("key", b"value"), errors, name="store"
-    )
-    assert put_entered.wait(timeout=5)
-    retrieve_thread = _thread_call(
-        lambda: backend.retrieve("key"), errors, name="retrieve"
-    )
-
-    attempted = contender_attempted.wait(timeout=5)
-    get_calls_while_store_blocked = table.get_item.call_count
-    put_release.set()
-    _join(store_thread)
-    _join(retrieve_thread)
-
-    assert attempted
-    assert get_calls_while_store_blocked == 0
-    assert errors == []
-    table.get_item.assert_called_once()
 
 
 def test_disconnect_drains_inflight_store_before_closing_resource(mocker) -> None:

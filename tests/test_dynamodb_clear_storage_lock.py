@@ -125,3 +125,44 @@ def test_concurrent_clear_waits_for_conditional_clear_boundary(mocker) -> None:
     assert errors == []
     assert table.scan.call_count == 2
     assert table.delete_item.call_count == 2
+
+
+def test_clear_waits_for_inflight_data_operation(mocker) -> None:
+    backend, table = _connected(mocker)
+    table.scan.return_value = {"Items": []}
+    retrieve_entered = threading.Event()
+    retrieve_release = threading.Event()
+
+    def blocked_retrieve(**_kwargs: Any) -> dict[str, Any]:
+        retrieve_entered.set()
+        assert retrieve_release.wait(timeout=5)
+        return {}
+
+    table.get_item.side_effect = blocked_retrieve
+    errors: list[BaseException] = []
+
+    def run(target: Any) -> None:
+        try:
+            target()
+        except BaseException as exc:
+            errors.append(exc)
+
+    retrieve_thread = threading.Thread(
+        target=lambda: run(lambda: backend.retrieve("active-key"))
+    )
+    retrieve_thread.start()
+    assert retrieve_entered.wait(timeout=5)
+
+    clear_thread = threading.Thread(target=lambda: run(backend.clear_storage))
+    clear_thread.start()
+    clear_thread.join(timeout=1)
+
+    assert clear_thread.is_alive()
+    table.scan.assert_not_called()
+
+    retrieve_release.set()
+    _join(retrieve_thread)
+    _join(clear_thread)
+
+    assert errors == []
+    table.scan.assert_called_once()

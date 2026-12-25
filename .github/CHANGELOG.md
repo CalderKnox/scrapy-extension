@@ -290,10 +290,11 @@ before allowing a new worker to consume the backlog.
   default. A live `connect()` is idempotent and candidates are published only
   after the table reaches a data-plane-usable state. Disconnect fences
   in-progress and queued connect attempts, drains admitted storage operations
-  and table creation, and closes the retired botocore client. All boto3 Resource
-  calls are serialized, and paginated clear plus lazy TTL cleanup stay on their
-  issuing table. Settings mutations take effect only after an explicit
-  `disconnect()` / `connect()`.
+  and table creation, and closes the retired botocore client. Independent
+  data-plane calls use the thread-safe low-level client and may overlap; the
+  clear barrier remains exclusive, while paginated clear and lazy TTL cleanup
+  stay on their issuing table. Settings mutations take effect only after an
+  explicit `disconnect()` / `connect()`.
 - **DynamoDB ambient custom endpoint URLs are now ignored.**
   Every private Resource receives botocore's
   `ignore_configured_endpoint_urls` guard. Ambient `AWS_ENDPOINT_URL`,

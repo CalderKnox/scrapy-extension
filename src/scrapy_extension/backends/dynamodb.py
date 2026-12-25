@@ -25,7 +25,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -184,6 +184,60 @@ def _dynamodb_connect_reentry_boundary(
 
 class _DynamoDBConnectCancelled(Exception):
     """Internal signal for a candidate fenced by lifecycle teardown."""
+
+
+class _DynamoDBOperationGate:
+    """Admit concurrent data calls while reserving an exclusive clear barrier."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._active = 0
+        self._exclusive = False
+        self._waiting_exclusive = 0
+
+    def acquire(self, *, exclusive: bool, ensure_allowed: Callable[[], None]) -> None:
+        """Wait for a shared or exclusive slot, checking lifecycle admission."""
+        waiting_exclusive = exclusive
+        with self._condition:
+            if waiting_exclusive:
+                self._waiting_exclusive += 1
+            try:
+                while True:
+                    ensure_allowed()
+                    if exclusive:
+                        if self._active == 0 and not self._exclusive:
+                            self._waiting_exclusive -= 1
+                            waiting_exclusive = False
+                            self._exclusive = True
+                            return
+                    elif not self._exclusive and self._waiting_exclusive == 0:
+                        self._active += 1
+                        return
+                    self._condition.wait()
+            finally:
+                if waiting_exclusive:
+                    self._waiting_exclusive -= 1
+                    self._condition.notify_all()
+
+    def release(self, *, exclusive: bool) -> None:
+        """Release a previously admitted shared or exclusive slot."""
+        with self._condition:
+            if exclusive:
+                self._exclusive = False
+            else:
+                self._active -= 1
+            self._condition.notify_all()
+
+    def wait_for_idle(self) -> None:
+        """Wait until no shared or exclusive operation remains admitted."""
+        with self._condition:
+            while self._active or self._exclusive:
+                self._condition.wait()
+
+    def notify_all(self) -> None:
+        """Wake admission waiters after a lifecycle state change."""
+        with self._condition:
+            self._condition.notify_all()
 
 
 @dataclass(frozen=True)
@@ -369,10 +423,11 @@ class DynamoDBBackend(Backend, StorageBackend):
 
     def __init__(self, config: DynamoDBSettings) -> None:
         self.config = config
-        # The boto3 Resource API is not thread-safe. This re-entrant lock is both
-        # the operation serializer and the generation retirement barrier: a
-        # disconnect cannot close a Resource until its admitted operation exits.
+        # The low-level boto3 client is thread-safe for data-plane calls. The
+        # admission gate lets independent operations overlap while reserving an
+        # exclusive clear barrier; lifecycle retirement waits for admitted work.
         self._operation_lock = threading.RLock()
+        self._operation_gate = _DynamoDBOperationGate()
         self._connect_lock = threading.Lock()
         self._disconnect_lock = threading.Lock()
         self._lifecycle_state_lock = threading.Lock()
@@ -896,28 +951,37 @@ class DynamoDBBackend(Backend, StorageBackend):
             except BaseException:
                 pass
 
+    def _ensure_operation_allowed(self, operation: str) -> None:
+        """Reject new work once teardown has fenced the live generation."""
+        with self._lifecycle_state_lock:
+            disconnecting = self._disconnecting
+        if disconnecting:
+            raise BackendConnectionError(
+                f"Cannot run DynamoDB {operation} while disconnecting.",
+                backend_type="dynamodb",
+            )
+
     @contextmanager
-    def _operation(self, operation: str) -> Generator[None, None, None]:
-        """Serialize one Resource transaction and mark its owning thread."""
+    def _operation(
+        self, operation: str, *, exclusive: bool = False
+    ) -> Generator[None, None, None]:
+        """Admit one shared SDK call or an exclusive destructive operation."""
         previous_depth = int(getattr(self._operation_local, "depth", 0))
         if previous_depth:
             raise BackendConnectionError(
                 f"Cannot run DynamoDB {operation} re-entrantly.",
                 backend_type="dynamodb",
             )
-        with self._operation_lock:
-            with self._lifecycle_state_lock:
-                disconnecting = self._disconnecting
-            if disconnecting:
-                raise BackendConnectionError(
-                    f"Cannot run DynamoDB {operation} while disconnecting.",
-                    backend_type="dynamodb",
-                )
-            try:
-                self._operation_local.depth = previous_depth + 1
-                yield
-            finally:
-                self._operation_local.depth = previous_depth
+        self._operation_gate.acquire(
+            exclusive=exclusive,
+            ensure_allowed=lambda: self._ensure_operation_allowed(operation),
+        )
+        try:
+            self._operation_local.depth = previous_depth + 1
+            yield
+        finally:
+            self._operation_local.depth = previous_depth
+            self._operation_gate.release(exclusive=exclusive)
 
     @contextmanager
     def _disconnect_barrier(self) -> Generator[bool, None, None]:
@@ -942,6 +1006,7 @@ class DynamoDBBackend(Backend, StorageBackend):
                 with self._lifecycle_state_lock:
                     self._disconnect_owner = current_thread
                     self._disconnecting = True
+                self._operation_gate.notify_all()
                 yield True
             finally:
                 cleanup_error = _run_bounded_cleanup(self._clear_disconnect_barrier)
@@ -953,6 +1018,7 @@ class DynamoDBBackend(Backend, StorageBackend):
         with self._lifecycle_state_lock:
             self._disconnect_owner = None
             self._disconnecting = False
+        self._operation_gate.notify_all()
 
     def disconnect(self) -> None:
         """Fence connect intents, drain operations, and close the retired client."""
@@ -962,6 +1028,8 @@ class DynamoDBBackend(Backend, StorageBackend):
                 return
             with self._operation_lock:
                 self._lifecycle_epoch += 1
+            self._operation_gate.wait_for_idle()
+            with self._operation_lock:
                 generation = self._detach_generation_locked()
                 if generation is not None:
                     close_failed = self._close_resource(generation.resource)
@@ -1418,11 +1486,12 @@ class DynamoDBBackend(Backend, StorageBackend):
         if prefix is not None:
             scan_kwargs["FilterExpression"] = "begins_with(pk, :p)"
             scan_kwargs["ExpressionAttributeValues"] = {":p": prefix}
-        # The operation lock is the full clear boundary, not merely a generation
-        # snapshot guard. Local storage operations and other clears cannot write into
-        # an already-scanned page, and disconnect cannot retire or close this client's
-        # generation during any conditional claim or delete RPC.
-        with self._operation("clear_storage"):
+        # The exclusive operation gate is the full clear boundary, not merely a
+        # generation snapshot guard. Local storage operations and other clears
+        # cannot write into an already-scanned page, and disconnect cannot retire
+        # or close this client's generation during any conditional claim or delete
+        # RPC.
+        with self._operation("clear_storage", exclusive=True):
             generation = self._generation_for_operation_locked("clear_storage", None)
             client = generation.client
             table_name = generation.snapshot.table_name
