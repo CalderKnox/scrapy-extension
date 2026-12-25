@@ -1344,13 +1344,16 @@ not the files from your workstation.
    uv run --no-sync python tools/verify_dist_manifests.py dist
    shopt -s nullglob
    wheels=(dist/*.whl); sdists=(dist/*.tar.gz)
-   test "${#wheels[@]}" -eq 1 && test "${#sdists[@]}" -eq 1
+   test "${#wheels[@]}" -eq 1
+   test "${#sdists[@]}" -eq 1
    wheel="${wheels[0]}"; sdist="${sdists[0]}"
-   shasum -a 256 "$wheel" "$sdist" | tee dist/SHA256SUMS
+   (cd dist && shasum -a 256 "${wheel##*/}" "${sdist##*/}") | tee dist/SHA256SUMS
    ```
 
-   The wheel and sdist selected here are **local build outputs**. They never
-   leave this machine, and step 7 does not install them.
+   **Check the two filenames in `SHA256SUMS`.** The verifier accepts basenames
+   only, not paths starting with `dist/`. The subshell keeps `$wheel` and
+   `$sdist` usable from the checkout root for local testing. These are **local
+   build outputs**; step 7 installs only the downloaded release assets.
 
    In fresh virtual environments, install those exact `$wheel` and `$sdist`
    artifacts and import the package + one backend. Confirm `__version__` is
