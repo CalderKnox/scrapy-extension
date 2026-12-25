@@ -575,7 +575,7 @@ class TestBackendQueueRequestToDict:
         assert result["cookies"] == {"name": "value"}
 
     def test_request_to_dict_with_meta(self, mock_connection_manager, mock_spider):
-        """Test request with meta."""
+        """Test request with durable and transient meta."""
         queue = BackendQueue(
             connection_manager=mock_connection_manager,
             queue_name="test_queue",
@@ -583,11 +583,14 @@ class TestBackendQueueRequestToDict:
         )
         request = Request(
             url="https://example.com",
-            meta={"key": "value"},
+            meta={"key": "value", "skip_dupefilter_once": True},
         )
         result = queue._request_to_dict(request)
 
         assert result["meta"] == {"key": "value"}
+        # Serialization must not mutate the live request; the scheduler may
+        # still need to consume this one-shot control after the call returns.
+        assert request.meta["skip_dupefilter_once"] is True
 
     def test_request_to_dict_preserves_cb_kwargs(
         self, mock_connection_manager, mock_spider
@@ -822,6 +825,29 @@ class TestBackendQueuePush:
 
         restored = queue.pop()
         assert isinstance(restored, JsonRequest)
+
+    def test_push_pop_strips_transient_dupefilter_control(
+        self, mock_connection_manager, mocker
+    ):
+        """A persisted request cannot re-enable one-shot duplicate bypass."""
+        strategy = mocker.MagicMock()
+        queue = BackendQueue(
+            connection_manager=mock_connection_manager,
+            queue_name="test_queue",
+            queue_strategy=strategy,
+        )
+        request = Request(
+            "https://example.com",
+            meta={"keep": "value", "skip_dupefilter_once": True},
+        )
+
+        queue.push(request)
+        strategy.pop_with_ack.return_value = (strategy.push.call_args.args[1], None)
+
+        restored = queue.pop()
+
+        assert restored is not None
+        assert restored.meta == {"keep": "value"}
 
     def test_push_rejects_unallowlisted_request_subclass_before_enqueue(
         self, mock_connection_manager

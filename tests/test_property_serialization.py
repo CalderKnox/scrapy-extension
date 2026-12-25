@@ -36,7 +36,9 @@ from scrapy.utils.request import request_from_dict
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.queue.queue import BACKEND_ACK_TOKEN_META_KEY, BackendQueue
 
-_TRANSIENT_META_KEYS = frozenset((BACKEND_ACK_TOKEN_META_KEY, "delay", "source"))
+_TRANSIENT_META_KEYS = frozenset(
+    (BACKEND_ACK_TOKEN_META_KEY, "delay", "source", "skip_dupefilter_once")
+)
 
 #: Ascii method tokens.
 _methods = st.sampled_from(["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"])

@@ -122,7 +122,9 @@ BACKEND_ACK_TOKEN_META_KEY = "_backend_ack_token"  # noqa: S105  # nosec B105
 
 #: Transient scheduler controls excluded from persisted envelopes and dropped
 #: from wire payloads before a live request is returned.
-_TRANSIENT_META_KEYS = frozenset({BACKEND_ACK_TOKEN_META_KEY, "delay", "source"})
+_TRANSIENT_META_KEYS = frozenset(
+    {BACKEND_ACK_TOKEN_META_KEY, "delay", "source", "skip_dupefilter_once"}
+)
 
 #: Version marker separating current base64 bodies from legacy raw UTF-8 bodies.
 _BODY_CODEC_FIELD = "_scrapy_extension_body_codec"
