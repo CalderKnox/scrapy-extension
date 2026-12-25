@@ -2228,6 +2228,37 @@ class TestKafkaBackendPopWithAckConcurrency:
         r.topic = topic
         return r
 
+    @pytest.mark.parametrize("operation", ["ack", "nack"])
+    def test_delivery_token_is_fenced_to_issuing_backend(self, mocker, operation):
+        """A matching broker coordinate from another backend cannot settle here."""
+        record_a = self._record(mocker, 0, 0, b"a")
+        record_b = self._record(mocker, 0, 0, b"b")
+        backend_a, consumer_a = self._make_backend_with_records(mocker, [record_a])
+        backend_b, consumer_b = self._make_backend_with_records(mocker, [record_b])
+        if operation == "nack":
+            consumer_a.assignment.return_value = {TopicPartition("scrapy-testq", 0)}
+            consumer_b.assignment.return_value = {TopicPartition("scrapy-testq", 0)}
+
+        _value_a, token_a = backend_a.pop_with_ack("testq")
+        _value_b, token_b = backend_b.pop_with_ack("testq")
+        assert token_a != token_b
+
+        getattr(backend_b, operation)("testq", token=token_a)
+        if operation == "ack":
+            consumer_b.commit.assert_not_called()
+        else:
+            consumer_b.seek.assert_not_called()
+
+        getattr(backend_b, operation)("testq", token=token_b)
+        if operation == "ack":
+            consumer_a.commit.assert_not_called()
+            consumer_b.commit.assert_called_once()
+        else:
+            consumer_a.seek.assert_not_called()
+            consumer_b.seek.assert_called_once_with(
+                TopicPartition("scrapy-testq", 0), 0
+            )
+
     def test_concurrent_pops_return_distinct_tokens(self, mocker):
         """(a) N concurrent pop_with_ack calls return N distinct (partition, offset) tokens."""
         records = [

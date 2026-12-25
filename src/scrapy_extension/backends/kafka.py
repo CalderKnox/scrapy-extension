@@ -323,12 +323,15 @@ class _KafkaAckToken:
         consumer_generation: Consumer lifecycle generation that delivered it.
         assignment_epoch: Subscription/rebalance epoch that delivered it.
         delivery_attempt: Unique identity for this concrete delivery attempt.
+        issuer: Opaque backend-instance identity; legacy manually-built tokens
+            may leave this as ``None``.
     """
 
     __slots__ = (
         "assignment_epoch",
         "consumer_generation",
         "delivery_attempt",
+        "issuer",
         "offset",
         "partition",
         "topic",
@@ -342,6 +345,7 @@ class _KafkaAckToken:
         consumer_generation: int = 0,
         assignment_epoch: int = 0,
         delivery_attempt: int = 0,
+        issuer: object | None = None,
     ) -> None:
         """Initialize the token.
 
@@ -359,6 +363,7 @@ class _KafkaAckToken:
         self.consumer_generation = consumer_generation
         self.assignment_epoch = assignment_epoch
         self.delivery_attempt = delivery_attempt
+        self.issuer = issuer
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not _KafkaAckToken:
@@ -370,6 +375,7 @@ class _KafkaAckToken:
             and self.consumer_generation == other.consumer_generation
             and self.assignment_epoch == other.assignment_epoch
             and self.delivery_attempt == other.delivery_attempt
+            and self.issuer is other.issuer
         )
 
     def __hash__(self) -> int:
@@ -381,6 +387,7 @@ class _KafkaAckToken:
                 self.consumer_generation,
                 self.assignment_epoch,
                 self.delivery_attempt,
+                id(self.issuer),
             )
         )
 
@@ -485,6 +492,9 @@ class KafkaBackend(Backend, QueueBackend):
         # Generation-scoped tokens keep late completions from touching that new
         # delivery on the replacement consumer.
         self._consumer_generation = 0
+        # Opaque issuer fence: delivery tokens must settle only on the backend
+        # instance that emitted them, even when all broker coordinates match.
+        self._token_issuer = object()
         # Kafka may redeliver the same topic/partition/offset within one consumer
         # generation after seek or rebalance. Epoch + attempt identity prevents a
         # late completion for the old delivery from committing its replacement.
@@ -607,6 +617,11 @@ class KafkaBackend(Backend, QueueBackend):
         handles: _KafkaGenerationHandles | None = None,
     ) -> bool:
         """Return whether ``token`` owns an attempt in its admitted generation."""
+        # A token is accepted only from this backend instance. ``None`` remains
+        # compatible with older private test/integration tokens that predate the
+        # issuer fence; every token emitted by ``pop_with_ack`` is issuer-bound.
+        if token.issuer is not None and token.issuer is not self._token_issuer:
+            return False
         if handles is not None:
             # A lease owns this exact record even after retirement. Never switch
             # back to the live mirrors: disconnect replaces those containers so a
@@ -2045,6 +2060,7 @@ class KafkaBackend(Backend, QueueBackend):
                                 else self._assignment_epoch
                             ),
                             delivery_attempt=self._next_delivery_attempt,
+                            issuer=self._token_issuer,
                         )
                         topic_partition = (topic, partition)
                         # KafkaConsumer.position(tp) points at the NEXT record to fetch after a
