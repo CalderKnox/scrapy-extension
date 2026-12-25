@@ -545,27 +545,28 @@ successful retry drains the retained tail before releasing the manager.
 
 ### Queue and dupefilter isolation
 
-The Scrapy factories default to `scheduler-queue:{project}:{spider}` and
+**Keep requests and fingerprints separate by project and spider.** The Scrapy
+factories default to `scheduler-queue:{project}:{spider}` and
 `dupefilter:{project}:{spider}`. `{project}` is Scrapy's `BOT_NAME` (or
 `default` when no crawler settings exist), and `{spider}` is the spider name.
-Template substitution is single-pass, so placeholder-looking text inside a
-project or spider name is inserted literally and not expanded again.
-This prevents two spiders or projects sharing a backend from consuming each
-other's requests or fingerprints. Requests written by current versions also
-carry these identities in their serialized envelope; a mismatched envelope is
-nacked (or re-published for an atomic-pop backend) rather than acknowledged as
-poison data. A malformed identity stamp (for example a non-string project or
-spider value) cannot be routed to any owner, so it follows the deterministic
-poison path instead: the delivery is terminally acked/dropped when a broker
-token exists and `SerializationError` is raised, with `scheduler/queue/poison_dropped`
-incremented only when that terminal transition succeeds.
+Substitution happens once: placeholders inside either name stay literal.
 
-For a deliberate legacy/shared-key migration, set explicit literal
-`SCRAPY_QUEUE_KEY` and `SCRAPY_DUPEFILTER_KEY` values. Legacy envelopes without
-identity tags remain readable. To intentionally let current envelopes cross
-spider boundaries, additionally set `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER = True`;
-use this only with an application-level routing contract. Prefer draining the
-old shared queue and re-enqueueing into the new namespaced keys.
+A named spider also checks each request's project and spider fields by default:
+
+| Envelope identity | What the worker does |
+|---|---|
+| Both fields omitted | Reads the legacy request. |
+| Two nonempty strings matching this worker | Continues decoding the request. |
+| Two nonempty strings naming another owner | Nacks the delivery or republishes the original bytes after an atomic pop. |
+| One field missing, or either value `null`, `""` or not a string | Raises `SerializationError` and treats the delivery as [poison](docs/05-runbooks/runbook.md#poison-payload-handling). |
+
+Direct `BackendQueue` instances without a spider skip this check. Setting
+`SCRAPY_QUEUE_ALLOW_CROSS_SPIDER = True` also bypasses it, including the check
+for malformed stamps. Use this only when the application handles routing.
+
+For a [shared-key migration](docs/06-guides/user-guides/migration-guide.md#pipeline-failure-policy-and-key-isolation),
+set literal `SCRAPY_QUEUE_KEY` and `SCRAPY_DUPEFILTER_KEY` values while draining
+the old queue. Re-enqueue into the new namespaced keys before removing the overrides.
 
 ### Ack and durability matrix
 

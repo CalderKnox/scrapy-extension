@@ -16,7 +16,7 @@ successfully can still miss the existing backlog if its queue names changed.
 | Who | Before rollout | Details |
 |---|---|---|
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
-| Teams with queued work | Match physical keys and snapshot owners to the old deployment. Plan the drain or migration before switching workers. | [Compatibility](#compatibility-and-upgrade) · [Migration guide](../docs/06-guides/user-guides/migration-guide.md) |
+| Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
@@ -471,11 +471,15 @@ before allowing a new worker to consume the backlog.
   already in flight (not visible); those deliveries may reappear after their
   visibility timeout. Stop or settle in-flight work before clearing, or treat
   post-clear redeliveries as expected.
-- **Malformed broker payloads are terminally consumed.** When deserialization
-  deterministically fails and an ack token exists, `BackendQueue` attempts to
-  ack/drop the delivery, increments `scheduler/queue/poison_dropped`, and still
-  raises `SerializationError`. The prior nack/redelivery behavior could pin a
-  Kafka partition or create a permanently hot poison loop.
+- **Workers reject null and empty queue identity stamps.**
+  When identity checks apply, only envelopes with both fields absent qualify
+  as unstamped legacy data. A partial pair, `null`, an empty string or a
+  non-string value is malformed. A valid stamp for another owner still results
+  in a nack or republish. [Check custom writers before rollout](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps).
+- **Malformed deliveries no longer enter a nack loop.** `BackendQueue.pop()`
+  raises `SerializationError` after an atomic removal or an attempt to ack the
+  malformed delivery. `scheduler/queue/poison_dropped` counts atomic removals
+  and successful acknowledgements only. A failed ack can still lead to redelivery.
 - **Token-bearing replacements cannot enter volatile queue state.** A retry,
   redirect, or user-errback replacement that still owns an unacknowledged
   broker source now raises `QueueError` before a positive-delay `delay` /
@@ -1424,6 +1428,9 @@ before allowing a new worker to consume the backlog.
   - Kafka `pop()` re-subscribed the consumer on every call (even for the
     same queue); now caches the subscription, mirroring RocketMQ's pattern.
 - **Serialization, discovery, and test tooling.**
+  - **Queue round-trip tests now compare raw header values.** They exercise the
+    production decoder with repeated values, embedded commas, empty values and
+    non-UTF-8 bytes. The wire format is unchanged.
   - **JSON codec nesting is bounded independently of the interpreter.**
     Payloads nested more than 900 containers deep are rejected with the fixed
     `ValueError("JSON payload nesting is too deep")`: `deserialize()` runs a

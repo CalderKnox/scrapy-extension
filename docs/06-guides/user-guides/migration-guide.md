@@ -23,6 +23,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Scalar grammar, secret mutation, pipeline failure policy, Cuckoo/filter APIs, queue strategy contracts, Pulsar/RocketMQ/Kafka/SQS/DynamoDB behavior | No persisted-state or wire migration for the listed changes; update configuration and deploy with coherent settings | [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Secret Setting Mutation](#secret-setting-mutation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Configuration Changes](#configuration-changes) |
 | Mode-scoped topology inputs (Kafka, MongoDB, RabbitMQ, Elasticsearch) | No persisted-state migration; remove or move settings ignored by the selected mode | [Mode-Scoped Topology Settings](#mode-scoped-topology-settings) |
 | Redis key layout, connection lifecycle, TLS, or endpoint grammar | Yes for physical key layout (drain or type-preserving copy); connection and policy changes need explicit disconnect/reconnect | [Preflight](#preflight), [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar) |
+| Custom queue identity stamps | No rewrite for valid pairs or omitted stamps. Repair malformed requests before consumption. | [Queue identity stamps](#queue-identity-stamps) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
 | Storage TTL, DynamoDB revisions, batched close, or clear behavior | No rewrite for normal rows; legacy revisionless/TTL data needs a stopped-writer maintenance pass | [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
@@ -163,15 +164,11 @@ The eleventh consecutive storage failure raises instead of being reported as a
 successful item. Set it explicitly to `None` only when best-effort loss is an
 intentional, reviewed policy.
 
-Default scheduler and dupefilter keys are now
+**Verify both the physical keys and the [identity stamps](#queue-identity-stamps)
+before starting workers.** The default keys are now
 `scheduler-queue:{project}:{spider}` and `dupefilter:{project}:{spider}`.
-`project` is Scrapy `BOT_NAME` (or `default`). Current queue envelopes include
-project and spider identity; foreign stamped envelopes are nacked or
-re-published, while identity-free legacy envelopes remain readable during a
-rolling migration. A malformed identity stamp (non-string project or spider)
-or malformed wire `priority` is deterministic poison: with an ack token the
-delivery is terminally acked/dropped, `pop()` raises `SerializationError`, and
-`scheduler/queue/poison_dropped` increments only if that terminal transition succeeded.
+`project` is Scrapy `BOT_NAME` (or `default`). Sharing a physical queue does
+not by itself allow a spider to consume another owner's stamped requests.
 
 Identity-template substitution is single-pass: placeholder-looking text inside a
 project or spider name is inserted literally and not expanded again. A colon in
@@ -691,6 +688,22 @@ may use a different literal name.
 
 ## Queued-Request Wire Format
 
+### Queue identity stamps
+
+**Fix custom writers before consumers read the backlog.** Write both
+`_scrapy_extension_project` and `_scrapy_extension_spider` as nonempty strings
+identifying the intended owner. Existing valid pairs and legacy requests that
+omit both fields need no rewrite for this check.
+
+With identity checks enabled, a partial pair, `null`, an empty string or a
+non-string value makes the request malformed. A worker can drop it on the first
+pop. With workers stopped, inspect a backup, verify ownership against the
+original source and rebuild affected requests for the correct queue. Set aside
+requests whose owner cannot be established. Do not strip the stamps or enable
+cross-spider consumption as a workaround.
+
+### Legacy request bodies
+
 Current request dictionaries mark bodies with
 `_scrapy_extension_body_codec="base64-v1"`. Legacy dictionaries have no marker
 and may contain raw UTF-8 text. The reader can recover an unmarked body that is
@@ -704,9 +717,9 @@ The safe migration is therefore:
 3. Re-create and enqueue each outstanding request using the current package.
 4. Start current consumers only after the old queue is empty.
 
-Do not rely on rolling mixed readers to rewrite the backlog. A deterministically
-malformed broker delivery with an ack token is terminally acknowledged and
-dropped to avoid a permanent poison loop; monitor
+Do not rely on mixed readers to rewrite the backlog. On a malformed delivery,
+the queue attempts to acknowledge the broker token rather than request a retry.
+If acknowledgement fails, the broker may redeliver the same bytes. Monitor
 `scheduler/queue/poison_dropped`,
 `scheduler/queue/empty_payload_dropped`, and
 `scheduler/queue/replacement_poison_dropped` during migration.
@@ -715,6 +728,8 @@ Legacy unmarked body migration emits its `DeprecationWarning` best-effort: a
 warnings-as-errors policy no longer rejects a valid legacy body or turns it into
 a poison deserialization failure. Unsupported wire codec values, non-string
 body values, and malformed priority remain deterministic poison.
+
+### Request fields and validation
 
 **Check existing payloads before the upgrade.** Push rejects callback and
 errback names beginning with `__` before enqueueing. Pop validates those names
@@ -753,6 +768,8 @@ until migrated; setup probes existing mappings best-effort and logs a warning
 when logical-name, priority, or date mappings drift. MongoDB set adds now also wrap BSON encoding failures
 (including `DocumentTooLarge`) as `BackendConnectionError`, so the dupefilter
 takes its normal degradation path instead of crashing.
+
+### Retries, duplicate filtering and durability
 
 For a single retry, set `request.meta["skip_dupefilter_once"] = True` rather
 than `dont_filter=True`. `BackendScheduler` consumes the key before enqueueing,

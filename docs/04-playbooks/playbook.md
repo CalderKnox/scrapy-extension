@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [runbook](../05-runbooks/runbook.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), [migration guide](../06-guides/user-guides/migration-guide.md)
 
 **Decide who owns the work before changing a component.** Trace a request
@@ -287,9 +287,11 @@ Cross-backend rules that reviewers enforce:
   RabbitMQ/SQS implement fail-closed barriers instead (RabbitMQ rejects pending
   local deliveries, SQS enforces its 60-second window and refuses reactor-thread
   calls).
-- **Deterministic poison is terminal** — malformed envelope identity stamps or
-  wire `priority` (including `null`) plus malformed payloads are acked/dropped
-  when a token exists; a valid foreign envelope is nacked/re-published instead.
+- **Distinguish malformed requests from foreign requests.** Validate wire
+  `priority` before routing. With identity checks enabled, only two absent
+  fields mean legacy; otherwise require two nonempty strings. Attempt to ack
+  malformed deliveries with tokens, but nack or republish [valid foreign
+  envelopes](../05-runbooks/runbook.md#poison-payload-handling).
 - **Storage TTL is checked on read with compare-and-swap cleanup**, never an
   unconditional delete (mongodb `expireAt`-matched delete, dynamodb
   `ConditionExpression`, ES seq_no/term reap).

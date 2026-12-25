@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [migration guide](../06-guides/user-guides/migration-guide.md), [runbook](../05-runbooks/runbook.md), `scrapy_extension.settings`
 
 ## At a glance
@@ -77,7 +77,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_BACKEND_SETTINGS` | empty dict | Global nested backend settings; takes precedence over flat settings and environment variables. |
 | `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` | `false` | Safety opt-out allowing a single-slot-ack queue backend under `CONCURRENT_REQUESTS > 1`. |
 | `SCRAPY_QUEUE_KEY` / `SCRAPY_DUPEFILTER_KEY` | `scheduler-queue:{project}:{spider}` / `dupefilter:{project}:{spider}` | Component keys; literal values are the legacy/shared-key escape hatch. |
-| `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER` | `false` | Allow stamped request envelopes to cross project/spider identities. |
+| `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER` | `false` | Skip project/spider identity checks, including malformed stamps. Use only for externally routed shared queues. Does not bypass priority or request validation. |
 | `SCRAPY_DUPEFILTER_CLEAR_ON_OPEN` | `false` | Clear prior fingerprints when the filter opens. |
 | `SCRAPY_DEDUP_MEMORY_MAXSIZE` | `1000000` | Memory-filter LRU cap (`None` unbounded; otherwise `>= 1`). |
 | `SCRAPY_DEDUP_BLOOM_CAPACITY` / `SCRAPY_DEDUP_CUCKOO_CAPACITY` | `1000000` | Expected item capacity (`>= 1`); Bloom and Cuckoo allocations are capped at 128 MiB and oversized configurations fail before allocation. |

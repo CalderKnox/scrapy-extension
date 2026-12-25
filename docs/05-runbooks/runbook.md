@@ -156,13 +156,10 @@ discovery to plaintext when the Redis data-plane TLS flag is set.
   repair the settings and retry connect. Large finite `pop()` timeouts are
   sliced across receive-condition waits rather than overflowing the platform
   wait primitive.
-- **Malformed queue envelope identity:** A valid foreign identity is nacked or
-  re-published for its owner, but a malformed identity stamp (non-string
-  project/spider) or malformed wire `priority` is deterministic poison: with a
-  broker token it is terminally acked/dropped and `pop()` raises
-  `SerializationError`. Check `scheduler/queue/poison_dropped` and the producer
-  that wrote the envelope rather than replaying the same bytes. Valid foreign
-  deliveries increment `scheduler/queue/foreign_envelope`.
+- **Queue identity errors:** If `scheduler/queue/foreign_envelope` rises, check
+  which workers share the physical queue. If `scheduler/queue/poison_dropped`
+  rises, check the producer's [wire fields](#poison-payload-handling) before
+  replaying any work. An explicit `null` is not an omitted field.
 - **Unconfirmed snapshot cleanup:** Snapshot retirement treats a delete as
   complete only after one read-back confirms the key is absent, even when the
   driver reports a truthy delete result. An unreadable read-back or still-present
@@ -1267,17 +1264,22 @@ Differential diagnosis:
 
 ## Poison payload handling
 
-Malformed JSON, an invalid request schema/body codec or malformed body wire
-type, a malformed envelope identity stamp, malformed wire `priority` (including
-an explicit `null`), and oversize backend payloads are deterministic for the
-same bytes. When the backend supplied an ack token, `BackendQueue` attempts to
-ack and drop that delivery rather than nack it into an infinite redelivery
-loop. The pop still raises `SerializationError`, and the poison-drop stat
-increments only when the terminal transition succeeded. If ack fails, the
-original deserialization error remains primary and the broker may redeliver
-according to its normal policy. A valid foreign project/spider identity is a
-routing error, not poison: it is nacked (or re-published for an atomic-pop
-backend) and counted under `scheduler/queue/foreign_envelope`.
+**Fix the writer for malformed requests; fix routing for valid foreign ones.**
+Do not use a live `pop()` to inspect a suspect backlog. An atomic pop removes
+bytes before validation, and a broker delivery may already be acknowledged by
+the time `pop()` raises `SerializationError`.
+
+| Signal | What happened | Next step |
+|---|---|---|
+| `scheduler/queue/poison_dropped` | The queue removed malformed bytes atomically or successfully acknowledged them. | Check a backup and rebuild affected requests from a trusted source. |
+| `SerializationError` and a failed acknowledgement | The original error remains visible. The drop counter does not advance and the broker may redeliver. | Check broker connectivity and permissions as well as the producer. |
+| `scheduler/queue/foreign_envelope` | The worker nacked a valid foreign delivery or republished the original bytes after an atomic pop. | Check the physical key and start the owning consumer. |
+
+Check payload size, JSON and wire `priority` first. Invalid priority (including
+`null`) takes precedence over routing. When the worker checks identity, it
+accepts omitted legacy stamps only if **both** fields are absent. Otherwise it
+requires [two nonempty strings](../06-guides/user-guides/migration-guide.md#queue-identity-stamps).
+For requests that pass routing, check the body type, codec and request schema.
 
 For an upgrade carrying old queued requests, drain with the old version when
 possible. Unmarked legacy bodies can be ambiguous: an old raw UTF-8 body that
