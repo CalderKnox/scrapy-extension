@@ -1493,13 +1493,87 @@ class TestSqsLenClear:
         assert exc_info.value.operation == "clear_queue"
         sleep.assert_called_once_with(60.0)
 
-    def test_clear_waits_full_window_after_a_slow_purge_call(self, mocker) -> None:
-        b, _ = _connected(mocker)
-        sleep = mocker.patch("scrapy_extension.backends.sqs.time.sleep")
+    @pytest.mark.parametrize("outcome", ["success", "lost-response", "interrupted"])
+    def test_clear_defers_interrupts_until_full_window_after_slow_purge(
+        self, mocker, outcome
+    ) -> None:
+        backend, client = _connected(mocker)
+        generation = backend._generation
+        url = backend._queue_url("jobs")
+        lifecycle = backend._queue_lifecycle_for_generation(generation, url)
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        rpc_signal = SystemExit(1)
+        wait_signal = KeyboardInterrupt()
+        waits = []
 
-        b.clear_queue("queue1")
+        def purge(**_kwargs):
+            clock.monotonic.return_value += 25.0
+            if outcome == "lost-response":
+                raise RuntimeError("sensitive SDK diagnostic")
+            if outcome == "interrupted":
+                raise rpc_signal
 
-        sleep.assert_called_once_with(60.0)
+        def sleep(seconds):
+            assert lifecycle._clearing_owner == threading.get_ident()
+            assert generation.active_leases == 1
+            waits.append(seconds)
+            if len(waits) == 1:
+                clock.monotonic.return_value += 15.0
+                raise wait_signal
+            if len(waits) == 2:
+                clock.monotonic.return_value += 10.0
+                raise SystemExit(2)
+            clock.monotonic.return_value += seconds
+
+        client.purge_queue.side_effect = purge
+        clock.sleep.side_effect = sleep
+        expected = rpc_signal if outcome == "interrupted" else wait_signal
+        with pytest.raises(type(expected)) as caught:
+            backend.clear_queue("jobs")
+
+        assert caught.value is expected
+        assert caught.value.__context__ is None
+        assert caught.value.__cause__ is None
+        assert waits == [60.0, 45.0, 35.0]
+        assert clock.monotonic.return_value == 185.0
+        client.purge_queue.assert_called_once_with(QueueUrl=url)
+        assert lifecycle.epoch == 1
+        assert not lifecycle._clearing
+        assert generation.active_leases == 0
+        backend.push("jobs", b"after")
+        client.send_message.assert_called_once()
+
+    def test_interrupted_deadline_setup_still_waits_a_full_window(self, mocker) -> None:
+        backend, client = _connected(mocker)
+        clock = mocker.patch.object(sqs_mod, "time")
+        signal = KeyboardInterrupt()
+        clock.monotonic.side_effect = [signal, 100.0]
+
+        with pytest.raises(KeyboardInterrupt) as caught:
+            backend.clear_queue("jobs")
+
+        assert caught.value is signal
+        client.purge_queue.assert_called_once()
+        clock.sleep.assert_called_once_with(60.0)
+
+    def test_interrupt_at_end_of_purge_window_does_not_restart_it(self, mocker) -> None:
+        backend, client = _connected(mocker)
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        signal = KeyboardInterrupt()
+
+        def sleep(seconds):
+            clock.monotonic.return_value += seconds
+            raise signal
+
+        clock.sleep.side_effect = sleep
+        with pytest.raises(KeyboardInterrupt) as caught:
+            backend.clear_queue("jobs")
+
+        assert caught.value is signal
+        clock.sleep.assert_called_once_with(60.0)
+        client.purge_queue.assert_called_once()
 
     def test_clear_fences_tokens_delivered_before_the_purge(self, mocker) -> None:
         b, client = _connected(mocker)
@@ -1606,6 +1680,7 @@ class TestSqsLenClear:
 
         mocker.patch.object(lifecycle._condition, "wait", observe_wait)
         clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
         client.send_message.side_effect = send
         clearer = threading.Thread(target=clear)
         try:

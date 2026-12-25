@@ -1665,23 +1665,46 @@ class SqsBackend(Backend, QueueBackend):
             lifecycle = self._queue_lifecycle_for_generation(generation, url)
             with lifecycle.destructive_operation():
                 self._retire_queue_deliveries(url, generation.key)
-                purge_error: Exception | None = None
+                purge_failed = False
+                interrupt: BaseException | None = None
                 try:
                     generation.client.purge_queue(QueueUrl=url)
-                except Exception as e:
-                    # The request may have reached AWS even when the response was lost.
-                    # Fence operations for the full window before surfacing the ambiguity.
-                    purge_error = e
-                # Start the full safety interval after the RPC returns. Service-side
-                # acceptance can happen at any point during a slow request, so subtracting
-                # client-call latency would provide a weaker boundary.
-                time.sleep(_SQS_PURGE_WINDOW_SECONDS)
-                if purge_error is not None:
+                except Exception:  # noqa: BLE001 - the response may have been lost
+                    purge_failed = True
+                except BaseException as error:
+                    interrupt = error
+                _wait_for_purge_window(interrupt)
+                if purge_failed:
                     raise QueueError(
-                        f"Failed to purge SQS queue {queue_name}.",
+                        "Failed to purge SQS queue.",
                         queue_name=queue_name,
                         operation="clear_queue",
-                    ) from purge_error
+                    )
+
+
+def _wait_for_purge_window(interrupt: BaseException | None) -> None:
+    """Keep the queue fenced after a possible purge, then propagate the first signal."""
+    # AWS may accept the request at the end of a slow RPC. Never deduct RPC
+    # latency, and never retry the destructive call to recover a lost response.
+    deadline = None
+    while True:
+        try:
+            if deadline is None:
+                remaining = _SQS_PURGE_WINDOW_SECONDS
+                deadline = time.monotonic() + remaining
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+            time.sleep(remaining)
+            break
+        except Exception:
+            raise
+        except BaseException as error:
+            if interrupt is None:
+                interrupt = error
+    if interrupt is not None:
+        raise interrupt
 
 
 _swallow = swallow_close_failures
