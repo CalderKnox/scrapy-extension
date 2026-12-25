@@ -302,7 +302,8 @@ checker rejects missing metadata, malformed advisory-ID or `@owner` grammar,
 non-substantive rationale, anything other than exactly one waiver, a lock
 version inside the affected range or outside the narrow waived range, multiple
 locked versions of the waived package, malformed waiver or fixture field types,
-evidence fixtures outside `.github/audit-fixtures/`, fixture drift, and
+invalid evidence provenance URLs, invalid patch-version or fix-version shapes,
+future review dates, evidence fixtures outside `.github/audit-fixtures/`, fixture drift, and
 expiry. The checked-in policy is tested against the current UTC date;
 negative tests inject dates to exercise expiry deterministically. `uv audit` then
 ignores only the ID emitted by the successful checker, so all other findings

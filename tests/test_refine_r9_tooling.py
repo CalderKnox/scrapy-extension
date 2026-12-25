@@ -187,7 +187,7 @@ def test_audit_waiver_rejects_malformed_specifiers_and_whitespace_ids(
     _rewrite_file(checkout / ".github" / "audit-waivers.toml", old, new)
 
     with pytest.raises(WaiverPolicyError, match=message):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_audit_waiver_rejects_invalid_locked_version(tmp_path: Path) -> None:
@@ -204,7 +204,7 @@ def test_audit_waiver_rejects_invalid_locked_version(tmp_path: Path) -> None:
     lock_path.write_text(mutated, encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="not a valid PEP 440 version"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_audit_waiver_rejects_invalid_fixture_json(tmp_path: Path) -> None:
@@ -213,7 +213,7 @@ def test_audit_waiver_rejects_invalid_fixture_json(tmp_path: Path) -> None:
     fixture_path.write_text("{", encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="invalid JSON"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def _root_conftest() -> ModuleType:

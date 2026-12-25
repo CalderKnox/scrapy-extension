@@ -57,7 +57,7 @@ def test_waiver_fails_when_locked_package_leaves_justified_range(
     lock_path.write_text(mutated, encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="left waiver range"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_fails_when_advisory_disappears_from_locked_fixture(
@@ -74,7 +74,7 @@ def test_waiver_fails_when_advisory_disappears_from_locked_fixture(
     )
 
     with pytest.raises(WaiverPolicyError, match="fixture does not match"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_ci_applies_only_the_machine_checked_waiver() -> None:
@@ -108,7 +108,7 @@ def test_waiver_fails_when_locked_package_enters_affected_range(
     lock_path.write_text(mutated, encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="documented affected range"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_rejects_multiple_locked_versions_for_a_package(
@@ -123,7 +123,7 @@ def test_waiver_rejects_multiple_locked_versions_for_a_package(
     )
 
     with pytest.raises(WaiverPolicyError, match="multiple locked versions"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_allows_unrelated_package_with_multiple_locked_versions(
@@ -139,7 +139,7 @@ def test_waiver_allows_unrelated_package_with_multiple_locked_versions(
         encoding="utf-8",
     )
 
-    assert validate_waivers(checkout, today=date(2026, 8, 18)) == ["PYSEC-2017-83"]
+    assert validate_waivers(checkout, today=date(2026, 12, 25)) == ["PYSEC-2017-83"]
 
 
 @pytest.mark.parametrize(
@@ -163,7 +163,7 @@ def test_waiver_rejects_malformed_field_types(
     _rewrite_waiver(checkout, old, new)
 
     with pytest.raises(WaiverPolicyError):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_rejects_fixture_outside_audit_fixtures(tmp_path: Path) -> None:
@@ -179,7 +179,7 @@ def test_waiver_rejects_fixture_outside_audit_fixtures(tmp_path: Path) -> None:
     )
 
     with pytest.raises(WaiverPolicyError, match="evidence-fixture must stay"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_rejects_fixture_traversal_outside_repository(tmp_path: Path) -> None:
@@ -197,7 +197,7 @@ def test_waiver_rejects_fixture_traversal_outside_repository(tmp_path: Path) -> 
         )
 
         with pytest.raises(WaiverPolicyError, match="evidence-fixture must stay"):
-            validate_waivers(checkout, today=date(2026, 8, 18))
+            validate_waivers(checkout, today=date(2026, 12, 25))
     finally:
         outside.unlink(missing_ok=True)
 
@@ -208,7 +208,29 @@ def test_waiver_rejects_non_object_fixture(tmp_path: Path) -> None:
     fixture_path.write_text("[]", encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="JSON object"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("report_source", "http://osv.dev/vulnerability/PYSEC-2017-83", "HTTPS URL"),
+        ("first_patched_version", "not-a-version", "PEP 440 version"),
+        ("reviewed_on", "2026-12-26", "future"),
+        ("fix_versions", [1], "list of strings"),
+    ],
+)
+def test_waiver_rejects_untrusted_fixture_evidence(
+    tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    checkout = _policy_checkout(tmp_path)
+    fixture_path = checkout / ".github" / "audit-fixtures" / "PYSEC-2017-83.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    fixture[field] = value
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+
+    with pytest.raises(WaiverPolicyError, match=message):
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_rejects_malformed_advisory_and_owner(tmp_path: Path) -> None:
@@ -221,21 +243,21 @@ def test_waiver_rejects_malformed_advisory_and_owner(tmp_path: Path) -> None:
         'advisory = "not-an-advisory-id"',
     )
     with pytest.raises(WaiverPolicyError, match="uppercase identifier"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
     owner_dir = tmp_path / "owner"
     owner_dir.mkdir()
     owner_checkout = _policy_checkout(owner_dir)
     _rewrite_waiver(owner_checkout, 'owner = "@azwpayne"', 'owner = "@bad!owner"')
     with pytest.raises(WaiverPolicyError, match="accountable @owner"):
-        validate_waivers(owner_checkout, today=date(2026, 8, 18))
+        validate_waivers(owner_checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_canonicalizes_package_name_for_lock_lookup(tmp_path: Path) -> None:
     checkout = _policy_checkout(tmp_path)
     _rewrite_waiver(checkout, 'package = "scrapy"', 'package = "Scrapy"')
 
-    assert validate_waivers(checkout, today=date(2026, 8, 18)) == ["PYSEC-2017-83"]
+    assert validate_waivers(checkout, today=date(2026, 12, 25)) == ["PYSEC-2017-83"]
 
 
 def test_waiver_rejects_multiple_waivers(tmp_path: Path) -> None:
@@ -254,7 +276,7 @@ def test_waiver_rejects_multiple_waivers(tmp_path: Path) -> None:
     waiver_path.write_text(f"{policy}\n{second}", encoding="utf-8")
 
     with pytest.raises(WaiverPolicyError, match="exactly one waiver"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_waiver_rejects_lock_package_missing_name(tmp_path: Path) -> None:
@@ -265,4 +287,4 @@ def test_waiver_rejects_lock_package_missing_name(tmp_path: Path) -> None:
     )
 
     with pytest.raises(WaiverPolicyError, match="missing a name"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))

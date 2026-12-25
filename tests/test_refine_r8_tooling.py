@@ -210,7 +210,7 @@ def test_audit_waiver_rejects_blank_or_unanchored_policy_fields(
     _rewrite_policy_field(checkout, field, value)
 
     with pytest.raises(WaiverPolicyError, match=message):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_audit_waiver_rejects_non_table_lock_package_entries(tmp_path: Path) -> None:
@@ -221,7 +221,7 @@ def test_audit_waiver_rejects_non_table_lock_package_entries(tmp_path: Path) -> 
     )
 
     with pytest.raises(WaiverPolicyError, match="package entries must be tables"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def test_audit_waiver_rejects_symlinked_fixture_directory_escape(
@@ -238,7 +238,7 @@ def test_audit_waiver_rejects_symlinked_fixture_directory_escape(
         pytest.skip("symbolic links are unavailable")
 
     with pytest.raises(WaiverPolicyError, match="inside the repository root"):
-        validate_waivers(checkout, today=date(2026, 8, 18))
+        validate_waivers(checkout, today=date(2026, 12, 25))
 
 
 def _root_conftest() -> ModuleType:

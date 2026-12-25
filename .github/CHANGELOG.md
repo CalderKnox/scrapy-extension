@@ -688,6 +688,9 @@ before allowing a new worker to consume the backlog.
 
 ### Changed
 
+- **Audit evidence is machine-validated.** The waiver checker now rejects
+  non-HTTPS provenance, malformed first-patched or fix-version metadata, and
+  review dates from the future before CI can apply an advisory exception.
 - **Scrapy 2.20 request compatibility.** Awaitable `Request` replacements from
   user errbacks are now recognized as requests before generic awaitables, so
   deferred-ack ownership transfers normally. Queue and scheduler tests use

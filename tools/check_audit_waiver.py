@@ -9,6 +9,7 @@ import tomllib
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
@@ -23,6 +24,64 @@ _OWNER_PATTERN = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9-]*$")
 
 class WaiverPolicyError(ValueError):
     """The audit waiver is stale, incomplete, or inconsistent with the lock."""
+
+
+def _validate_fixture_evidence(
+    advisory: str,
+    fixture: dict[str, Any],
+    *,
+    affected: SpecifierSet,
+    today: date,
+) -> None:
+    """Validate provenance metadata retained with a checked-in audit fixture."""
+    report_source = fixture.get("report_source")
+    parsed_source = urlparse(report_source) if isinstance(report_source, str) else None
+    if (
+        parsed_source is None
+        or parsed_source.scheme != "https"
+        or not parsed_source.netloc
+    ):
+        raise WaiverPolicyError(
+            f"{advisory} fixture report_source must be an HTTPS URL"
+        )
+
+    first_patched = fixture.get("first_patched_version")
+    if not isinstance(first_patched, str):
+        raise WaiverPolicyError(
+            f"{advisory} fixture first_patched_version must be a PEP 440 version"
+        )
+    try:
+        patched_version = Version(first_patched)
+    except ValueError as error:
+        raise WaiverPolicyError(
+            f"{advisory} fixture first_patched_version is not a valid PEP 440 version"
+        ) from error
+    if patched_version in affected:
+        raise WaiverPolicyError(
+            f"{advisory} fixture first_patched_version is in the affected range"
+        )
+
+    reviewed_on = fixture.get("reviewed_on")
+    if not isinstance(reviewed_on, str):
+        raise WaiverPolicyError(f"{advisory} fixture reviewed_on must be an ISO date")
+    try:
+        reviewed_date = date.fromisoformat(reviewed_on)
+    except ValueError as error:
+        raise WaiverPolicyError(
+            f"{advisory} fixture reviewed_on is not an ISO date"
+        ) from error
+    if reviewed_date > today:
+        raise WaiverPolicyError(
+            f"{advisory} fixture reviewed_on cannot be in the future"
+        )
+
+    fix_versions = fixture.get("fix_versions")
+    if not isinstance(fix_versions, list) or any(
+        not isinstance(version, str) for version in fix_versions
+    ):
+        raise WaiverPolicyError(
+            f"{advisory} fixture fix_versions must be a list of strings"
+        )
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -183,6 +242,12 @@ def validate_waivers(root: Path, *, today: date) -> list[str]:
             ) from error
         if not isinstance(fixture, dict):
             raise WaiverPolicyError(f"{advisory} locked fixture must be a JSON object")
+        _validate_fixture_evidence(
+            advisory,
+            fixture,
+            affected=affected,
+            today=today,
+        )
         expected = {
             "advisory": advisory,
             "package": package,
