@@ -966,7 +966,7 @@ def test_pipeline_item_observer_rejection_keeps_worker_ahead_of_close(
     assert pipeline._closed
 
 
-def test_pipeline_open_worker_already_settled_and_close_observer_retries(
+def test_pipeline_settled_open_reports_observer_failure_and_releases_reservation(
     monkeypatch,
 ):
     pipeline = BackendPipeline(MagicMock())
@@ -977,8 +977,16 @@ def test_pipeline_open_worker_already_settled_and_close_observer_retries(
     monkeypatch.setattr(pipeline_module, "deferToThread", lambda *_a, **_k: worker)
     returned = pipeline.open_spider(spider)
     assert returned.called
+    (error,) = _errors(returned)
+    assert isinstance(error, KeyboardInterrupt)
+    assert str(error) == "observer attachment interrupted"
     assert not pipeline._opening
+    assert pipeline._opening_operation is None
 
+
+def test_pipeline_close_retries_rejected_observer_attachment(monkeypatch):
+    monkeypatch.setattr(pipeline_module, "reactor_is_running", lambda: True)
+    spider = SimpleNamespace(name="coverage-repair", crawler=None)
     pipeline = BackendPipeline(MagicMock())
     pipeline._opened = True
     operation = _ErrbackFailureDeferred()
@@ -990,8 +998,10 @@ def test_pipeline_open_worker_already_settled_and_close_observer_retries(
     )
     returned = pipeline.close_spider(spider)
     operation.callback(None)
+    assert not returned.called
     bounded.callback(None)
     assert returned.called
+    assert not _errors(returned)
 
 
 def test_scheduler_open_generic_cleanup_and_close_authority_failure(
