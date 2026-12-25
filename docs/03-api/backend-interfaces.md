@@ -3,7 +3,7 @@
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
 - **Version:** unversioned
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [backend matrix](../07-reference/backend-matrix.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), `scrapy_extension.backends.base`
 
 ## At a glance
@@ -29,6 +29,8 @@
   `BackendConnectionError`, `QueueError`, `StorageError`, and the
   `*OutcomeIndeterminateError` subclasses; configuring a backend for an
   unsupported capability fails at config time with `ConfigurationError`.
+- **Storage clearing:** check [the scope of `clear_storage`](#storage-clearing)
+  before use. Memcached can only flush the entire server, not a prefix.
 - **Maintenance listing:** `list_storage_keys()` is an optional capability
   whose default raises `NotImplementedError`; only a third-party storage
   backend with bounded listing can support snapshot GC.
@@ -83,8 +85,11 @@ Every backend inherits `Backend` and implements all of:
 | `ack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Acknowledge a popped message. Default is a no-op. |
 | `nack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Negatively acknowledge (requeue/re-deliver). Default is a no-op. |
 
-Third-party implementations must provide only the four abstract methods; the
-ack methods above are inherited concrete defaults.
+Every queue plugin implements the four abstract queue methods. **Atomic-pop
+plugins** (`requires_ack=False`) may inherit the acknowledgement defaults.
+**Deferred-ack plugins** (`requires_ack=True`) must also provide concrete,
+synchronous `pop_with_ack`, `ack`, and `nack` methods. Inheriting the
+`QueueBackend` defaults fails [plugin validation](../06-guides/developer-guides/backend-plugins.md#deferred-acknowledgement-migration-fail-closed).
 
 `BackendQueue` rejects request callbacks and errbacks whose serialized names
 begin with `__` during request serialization and pop reconstruction, before any
@@ -147,7 +152,7 @@ MongoDB set-add encoding failures from the BSON layer (including
 | `delete` | `(key: str) -> bool` | `True` if deleted; `False` if absent. |
 | `exists` | `(key: str) -> bool` | `True` if the key exists. |
 | `ttl` | `(key: str) -> int \| None` | Remaining time-to-live (see below). |
-| `clear_storage` | `(prefix: str \| None = None) -> None` | Clear all data, optionally scoped to a prefix. |
+| `clear_storage` | `(prefix: str \| None = None) -> None` | Delete stored keys, optionally by prefix where supported. [Scope varies by backend](#storage-clearing). |
 | `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. No bundled backend currently implements it; only a third-party storage backend that provides bounded listing can support snapshot GC. |
 
 Storage failures raise `StorageError` — never a silent sentinel; see the error
@@ -155,6 +160,19 @@ hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
 mutations that may have committed before a transport or response failure raise
 the corresponding `*OutcomeIndeterminateError`; callers must reconcile by
 stable domain identity rather than blindly retrying.
+
+### Storage clearing
+
+**Never enable a Memcached flush on a shared server.** `clear_storage(prefix)`
+raises `NotImplementedError` for a valid prefix. `clear_storage(None)` is also
+disabled by default. Setting `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True` enables
+that call and flushes **every key on the server**, including other applications'
+keys.
+
+Redis, MongoDB, Elasticsearch, and DynamoDB support prefix clearing. Redis
+limits the operation to its configured storage namespace. Neither Redis nor
+DynamoDB scans provide a snapshot across pages; stop writers first if the
+operation must leave the prefix empty.
 
 ### TTL contract
 

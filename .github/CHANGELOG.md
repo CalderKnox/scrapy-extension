@@ -692,9 +692,13 @@ before allowing a new worker to consume the backlog.
   supports Scrapy's `skip_dupefilter_once` request metadata. The scheduler
   removes the key before queueing, so a retry does not disable filtering for
   subsequent redirects or copies.
-- **Documentation and module hygiene.** Active playbook, runbook, and migration
-  metadata now records the latest review date. The scheduler keeps one module
-  logger binding, and backend priority validation relies directly on exact-type
+- **Backend contract clarifications.** The [API reference](../docs/03-api/backend-interfaces.md)
+  distinguishes mandatory deferred-ack methods from atomic-pop defaults and
+  explains why Memcached cannot clear a prefix. Its opt-in flush affects every
+  key on the server. Neither behavior changed.
+- **Documentation and module hygiene.** Active playbook, runbook, migration guide,
+  and backend interface metadata now records the latest review date. The
+  scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type
   narrowing; both cleanups preserve runtime behavior.
 
 - **Configuration, validation, endpoints, and security defaults.**
