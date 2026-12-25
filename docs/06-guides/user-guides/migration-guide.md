@@ -1294,8 +1294,11 @@ setting warns for the newly selected legacy generation.
 SQS `clear_queue()` now blocks the target physical queue for at least 60 seconds
 after PurgeQueue returns. AWS documents that the asynchronous purge can delete
 messages sent during that interval, so returning earlier was not a safe clear
-boundary. Other SQS queues remain usable. An exception whose request acceptance
-is ambiguous is raised only after the same safety window, and tokens delivered
+boundary. Other SQS queues remain usable. PurgeQueue does not remove messages
+already in flight (not visible); those deliveries may reappear after their
+visibility timeout. Stop or settle in-flight work before clearing, or treat
+post-clear redeliveries as expected. An exception whose request acceptance is
+ambiguous is raised only after the same safety window, and tokens delivered
 before the clear are fenced. Increase caller/shutdown timeouts that previously
 assumed SQS clear returned immediately.
 

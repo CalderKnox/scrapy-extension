@@ -735,9 +735,11 @@ prefer a maintained storage backend when that dependency posture is unacceptable
   seconds after the PurgeQueue RPC. Budget that interval in maintenance and
   shutdown deadlines. Same-queue traffic waits; unrelated SQS queues continue.
   `clear_queue()` is refused on the reactor thread and retires that queue's
-  locally tracked delivery tokens. Interrupted waits roll back the queue
-  lifecycle barrier and its active-operation counts instead of pinning the
-  queue.
+  locally tracked delivery tokens. PurgeQueue does not remove messages already
+  in flight (not visible); those deliveries may reappear after their visibility
+  timeout. Stop or settle in-flight work before clearing, or treat post-clear
+  redeliveries as expected. Interrupted waits roll back the queue lifecycle
+  barrier and its active-operation counts instead of pinning the queue.
 - Elasticsearch queue/set/storage clear uses delete-by-query with a
   no-replay client view. A timed-out, malformed, or partially failed response
   raises the corresponding `*OutcomeIndeterminateError`; reconcile counts or

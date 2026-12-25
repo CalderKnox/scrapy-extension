@@ -461,7 +461,10 @@ before allowing a new worker to consume the backlog.
   window, so same-queue operations wait while clear is active; unrelated queues
   remain available. A possibly accepted purge that returns an error also waits
   out the window before raising, and delivery tokens from the prior queue epoch
-  are retired without another broker call.
+  are retired without another broker call. PurgeQueue does not remove messages
+  already in flight (not visible); those deliveries may reappear after their
+  visibility timeout. Stop or settle in-flight work before clearing, or treat
+  post-clear redeliveries as expected.
 - **Malformed broker payloads are terminally consumed.** When deserialization
   deterministically fails and an ack token exists, `BackendQueue` attempts to
   ack/drop the delivery, increments `scheduler/queue/poison_dropped`, and still

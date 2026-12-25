@@ -181,9 +181,12 @@ of the legacy `pop()` / tokenless settlement slot.
 PurgeQueue RPC because AWS may delete messages sent during that asynchronous
 window. Operations on the same physical queue wait behind the barrier; other
 queues remain live. Even an ambiguous purge failure waits out the window before
-raising `QueueError`, so shutdown and maintenance timeouts must allow for it.
-The call is refused on the reactor thread, and it retires cached delivery
-tokens for that queue so stale receipts are never settled after the purge.
+raising `QueueError`, and it retires cached delivery tokens for that queue so
+stale receipts are never settled after the purge. The call is refused on the
+reactor thread. PurgeQueue does not remove messages already in flight (not
+visible); those deliveries may reappear after their visibility timeout. Stop or
+settle in-flight work before clearing, or treat post-clear redeliveries as
+expected.
 
 ### Queue depth and storage limits
 
