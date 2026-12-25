@@ -247,6 +247,29 @@ def test_fractional_tick_release_matches_the_advertised_deadline(
     assert s._next_release_at() is None
 
 
+@pytest.mark.parametrize("route", ["direct", "prepared", "restored"])
+def test_positive_delay_smaller_than_clock_precision_waits_one_tick(route):
+    now = 1_000_000.0
+    delay = 1e-12
+    assert now + delay == now
+    s, qb, clock = _strategy(clock_value=now)
+    if route == "restored":
+        source, _, _ = _strategy(clock_value=0.0)
+        source.push("q", b"held", delay=delay)
+        s.restore(source.snapshot())
+    elif route == "prepared":
+        assert s._prepare_push("q", delay=delay).commit(b"held") is False
+    else:
+        s.push("q", b"held", delay=delay)
+
+    s.pop("q")
+    qb.push.assert_not_called()
+    assert s._next_release_at() == now + 1.0
+    clock[0] += 1.0
+    s.pop("q")
+    qb.push.assert_called_once_with("q", b"held", 0.0)
+
+
 def test_negative_monotonic_epoch_uses_floor_for_tick_boundary():
     """Monotonic epochs are arbitrary; negative fractional ticks stay valid."""
     s, qb, clock = _strategy(

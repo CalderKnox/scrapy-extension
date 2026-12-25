@@ -73,6 +73,16 @@ _finite_number = normalize_finite_number
 MAX_WHEEL_SIZE: int = 100_000
 
 
+def _ready_time(now: float, delay: float) -> float:
+    """Keep positive delays ahead of the already scanned tick, even after rebasing."""
+    ready_at = now + delay
+    if delay > 0.0 and ready_at == now:
+        ready_at = math.nextafter(now, math.inf)
+    if not math.isfinite(ready_at):
+        raise ValueError(f"ready time must be finite, got {ready_at}")
+    return ready_at
+
+
 class TimeWheelQueueStrategy(_DelayedQueueStrategy):
     """O(1) hashed timing wheel with overflow heap for long delays.
 
@@ -342,9 +352,7 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
             )
             return
         with self._state_lock:
-            ready_at = self._clock_now() + effective
-            if not math.isfinite(ready_at):
-                raise ValueError(f"ready time must be finite, got {ready_at}")
+            ready_at = _ready_time(self._clock_now(), effective)
             if effective <= self._wheel_duration:
                 slot = self._slot_at(ready_at)
                 # Store ready_at in the slot entry so _drain_ready can skip items whose
@@ -401,9 +409,7 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
                 if normalized_delay < 0:
                     raise ValueError(f"delay must be >= 0, got {normalized_delay}")
                 with self._state_lock:
-                    ready_at = self._clock_now() + effective
-                    if not math.isfinite(ready_at):
-                        raise ValueError(f"ready time must be finite, got {ready_at}")
+                    ready_at = _ready_time(self._clock_now(), effective)
                     if effective <= self._wheel_duration:
                         slot = self._slot_at(ready_at)
                         self._append_wheel_entry(
@@ -875,9 +881,7 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
                         raise ValueError("inconsistent delay deadline")
                 else:
                     deadline = remaining
-                ready_at = now + max(0.0, deadline - downtime)
-                if not math.isfinite(ready_at):
-                    raise ValueError("restored ready time is not finite")
+                ready_at = _ready_time(now, max(0.0, deadline - downtime))
                 return ready_at, deadline
 
             serialized_sequences: set[int] = set()
