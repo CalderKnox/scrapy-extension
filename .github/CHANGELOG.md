@@ -1480,11 +1480,10 @@ before allowing a new worker to consume the backlog.
     `_atomic_protocol_request_seen` now reject the protocol outright, matching
     the established "class-level protocol" policy), and repeated resolution
     measures ~5 µs. Cache-safety semantics are pinned by tests.
-  - The core Scrapy TLS identity dependency now requires `pyasn1>=0.6.4,<0.7`,
-    excluding the long-form tag, OBJECT IDENTIFIER, and REAL decoder
-    resource-exhaustion flaws reported against 0.6.3. The locked graph upgrades
-    only pyasn1; the separate historical Scrapy advisory still has no fixed
-    release.
+  - The core Scrapy TLS identity dependency now requires `pyasn1>=0.6.5,<0.7`,
+    excluding CVE-2026-59884/59885/59886 and the later decoder advisories from
+    Scrapy's service-identity TLS path. The locked graph upgrades only pyasn1;
+    the separate historical Scrapy advisory still has no fixed release.
 
 ### Removed
 
