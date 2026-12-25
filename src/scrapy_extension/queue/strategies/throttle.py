@@ -234,9 +234,10 @@ class ThrottleQueueStrategy(QueueStrategy):
             return None, None
         try:
             now = self._clock_value()
-            if (
-                self._last_pop is not None
-                and (now - self._last_pop) < self._min_interval
+            # Compare timestamps so 100.1 opens a 0.1s gate started at 100.0.
+            # Even a sub-resolution interval requires the clock to advance.
+            if self._last_pop is not None and (
+                now <= self._last_pop or now < self._last_pop + self._min_interval
             ):
                 return None, None
             backend = self._connection_manager.get_queue_backend()

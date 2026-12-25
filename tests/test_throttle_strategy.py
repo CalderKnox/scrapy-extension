@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 
 import pytest
@@ -93,6 +94,33 @@ class TestThrottleQueueStrategy:
         now[0] = 106.0  # past 5s
         mock_connection_manager.get_queue_backend().pop.return_value = b"b"
         assert strat.pop("q") == b"b"
+
+    @pytest.mark.parametrize(
+        ("start", "interval", "eligible_at"),
+        [
+            (100.0, 0.1, 100.1),
+            (1_000_000.0, 1e-12, math.nextafter(1_000_000.0, math.inf)),
+        ],
+        ids=["decimal", "shorter-than-clock-resolution"],
+    )
+    def test_rate_gate_reopens_at_the_interval_boundary(
+        self, mock_connection_manager, start, interval, eligible_at
+    ) -> None:
+        now = [start]
+        strategy = ThrottleQueueStrategy(
+            mock_connection_manager, min_interval=interval, clock=_clock(now)
+        )
+        backend = mock_connection_manager.get_queue_backend.return_value
+        backend.pop_with_ack.return_value = (None, "receipt")
+        backend.pop.return_value = b"next"
+
+        assert strategy.pop_with_ack("q") == (None, "receipt")
+        now[0] = math.nextafter(eligible_at, -math.inf)
+        assert strategy.pop("q", timeout=1.0) is None
+        backend.pop.assert_not_called()
+        now[0] = eligible_at
+        assert strategy.pop("q") == b"next"
+        backend.pop.assert_called_once_with("q", 0.0)
 
     def test_empty_pop_does_not_reset_timer(self, mock_connection_manager) -> None:
         """An empty pop (None) must not count as a successful pop for throttling."""
