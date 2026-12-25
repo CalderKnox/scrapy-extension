@@ -721,11 +721,11 @@ before allowing a new worker to consume the backlog.
   and backend interface metadata now records the latest review date. The
   scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type
   narrowing; both cleanups preserve runtime behavior.
-- **Optional-dependency diagnostics follow the release policy.** Lazy imports and
-  direct backend guards now share one install-hint builder. Missing extras show
-  the source-checkout command and the downloaded GitHub Release wheel command,
-  and explicitly state that the project is not published to PyPI. Real import
-  failures continue to propagate unchanged.
+- **Missing Kafka SDK errors now name `kafka-python-ng`.** The Python module
+  and installation extra are still both `kafka`. No dependency change is needed.
+  [Import-time errors](../docs/03-api/package-surface.md#import-mechanics) show
+  commands for a source checkout or a downloaded GitHub Release wheel. RocketMQ
+  checks for its SDK at `connect()` instead. Internal import errors still propagate.
 - **Queue strategy guidance now distinguishes state ownership.** The runbook
   identifies process-local scheduling/buffering state separately from backend-side
   `priority` buckets and `work_stealing` payloads, while retaining their topology

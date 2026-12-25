@@ -3,15 +3,15 @@
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
 - **Version:** unversioned
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [stability tiers](../../.github/STABILITY.md), [backend interfaces](backend-interfaces.md)
 
 ## At a glance
 
-- **Guarantee:** `import scrapy_extension` requires **no** optional backend
-  dependency; the ten backends load lazily and raise `ImportError` with supported
-  source-checkout or downloaded GitHub Release wheel commands when their extra
-  is missing. The full eager and lazy name tables are below.
+- **Guarantee:** core imports, settings and mode enums need **no** optional
+  backend SDK. Install the matching extra before importing a backend class.
+  RocketMQ checks for its SDK later, at `connect()`.
+  See [import mechanics](#import-mechanics) for errors and install commands.
 - **Registry limits:** descriptors store dotted class/settings paths as strings
   and importing the registry loads no backend module; entry-point names must
   match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations
@@ -39,21 +39,26 @@ stability tier.
 
 ## Import mechanics
 
-- `import scrapy_extension` requires **no** optional backend dependency. Core
-  contracts, components, dedup filters and strategies, monitoring, and the
-  exception hierarchy are imported eagerly.
-- The ten backend classes and their settings/mode classes load lazily on first
-  attribute access (PEP 562 module `__getattr__`); `dir(scrapy_extension)`
-  lists them without importing anything.
-- Accessing a lazy name with its optional dependency missing raises
-  `ImportError` with `pip install -e ".[<extra>]"` for a source checkout or
-  `pip install './scrapy_extension-<version>-py3-none-any.whl[<extra>]'` for a
-  downloaded GitHub Release wheel. The project is not published to PyPI. An
-  `ImportError` that is not a genuine missing dependency — a real bug inside the
-  backend module — is re-raised with its original chain instead of being masked
-  as an install hint.
-- `scrapy_extension.__version__` reads the installed distribution metadata
-  (`"0.0.0"` when the package is not installed).
+**Install the extra, not a package guessed from an import name.** For example,
+`KafkaBackend` imports `kafka`, but the `kafka` extra installs `kafka-python-ng`.
+Replace `<extra>` with a name from the lazy exports table and `<version>` with
+the downloaded version. The project is not published to PyPI.
+
+- Source checkout: `pip install -e '.[<extra>]'`
+- Downloaded GitHub Release wheel: `pip install './scrapy_extension-<version>-py3-none-any.whl[<extra>]'`
+
+| Operation | With the SDK missing |
+|---|---|
+| `import scrapy_extension`, `dir(scrapy_extension)` or access to a settings class or enum | Succeeds without importing a backend SDK. |
+| Import a backend class other than `RocketMQBackend` | Raises `ImportError` with the matching install commands. |
+| Import `RocketMQBackend`, then call `connect()` | The import succeeds. The connection raises `BackendConnectionError` naming `rocketmq-python-client`. |
+
+Core contracts, components, dedup filters and strategies, monitoring, and the
+exception hierarchy load eagerly. Backend classes, settings and enums resolve on
+first attribute access through module `__getattr__` (PEP 562). Internal import
+failures propagate with their original chain rather than becoming install hints.
+`scrapy_extension.__version__` reads installed distribution metadata and falls
+back to `"0.0.0"` when the package is not installed.
 
 ## Eager exports
 
@@ -70,7 +75,7 @@ stability tier.
 Component construction contracts (which factory each component provides) are
 tabulated in the [project README](../../README.md).
 
-## Lazy exports (require the matching extra)
+## Lazy exports by extra
 
 Each backend contributes a backend class, a settings class, and a mode enum;
 Kafka and SQS additionally export a topic/queue name-generation enum.
