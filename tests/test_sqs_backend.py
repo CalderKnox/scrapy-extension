@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import threading
 import traceback
@@ -1290,6 +1291,59 @@ class TestSqsPushPop:
 
         assert raised.value is interrupt
         diagnostic.assert_not_called()
+
+    @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+    @pytest.mark.parametrize(
+        ("timeout", "resolved_at", "wait"),
+        [
+            (3.0, 102.25, 1),
+            (1.1, math.nextafter(100.1, -math.inf), 2),
+            (1.1, 100.1, 1),
+            (0.1, math.nextafter(100.1, -math.inf), 1),
+            (0.1, 100.1, 0),
+            (1.0, 102.0, 0),
+            (0.1, 100.0, 1),
+            (1e-16, 100.0, 1),
+            (99.0, 102.25, 20),
+            (0.0, 102.25, 0),
+        ],
+    )
+    def test_receive_charges_owner_verification_before_rounding_the_wait(
+        self, mocker, method, timeout, resolved_at, wait
+    ) -> None:
+        backend, client = _connected(mocker)
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        owner_tags = client.list_queue_tags.side_effect
+
+        def verify(**kwargs):
+            clock.monotonic.return_value = resolved_at
+            return owner_tags(**kwargs)
+
+        client.list_queue_tags.side_effect = verify
+        client.receive_message.return_value = {
+            "Messages": [{"Body": "eA==", "ReceiptHandle": "receipt"}]
+        }
+        result = getattr(backend, method)("jobs", timeout=timeout)
+        client.receive_message.assert_called_once_with(
+            QueueUrl="https://sqs/test",
+            MaxNumberOfMessages=1,
+            WaitTimeSeconds=wait,
+            VisibilityTimeout=300,
+        )
+        if not timeout:
+            clock.monotonic.assert_not_called()
+        if method == "pop":
+            assert result == b"x"
+            backend.ack("jobs")
+        else:
+            body, token = result
+            assert body == b"x"
+            assert token.queue_epoch == 0
+            backend.ack("jobs", token=token)
+        client.delete_message.assert_called_once_with(
+            QueueUrl="https://sqs/test", ReceiptHandle="receipt"
+        )
 
     def test_pop_caps_wait_at_20(self, mocker) -> None:
         b, client = _connected(mocker)

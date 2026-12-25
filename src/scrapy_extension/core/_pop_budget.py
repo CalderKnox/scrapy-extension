@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 
@@ -29,6 +30,17 @@ class _PopBudget:
         if now >= self._started + self.timeout:
             return 0.0
         return self.timeout - (now - self._started)
+
+    def remaining_seconds(self) -> int:
+        """Round a positive remainder up for brokers with whole-second waits."""
+        if self._started is None:
+            return 0
+        now = self._clock()
+        if now <= self._started:
+            return math.ceil(self.timeout)
+        # Subtract from the represented deadline before rounding. For example,
+        # 1.1 - (100.1 - 100.0) is just above one, not a two-second wait.
+        return max(0, math.ceil((self._started + self.timeout) - now))
 
     def acquire(self, lock: threading.Lock) -> bool:
         """Always try once. Never read the clock while handing off a held lock."""

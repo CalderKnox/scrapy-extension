@@ -24,7 +24,6 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-import math
 import re
 import threading
 import time
@@ -40,6 +39,7 @@ from scrapy_extension.backends._optional import (
     _optional_dependency_install_hint,
 )
 from scrapy_extension.backends.physical_naming import _length_prefixed_digest
+from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -1117,7 +1117,8 @@ class SqsBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue.
-            timeout: Seconds to long-poll (capped at 20; 0 = short poll).
+            timeout: Wait budget in seconds. After setup, round the remaining
+                wait up to whole seconds (maximum 20; 0 = short poll).
 
         Returns:
             The message bytes, or None if no message arrived.
@@ -1159,7 +1160,8 @@ class SqsBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue.
-            timeout: Seconds to long-poll (capped at 20; 0 = short poll).
+            timeout: Wait budget in seconds. After setup, round the remaining
+                wait up to whole seconds (maximum 20; 0 = short poll).
 
         Returns:
             ``(body, token)`` where ``token`` is a :class:`_SqsAckToken`, or
@@ -1343,7 +1345,8 @@ class SqsBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue (validated here).
-            timeout: Seconds to long-poll (capped at 20; 0 = short poll).
+            timeout: Wait budget in seconds. After setup, round the remaining
+                wait up to whole seconds (maximum 20; 0 = short poll).
 
         Returns:
             ``(queue_url, body, receipt_handle, queue_epoch, token)``. ``body``
@@ -1355,7 +1358,7 @@ class SqsBackend(Backend, QueueBackend):
             ValueError: If queue_name contains invalid characters.
         """
         _validate_key_name(queue_name, "queue_name")
-        timeout = _normalize_pop_timeout(timeout)
+        budget = _PopBudget(_normalize_pop_timeout(timeout), time.monotonic)
         with self._lease_generation("pop", queue_name=queue_name) as generation:
             if generation is None:  # pragma: no cover - non-token lease is required
                 raise AssertionError("current SQS generation lease returned None")
@@ -1365,9 +1368,7 @@ class SqsBackend(Backend, QueueBackend):
             lifecycle = self._queue_lifecycle_for_generation(generation, url)
             with lifecycle.operation() as epoch:
                 try:
-                    wait = (
-                        min(math.ceil(timeout), _MAX_WAIT_SECONDS) if timeout > 0 else 0
-                    )
+                    wait = min(budget.remaining_seconds(), _MAX_WAIT_SECONDS)
                     resp = generation.client.receive_message(
                         QueueUrl=url,
                         MaxNumberOfMessages=1,
