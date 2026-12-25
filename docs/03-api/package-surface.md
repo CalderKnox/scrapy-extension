@@ -9,9 +9,9 @@
 ## At a glance
 
 - **Guarantee:** `import scrapy_extension` requires **no** optional backend
-  dependency; the ten backends load lazily and raise `ImportError` with the
-  `pip install scrapy-extension[<extra>]` hint when their extra is missing. The
-  full eager and lazy name tables are below.
+  dependency; the ten backends load lazily and raise `ImportError` with supported
+  source-checkout or downloaded GitHub Release wheel commands when their extra
+  is missing. The full eager and lazy name tables are below.
 - **Registry limits:** descriptors store dotted class/settings paths as strings
   and importing the registry loads no backend module; entry-point names must
   match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations
@@ -46,10 +46,12 @@ stability tier.
   attribute access (PEP 562 module `__getattr__`); `dir(scrapy_extension)`
   lists them without importing anything.
 - Accessing a lazy name with its optional dependency missing raises
-  `ImportError` with `pip install scrapy-extension[<extra>]`. An `ImportError`
-  that is not a genuine missing dependency — a real bug inside the backend
-  module — is re-raised with its original chain instead of being masked as an
-  install hint.
+  `ImportError` with `pip install -e ".[<extra>]"` for a source checkout or
+  `pip install './scrapy_extension-<version>-py3-none-any.whl[<extra>]'` for a
+  downloaded GitHub Release wheel. The project is not published to PyPI. An
+  `ImportError` that is not a genuine missing dependency — a real bug inside the
+  backend module — is re-raised with its original chain instead of being masked
+  as an install hint.
 - `scrapy_extension.__version__` reads the installed distribution metadata
   (`"0.0.0"` when the package is not installed).
 

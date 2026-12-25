@@ -305,8 +305,9 @@ Break any of these and the suite (rightly) falls over:
 
 1. **Lazy optional imports.** Registry and `__getattr__` tables store dotted
    paths only; no eagerly-imported core module may import a backend dep.
-   Install hints (`pip install scrapy-extension[redis]`) are emitted only for
-   genuine `ModuleNotFoundError`s of the documented dep
+   Install hints provide the supported source-checkout command or downloaded
+   GitHub Release wheel command, and are emitted only for genuine
+   `ModuleNotFoundError`s of the documented dep
    (`backends/_optional.py::_is_missing_optional_dependency`).
 2. **Error boundaries scrub everything.** Public backend ops are wrapped in
    boundary decorators (`exceptions/_redaction.py`) that rebuild exceptions

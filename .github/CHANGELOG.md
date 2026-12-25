@@ -24,8 +24,10 @@ successfully can still miss the existing backlog if its queue names changed.
 pipeline work as soon as close is queued, and a worker catching up on delayed
 requests waits for each slot's release tick. [Release verification](#changed) now
 also rejects mismatched artifact roots and incomplete policy evidence, while the
-shared digest verifier rejects malformed checksum manifests. The runtime fixes
-require no rewrite of stored requests; the packaging safeguard requires no
+shared digest verifier rejects malformed checksum manifests. Optional-dependency
+errors now point to supported source-checkout or GitHub Release wheel commands
+instead of a package-index install that cannot work for this project. The runtime
+fixes require no rewrite of stored requests; the packaging safeguard requires no
 change to application configuration.
 
 ### Breaking
@@ -713,11 +715,11 @@ before allowing a new worker to consume the backlog.
   and backend interface metadata now records the latest review date. The
   scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type
   narrowing; both cleanups preserve runtime behavior.
-- **Release installation guidance now matches the delivery channel.** The README,
-  playbook, first-crawl tutorial, and backend matrix use source-checkout or GitHub
-  Release artifact paths; this project does not publish to PyPI, so the README no
-  longer describes PyPI publication as a future release step.
-
+- **Optional-dependency diagnostics follow the release policy.** Lazy imports and
+  direct backend guards now share one install-hint builder. Missing extras show
+  the source-checkout command and the downloaded GitHub Release wheel command,
+  and explicitly state that the project is not published to PyPI. Real import
+  failures continue to propagate unchanged.
 - **Queue strategy guidance now distinguishes state ownership.** The runbook
   identifies process-local scheduling/buffering state separately from backend-side
   `priority` buckets and `work_stealing` payloads, while retaining their topology
