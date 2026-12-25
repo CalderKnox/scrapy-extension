@@ -3,7 +3,7 @@
 - **Status:** active
 - **Audience:** operators upgrading an existing deployment
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [CHANGELOG](../../../.github/CHANGELOG.md), [runbook](../../05-runbooks/runbook.md), [configuration reference](../../07-reference/configuration.md)
 
 This guide covers the persisted-state and configuration changes in the current
@@ -1061,8 +1061,13 @@ extension does not renew them. Set the lease above the maximum time from pop to
 Scrapy downloader response. SQS nack makes a message immediately visible;
 RocketMQ nack uses its 10-second minimum delay.
 
-Kafka tokens now include the consumer generation, partition-assignment epoch,
-and a unique delivery attempt. Nacking an assigned record seeks it for retry
+**Return each Kafka token to the `KafkaBackend` instance that issued it.**
+Direct `pop_with_ack()` callers must keep the exact token, not reconstruct it
+from topic, partition and offset. Another instance ignores it even when those
+coordinates match. This change needs no migration of queued requests.
+
+Within an instance, tokens identify the consumer generation, partition-assignment
+epoch and delivery attempt. Nacking an assigned record seeks it for retry
 and permanently retires that attempt; a subsequent delivery of the same offset
 gets a distinct token. Rebalance callbacks and subscription changes fence all
 prior tokens before the new assignment can be settled. An ack commit failure
@@ -1072,9 +1077,7 @@ token can be retried; reconnect/rebalance still retires old tokens. A lazy
 consumer-only graph left by pop-before-connect is detached before `connect()`
 publishes a producer/admin generation; admin/topic metadata calls are
 serialized per generation because `KafkaAdminClient` wraps a non-thread-safe
-client. Code that directly calls
-`pop_with_ack()` must retain and return the exact token, rather than
-reconstructing one from topic/partition/offset. Pop-timeout validation,
+client. Pop-timeout validation,
 including direct poll helpers, now reports the fixed message
 `timeout must be a finite non-negative number` without echoing the rejected
 value or invoking hostile numeric subclass methods.

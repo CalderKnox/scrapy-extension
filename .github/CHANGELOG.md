@@ -20,15 +20,16 @@ successfully can still miss the existing backlog if its queue names changed.
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
-**Latest [fixes and delivery safeguards](#fixed):** shutdown stops accepting new
-pipeline work as soon as close is queued, and a worker catching up on delayed
-requests waits for each slot's release tick. [Release verification](#changed) now
-also rejects mismatched artifact roots and incomplete policy evidence, while the
-shared digest verifier rejects malformed checksum manifests. Optional-dependency
-errors now point to supported source-checkout or GitHub Release wheel commands
-instead of a package-index install that cannot work for this project. The runtime
-fixes require no rewrite of stored requests; the packaging safeguard requires no
-change to application configuration.
+**What changes without a data migration:**
+
+- **[Queue delivery](#fixed):** Kafka ignores another backend's delivery token.
+  Timed work stealing resumes at the first peer the previous scan missed.
+  Neither fix changes stored requests or broker data.
+- **[Worker lifecycle](#fixed):** a queued close stops new pipeline work, and
+  delayed requests wait for their slot's release tick even during catch-up.
+- **[Installation and release](#changed):** optional-dependency errors point to
+  source checkouts and GitHub Release wheels. Verification rejects mismatched
+  artifact roots, incomplete policy evidence and malformed checksum manifests.
 
 ### Breaking
 
@@ -373,9 +374,10 @@ before allowing a new worker to consume the backlog.
   backends' single consumers cannot isolate a scan to one strategy-created
   physical topic; the previous combinations could rebalance, consume from the
   wrong topic, or invalidate ack correlation.
-- **Kafka acknowledgement tokens are assignment- and attempt-scoped.** A
-  rebalance, topic subscription switch, or successful nack fences the prior
-  delivery attempt. A late callback holding the old token can no longer commit
+- **Return Kafka acknowledgement tokens to the issuing backend instance.**
+  Each token also identifies a consumer generation, assignment epoch and
+  delivery attempt. A rebalance, topic subscription switch, or successful nack
+  retires that attempt. A late callback holding the old token can no longer commit
   a same-offset redelivery, and token-based pop no longer populates the legacy
   bare-commit slot.
 - **Kafka `clear_queue()` is explicitly unsupported.** The former asynchronous
@@ -1073,6 +1075,14 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Queue delivery and fairness.**
+  - **Kafka ignores tokens from other backend instances.** Two consumers can
+    issue their first delivery for the same topic, partition and offset. Passing
+    one consumer's token to the other can no longer commit or rewind its record.
+  - **Short work-stealing timeouts no longer starve later peers.** When a timed
+    `pop` or `pop_with_ack` runs out of time mid-scan, the next scan starts at
+    the first unprobed peer. With `timeout=0`, both methods skip a contended
+    peer scan instead of waiting for the steal lock.
 - **Pipeline shutdown and delayed dispatch.**
   - `BackendPipeline` rejects new items and another open while shutdown waits
     for an async open to finish. Previously, new work could slip in between
@@ -1099,9 +1109,6 @@ before allowing a new worker to consume the backlog.
     (`pop`/`pop_with_ack` with `timeout=0`) returns no item immediately when
     another thread holds the rate gate, instead of blocking behind that
     caller's long backend pop.
-  - **Work-stealing non-blocking pops stay non-blocking.** `pop` and
-    `pop_with_ack` with `timeout=0` skip a contended peer scan instead of
-    waiting behind another worker's steal lock.
   - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.

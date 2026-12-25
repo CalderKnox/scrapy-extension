@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Severity or scope:** production deployments of any bundled backend
 - **Related:** [playbook](../04-playbooks/playbook.md), [migration guide](../06-guides/user-guides/migration-guide.md), [configuration reference](../07-reference/configuration.md)
 
@@ -781,11 +781,16 @@ deadline stays observable. An accept-then-process-control interruption before
 local removal is outcome-ambiguous and may replay the current entry, so
 downstream handling must be idempotent.
 
-`work_stealing` scans peer queues from its round-robin cursor and advances the
-cursor on every successful steal, including the non-blocking rescan after a
-blocking wait, so a peer that appears during the wait does not permanently
-preempt rotation. A zero-timeout pop is fully non-blocking: if another thread
-holds the steal lock, it skips the peer scan instead of waiting behind it.
+**A timed `work_stealing` pop can return empty while a peer has work.** Check
+whether the caller's timeout is shorter than `steal_timeout`. For example, if
+an empty peer uses all 20 ms of a 20 ms budget, the next peer scan starts at
+the first unprobed peer. There is no need to lengthen the timeout just to
+reach later peers.
+
+Both `pop` and `pop_with_ack` check the local queue first. A successful steal
+advances the round-robin cursor past that peer, including on the non-blocking
+rescan after a blocking wait. With `timeout=0`, a worker skips a contended
+peer scan rather than waiting for the steal lock.
 
 The `DelayQueueStrategy` `queue/delay_depth` gauge is refreshed on push, drain,
 and snapshot restore, and cleared when explicit clear or close discards held
@@ -793,8 +798,11 @@ items. A failing monitor hook is isolated from queue state and never turns a
 completed transition into a failed push, restore, drain, or close.
 
 All five bundled deferred-ack backends use per-message tokens and support
-`CONCURRENT_REQUESTS > 1`. The unsafe-concurrency gate remains for third-party
-plugins that explicitly declare `supports_concurrent_ack=False`.
+`CONCURRENT_REQUESTS > 1`. For direct Kafka calls, pass the original token
+back to the same `KafkaBackend` instance. A different instance ignores the
+ack or nack even if it is processing the same topic, partition and offset.
+The unsafe-concurrency gate remains for third-party plugins that explicitly
+declare `supports_concurrent_ack=False`.
 
 ## Multi-backend coexistence
 

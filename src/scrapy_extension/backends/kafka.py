@@ -356,6 +356,7 @@ class _KafkaAckToken:
             consumer_generation: Consumer lifecycle generation that delivered it.
             assignment_epoch: Subscription/rebalance epoch that delivered it.
             delivery_attempt: Unique attempt within this backend instance.
+            issuer: Identity of the backend that owns this delivery.
         """
         self.partition = partition
         self.offset = offset
