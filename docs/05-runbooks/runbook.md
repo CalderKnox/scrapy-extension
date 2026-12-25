@@ -784,7 +784,8 @@ downstream handling must be idempotent.
 `work_stealing` scans peer queues from its round-robin cursor and advances the
 cursor on every successful steal, including the non-blocking rescan after a
 blocking wait, so a peer that appears during the wait does not permanently
-preempt rotation.
+preempt rotation. A zero-timeout pop is fully non-blocking: if another thread
+holds the steal lock, it skips the peer scan instead of waiting behind it.
 
 The `DelayQueueStrategy` `queue/delay_depth` gauge is refreshed on push, drain,
 and snapshot restore, and cleared when explicit clear or close discards held

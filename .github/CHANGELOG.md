@@ -1095,6 +1095,9 @@ before allowing a new worker to consume the backlog.
     (`pop`/`pop_with_ack` with `timeout=0`) returns no item immediately when
     another thread holds the rate gate, instead of blocking behind that
     caller's long backend pop.
+  - **Work-stealing non-blocking pops stay non-blocking.** `pop` and
+    `pop_with_ack` with `timeout=0` skip a contended peer scan instead of
+    waiting behind another worker's steal lock.
   - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.
