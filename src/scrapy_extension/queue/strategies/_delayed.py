@@ -73,5 +73,12 @@ class _DelayedQueueStrategy(QueueStrategy):
             if data is not None or token is not None:
                 return data, token
             after = self._clock_now()
-            if after >= deadline or after <= before:
+            if after <= before:
+                return None, None
+            if after >= deadline:
+                # An empty live queue says nothing about items still held locally.
+                # A release within the budget gets one last probe, never a new wait.
+                if release_at is not None and release_at <= deadline:
+                    self._drain_ready(queue_name)
+                    return poll(queue_name, 0.0)
                 return None, None

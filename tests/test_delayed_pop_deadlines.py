@@ -41,6 +41,77 @@ def test_initial_drain_spends_the_caller_budget(
     poll.assert_called_once_with("q", remaining)
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("timeout", "oversleep", "second_wait"),
+    [(3.0, 0.0, 2.0), (1.0, 0.0, 0.0), (1.25, 0.5, 0.0)],
+    ids=["within-budget", "at-deadline", "late-wakeup"],
+)
+def test_local_release_is_polled_with_only_the_remaining_budget(
+    strategy_cls, method, timeout, oversleep, second_wait
+) -> None:
+    now = 0.0
+    manager = MagicMock()
+    backend = manager.get_queue_backend()
+    strategy = strategy_cls(manager, clock=lambda: now)
+    strategy.push("q", b"held", delay=1.0)
+    waits = []
+
+    def poll(queue: str, wait: float):
+        nonlocal now
+        waits.append(wait)
+        if backend.push.called:
+            return b"held" if method == "pop" else (b"held", "receipt")
+        now += wait + oversleep
+        return None if method == "pop" else (None, None)
+
+    getattr(backend, method).side_effect = poll
+    result = getattr(strategy, method)("q", timeout=timeout)
+
+    assert result == (b"held" if method == "pop" else (b"held", "receipt"))
+    assert waits == [1.0, second_wait]
+    backend.push.assert_called_once_with("q", b"held", 0.0)
+
+
+@pytest.mark.parametrize("delay", [None, 2.0])
+def test_expired_poll_does_not_probe_again_without_a_due_release(
+    strategy_cls, delay
+) -> None:
+    now = 0.0
+    manager = MagicMock()
+    backend = manager.get_queue_backend()
+    strategy = strategy_cls(manager, clock=lambda: now)
+    if delay is not None:
+        strategy.push("q", b"future", delay=delay)
+
+    def poll(queue: str, wait: float) -> None:
+        nonlocal now
+        now += wait
+
+    backend.pop.side_effect = poll
+    assert strategy.pop("q", timeout=1.0) is None
+    backend.pop.assert_called_once_with("q", 1.0)
+    backend.push.assert_not_called()
+
+
+def test_token_only_delivery_at_deadline_ends_the_poll(strategy_cls) -> None:
+    now = 0.0
+    manager = MagicMock()
+    backend = manager.get_queue_backend()
+    strategy = strategy_cls(manager, clock=lambda: now)
+    strategy.push("q", b"held", delay=1.0)
+
+    def poll(queue: str, wait: float):
+        nonlocal now
+        now += wait
+        return None, "receipt"
+
+    backend.pop_with_ack.side_effect = poll
+    assert strategy.pop_with_ack("q", timeout=1.0) == (None, "receipt")
+    backend.pop_with_ack.assert_called_once_with("q", 1.0)
+    backend.push.assert_not_called()
+
+
 def test_deadline_overflow_is_rejected_before_backend_io(strategy_cls) -> None:
     manager = MagicMock()
     strategy = strategy_cls(manager, clock=lambda: sys.float_info.max)
