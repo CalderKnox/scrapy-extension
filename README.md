@@ -65,14 +65,14 @@ cd scrapy-extension
 pip install -e ".[redis]"
 ```
 
-### PyPI (after the first public release)
+### GitHub Release artifacts
 
-After the first release, use `pip install scrapy-extension` for the core package
-or `pip install "scrapy-extension[redis]"` for a backend. Replace `redis` with
-`mongodb`, `kafka`, `rabbitmq`, `elasticsearch`, `rocketmq`, `pulsar`, `sqs`,
-`memcached`, `dynamodb` or `all`. The same extras work in a source checkout.
-The core package loads backend dependencies only when you access a backend class
-(PEP 562).
+After a release, download the wheel or source archive from the matching
+[GitHub Release](https://github.com/azwpayne/scrapy-extension/releases). This
+project does not publish to PyPI; install the downloaded artifact with
+`pip install` and select the backend extra you need where supported. The same
+extras work in a source checkout. The core package loads backend dependencies
+only when you access a backend class (PEP 562).
 
 ### Distribution artifact contents
 
