@@ -98,9 +98,8 @@ except PackageNotFoundError:
 
 
 # Optional imports: (module_path, attribute_name)
-# These are lazily loaded via __getattr__ so that backend-specific dependencies
-# (e.g. redis, pymongo, kafka-python, pika, elasticsearch, rocketmq) are only
-# required when the corresponding class is actually used.
+# Resolve names through __getattr__ so importing the core package does not
+# require an optional backend SDK.
 _OPTIONAL_IMPORTS: dict[str, tuple[str, str]] = {
     # Backend classes
     "DynamoDBBackend": ("scrapy_extension.backends.dynamodb", "DynamoDBBackend"),

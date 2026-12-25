@@ -3,9 +3,12 @@ from __future__ import annotations
 import builtins
 import importlib
 import sys
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 _MODULE_GUARDS = [
     ("scrapy_extension.backends.redis", "redis", "redis"),
@@ -18,6 +21,17 @@ _MODULE_GUARDS = [
     ("scrapy_extension.backends.sqs", "boto3", "sqs"),
     ("scrapy_extension.backends.dynamodb", "boto3", "dynamodb"),
 ]
+
+
+@pytest.fixture(scope="module")
+def sdk_distributions() -> dict[str, set[str]]:
+    """Import names, install extras and SDK distribution names can all differ."""
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as stream:
+        extras = tomllib.load(stream)["project"]["optional-dependencies"]
+    return {
+        extra: {Requirement(spec).name for spec in requirements}
+        for extra, requirements in extras.items()
+    }
 
 
 def _with_blocked_import(
@@ -44,6 +58,7 @@ def _with_blocked_import(
 @pytest.mark.parametrize(("module_path", "dependency", "extra"), _MODULE_GUARDS)
 def test_module_guard_hints_only_when_dependency_is_missing(
     monkeypatch: pytest.MonkeyPatch,
+    sdk_distributions: dict[str, set[str]],
     module_path: str,
     dependency: str,
     extra: str,
@@ -59,6 +74,7 @@ def test_module_guard_hints_only_when_dependency_is_missing(
             importlib.import_module(module_path)
         assert exc_info.value.__cause__ is missing
         message = str(exc_info.value)
+        assert any(f"'{name}'" in message for name in sdk_distributions[extra]), message
         assert f"pip install -e '.[{extra}]'" in message
         assert (
             f"pip install './scrapy_extension-<version>-py3-none-any.whl[{extra}]'"
@@ -92,6 +108,7 @@ def test_module_guard_preserves_dependency_internal_import_error(
 
 def test_rocketmq_connect_wraps_a_genuinely_missing_dependency(
     monkeypatch: pytest.MonkeyPatch,
+    sdk_distributions: dict[str, set[str]],
 ) -> None:
     from scrapy_extension.backends.rocketmq import RocketMQBackend
     from scrapy_extension.exceptions import BackendConnectionError
@@ -102,7 +119,10 @@ def test_rocketmq_connect_wraps_a_genuinely_missing_dependency(
 
     with pytest.raises(BackendConnectionError) as exc_info:
         RocketMQBackend(RocketMQSettings()).connect()
-    assert "not installed" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert any(
+        f"{name} not installed" in message for name in sdk_distributions["rocketmq"]
+    ), message
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
 

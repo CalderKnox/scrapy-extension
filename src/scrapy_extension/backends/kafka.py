@@ -49,7 +49,7 @@ except ImportError as e:
     if not _is_missing_optional_dependency(e, "kafka"):
         raise
     raise ImportError(
-        "Kafka backend requires 'kafka-python'. "
+        "Kafka backend requires 'kafka-python-ng'. "
         f"{_optional_dependency_install_hint('kafka')}"
     ) from e
 
