@@ -693,8 +693,8 @@ before allowing a new worker to consume the backlog.
 
 - **Documentation and module hygiene.** Active playbook, runbook, and migration
   metadata now records the latest review date. The scheduler keeps one module
-  logger binding, removing redundant initialization without changing runtime
-  behavior.
+  logger binding, and backend priority validation relies directly on exact-type
+  narrowing; both cleanups preserve runtime behavior.
 
 - **Configuration, validation, endpoints, and security defaults.**
   - Configuration and component settings share one canonical scalar grammar and
