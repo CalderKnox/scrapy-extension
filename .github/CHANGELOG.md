@@ -1101,6 +1101,10 @@ before allowing a new worker to consume the backlog.
   - **Ring-buffer `drop_oldest` rollback uses the observed length.** An
     asynchronous exception landing after `append()` but before a flag
     assignment can no longer leave `capacity + 1` items after rollback.
+  - **Provenance digest verification rejects malformed manifests.** The shared
+    verifier now requires canonical 64-character SHA-256 values, rejects duplicate
+    or path-bearing artifact names, and fails closed instead of silently replacing
+    or escaping checksum entries.
   - **Mode-scoped topology inputs are rejected before I/O.** Kafka, MongoDB,
     RabbitMQ, and Elasticsearch settings and connection snapshots reject
     topology and HA fields owned by another deployment mode with static redacted
