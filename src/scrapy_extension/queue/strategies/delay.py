@@ -20,16 +20,15 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from scrapy_extension.monitor import Monitor, NullMonitor
+from scrapy_extension.queue.strategies._delayed import _DelayedQueueStrategy
 from scrapy_extension.queue.strategies.base import (
-    QueueStrategy,
     QueueStrategyRestoreError,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_finite_number,
-    normalize_queue_timeout,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,7 +54,7 @@ if TYPE_CHECKING:
 _require_finite = normalize_finite_number
 
 
-class DelayQueueStrategy(QueueStrategy):
+class DelayQueueStrategy(_DelayedQueueStrategy):
     """Holds items for a per-item delay, then enqueues them to the live queue.
 
     Single-process holding (v1): a ``heapq`` of ``(ready_at, seq, item, priority)``.
@@ -150,13 +149,8 @@ class DelayQueueStrategy(QueueStrategy):
         self._max_held = max_held
         self._monitor: Monitor = monitor if monitor is not None else NullMonitor()
 
-    def bind(self, queue_name: str) -> None:
-        """Bind this in-process heap to one logical queue."""
-        try:
-            self._bind_single_queue(queue_name)
-        except BaseException:
-            queue_name = ""
-            raise
+    def _clock_now(self) -> float:
+        return _require_finite(self._clock(), "clock value")
 
     def set_monitor(self, monitor: Monitor) -> None:
         """Inject a monitor after construction (R21-B wiring).
@@ -223,7 +217,7 @@ class DelayQueueStrategy(QueueStrategy):
                 )
             return
         with self._state_lock:
-            now = _require_finite(self._clock(), "clock value")
+            now = self._clock_now()
             ready_at = _require_finite(now + effective, "ready_at")
             # R14-F: stash priority in the heap tuple so _drain_ready re-passes it
             # to the live queue (preserves caller priority across the delay hop).
@@ -283,7 +277,7 @@ class DelayQueueStrategy(QueueStrategy):
                 if normalized_delay < 0:
                     raise ValueError(f"delay must be >= 0, got {normalized_delay}")
                 with self._state_lock:
-                    now = _require_finite(self._clock(), "clock value")
+                    now = self._clock_now()
                     ready_at = _require_finite(now + effective, "ready_at")
                     heapq.heappush(
                         self._holding,
@@ -337,86 +331,10 @@ class DelayQueueStrategy(QueueStrategy):
             # recorded. This warning is observability only, never a refusal signal.
             pass
 
-    def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
-        """Drain due held items, then pop the live queue.
-
-        Args:
-            queue_name: The queue name.
-            timeout: Seconds to block (0 = non-blocking).
-
-        Returns:
-            The next ready item, or None if empty.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self.bind(queue_name)
-        return cast(
-            bytes | None,
-            self._pop_until_deadline(
-                queue_name,
-                timeout,
-                lambda wait: self._connection_manager.get_queue_backend().pop(
-                    queue_name, wait
-                ),
-            ),
-        )
-
-    def pop_with_ack(
-        self, queue_name: str, timeout: float = 0.0
-    ) -> tuple[bytes | None, Any | None]:
-        """Drain due held items, then pop the live queue (threads ack token, #28).
-
-        Same drain-then-pop flow as :meth:`pop`, but delegates the live pop to
-        :meth:`QueueStrategy._pop_backend_with_ack` so MQ backends keep their
-        deferred-ack token instead of silently falling back to atomic ``pop()``
-        (pre-fix the inherited base default dropped the token). Held items are
-        re-pushed (not popped), so no token is involved in the drain.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self.bind(queue_name)
-        return cast(
-            tuple[bytes | None, Any | None],
-            self._pop_until_deadline(
-                queue_name,
-                timeout,
-                lambda wait: self._pop_backend_with_ack(queue_name, wait),
-                has_item=lambda result: result[0] is not None or result[1] is not None,
-                empty=(None, None),
-            ),
-        )
-
-    def _next_ready_at(self) -> float | None:
+    def _next_release_at(self) -> float | None:
         """Return the next held deadline while keeping heap access synchronized."""
         with self._state_lock:
             return self._holding[0][0] if self._holding else None
-
-    def _pop_until_deadline(
-        self,
-        queue_name: str,
-        timeout: float,
-        backend_pop: Callable[[float], Any],
-        *,
-        has_item: Callable[[Any], bool] | None = None,
-        empty: Any = None,
-    ) -> Any:
-        """Drain at local deadlines without exceeding one caller timeout budget."""
-        is_item = has_item if has_item is not None else lambda item: item is not None
-        deadline: float | None = None
-        while True:
-            self._drain_ready(queue_name)
-            before = _require_finite(self._clock(), "clock value")
-            if deadline is None:
-                deadline = _require_finite(before + timeout, "deadline")
-            remaining = max(0.0, deadline - before)
-            next_ready = self._next_ready_at()
-            wait = remaining
-            if next_ready is not None:
-                wait = min(wait, max(0.0, next_ready - before))
-            result = backend_pop(wait)
-            if is_item(result):
-                return result
-            after = _require_finite(self._clock(), "clock value")
-            if timeout == 0.0 or after >= deadline or after <= before:
-                return empty
 
     def _drain_ready(self, queue_name: str) -> None:
         """Move all due held items into the live queue.
@@ -433,7 +351,7 @@ class DelayQueueStrategy(QueueStrategy):
         """
         qb = self._connection_manager.get_queue_backend()
         with self._state_lock:
-            now = _require_finite(self._clock(), "clock value")
+            now = self._clock_now()
             while self._holding and self._holding[0][0] <= now:
                 _, _, item, priority = self._holding[0]
                 qb.push(queue_name, item, priority)
@@ -522,7 +440,7 @@ class DelayQueueStrategy(QueueStrategy):
         with self._state_lock:
             if not self._holding:
                 return None
-            snapshot_now = _require_finite(self._clock(), "clock value")
+            snapshot_now = self._clock_now()
             snapshot_wall_time = _require_finite(self._wall_clock(), "wall clock value")
             held_entries = list(self._holding)
         # Sort on (ready_at, seq), whose seq tie-breaker is unique, and encode
@@ -573,7 +491,7 @@ class DelayQueueStrategy(QueueStrategy):
             ):
                 raise ValueError("invalid delay snapshot")
             version = data["version"]
-            now = _require_finite(self._clock(), "clock value")
+            now = self._clock_now()
             downtime = 0.0
             if version == 2:
                 snapshot_wall_time = _require_finite(

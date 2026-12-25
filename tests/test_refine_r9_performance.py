@@ -889,7 +889,7 @@ def test_queue_release_lookups_do_not_scan_held_items() -> None:
             return super().__getitem__(index)
 
     delay._holding = _IndexCountingList(delay._holding)
-    assert delay._next_ready_at() == 5.0
+    assert delay._next_release_at() == 5.0
     assert len(indexed) <= 1
 
     inspected_by_size: dict[int, int] = {}

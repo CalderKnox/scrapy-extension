@@ -45,15 +45,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from scrapy_extension.queue.strategies._delayed import _DelayedQueueStrategy
 from scrapy_extension.queue.strategies.base import (
-    QueueStrategy,
     QueueStrategyRestoreError,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_finite_number,
-    normalize_queue_timeout,
 )
 
 if TYPE_CHECKING:
@@ -74,7 +73,7 @@ _finite_number = normalize_finite_number
 MAX_WHEEL_SIZE: int = 100_000
 
 
-class TimeWheelQueueStrategy(QueueStrategy):
+class TimeWheelQueueStrategy(_DelayedQueueStrategy):
     """O(1) hashed timing wheel with overflow heap for long delays.
 
     Attributes:
@@ -185,14 +184,6 @@ class TimeWheelQueueStrategy(QueueStrategy):
         except BaseException:
             clock = None  # type: ignore[assignment]
             wall_clock = None  # type: ignore[assignment]
-            raise
-
-    def bind(self, queue_name: str) -> None:
-        """Bind this in-process wheel to one logical queue."""
-        try:
-            self._bind_single_queue(queue_name)
-        except BaseException:
-            queue_name = ""
             raise
 
     def _clock_now(self) -> float:
@@ -430,51 +421,6 @@ class TimeWheelQueueStrategy(QueueStrategy):
 
     # ------------------------------------------------------------------ pop
 
-    def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
-        """Drain due wheel + overflow items, then pop the live queue.
-
-        Args:
-            queue_name: The queue name.
-            timeout: Seconds to block (0 = non-blocking).
-
-        Returns:
-            The next ready item, or None if empty.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self.bind(queue_name)
-        return cast(
-            bytes | None,
-            self._pop_until_deadline(
-                queue_name,
-                timeout,
-                lambda wait: self._connection_manager.get_queue_backend().pop(
-                    queue_name, wait
-                ),
-            ),
-        )
-
-    def pop_with_ack(
-        self, queue_name: str, timeout: float = 0.0
-    ) -> tuple[bytes | None, object | None]:
-        """Drain due items, then pop while preserving the backend ack token.
-
-        Time-wheel holding happens before items enter the live backend queue. Once
-        an item is due, the final pop has the same deferred-ack requirements as a
-        passthrough pop, so MQ tokens must be carried to the scheduler.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self.bind(queue_name)
-        return cast(
-            tuple[bytes | None, object | None],
-            self._pop_until_deadline(
-                queue_name,
-                timeout,
-                lambda wait: self._pop_backend_with_ack(queue_name, wait),
-                has_item=lambda result: result[0] is not None or result[1] is not None,
-                empty=(None, None),
-            ),
-        )
-
     def _wheel_release_at(self, ready_at: float) -> float:
         return math.ceil(ready_at * self._ticks_per_second) / self._ticks_per_second
 
@@ -499,35 +445,6 @@ class TimeWheelQueueStrategy(QueueStrategy):
                 if next_release is None or overflow_release < next_release:
                     next_release = overflow_release
             return next_release
-
-    def _pop_until_deadline(
-        self,
-        queue_name: str,
-        timeout: float,
-        backend_pop: Callable[[float], Any],
-        *,
-        has_item: Callable[[Any], bool] | None = None,
-        empty: Any = None,
-    ) -> Any:
-        """Drain at local release deadlines without exceeding the caller budget."""
-        is_item = has_item if has_item is not None else lambda item: item is not None
-        deadline: float | None = None
-        while True:
-            self._drain_ready(queue_name)
-            before = self._clock_now()
-            if deadline is None:
-                deadline = before + timeout
-            remaining = max(0.0, deadline - before)
-            next_release = self._next_release_at()
-            wait = remaining
-            if next_release is not None:
-                wait = min(wait, max(0.0, next_release - before))
-            result = backend_pop(wait)
-            if is_item(result):
-                return result
-            after = self._clock_now()
-            if timeout == 0.0 or after >= deadline or after <= before:
-                return empty
 
     def _drain_ready(self, queue_name: str) -> None:
         """Move every releasable wheel/overflow entry in stable deadline order.
