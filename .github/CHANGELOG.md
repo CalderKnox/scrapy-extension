@@ -691,6 +691,10 @@ before allowing a new worker to consume the backlog.
 
 ### Changed
 
+- **Retries can skip duplicate filtering just once.** `BackendScheduler` now
+  supports Scrapy's `skip_dupefilter_once` request metadata. The scheduler
+  removes the key before queueing, so a retry does not disable filtering for
+  subsequent redirects or copies.
 - **Documentation and module hygiene.** Active playbook, runbook, and migration
   metadata now records the latest review date. The scheduler keeps one module
   logger binding, and backend priority validation relies directly on exact-type

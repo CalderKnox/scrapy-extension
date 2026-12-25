@@ -1,4 +1,4 @@
-"""Scrapy 2.17 scheduler/dupefilter lifecycle contracts."""
+"""Scrapy scheduler and dupefilter contracts."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+from scrapy import Request
 from scrapy.dupefilters import RFPDupeFilter
 from twisted.internet.defer import Deferred
 
@@ -15,6 +17,53 @@ from scrapy_extension.schedule.scheduler import BackendScheduler
 
 def _spider() -> SimpleNamespace:
     return SimpleNamespace(name="contract", crawler=None)
+
+
+def test_retry_bypasses_duplicate_filter_only_on_first_enqueue() -> None:
+    dupefilter = MagicMock()
+    dupefilter.request_seen.return_value = True
+    scheduler = BackendScheduler(MagicMock(), dupefilter=dupefilter)
+    queue = MagicMock()
+    scheduler._queue = queue
+    retry = Request("https://example.org/", meta={"skip_dupefilter_once": True})
+
+    assert scheduler.enqueue_request(retry) is True
+    dupefilter.request_seen.assert_not_called()
+    assert "skip_dupefilter_once" not in retry.meta
+    assert not retry.dont_filter
+
+    followup = retry.copy()
+    assert scheduler.enqueue_request(followup) is False
+    dupefilter.request_seen.assert_called_once_with(followup)
+    queue.push.assert_called_once_with(retry, priority=retry.priority)
+    assert BackendScheduler.supports_skip_dupefilter_once is True
+
+
+@pytest.mark.parametrize(
+    ("skip_once", "dont_filter", "has_filter", "accepted"),
+    [
+        pytest.param(False, False, True, False, id="false-flag-still-filters"),
+        pytest.param(True, True, True, True, id="dont-filter-already-set"),
+        pytest.param(True, False, False, True, id="no-dupefilter-configured"),
+    ],
+)
+def test_scheduler_always_consumes_skip_key(
+    skip_once: bool, dont_filter: bool, has_filter: bool, accepted: bool
+) -> None:
+    dupefilter = MagicMock() if has_filter else None
+    if dupefilter is not None:
+        dupefilter.request_seen.return_value = True
+    scheduler = BackendScheduler(MagicMock(), dupefilter=dupefilter)
+    scheduler._queue = MagicMock()
+    request = Request(
+        "https://example.org/",
+        dont_filter=dont_filter,
+        meta={"skip_dupefilter_once": skip_once, "retry_times": 1},
+    )
+
+    assert scheduler.enqueue_request(request) is accepted
+    assert request.meta == {"retry_times": 1}
+    assert request.dont_filter is dont_filter
 
 
 def test_scheduler_opens_standard_rfp_dupefilter_without_spider_argument(

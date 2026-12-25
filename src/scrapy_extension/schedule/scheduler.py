@@ -727,6 +727,8 @@ class BackendScheduler:
         stats: Optional stats collector for metrics.
     """
 
+    supports_skip_dupefilter_once = True
+
     def __init__(
         self,
         connection_manager: ConnectionManager,
@@ -3380,7 +3382,8 @@ class BackendScheduler:
         """Enqueue a request.
 
         Applies duplicate filtering through the configured ``DUPEFILTER_CLASS``
-        unless ``request.dont_filter`` is set.
+        unless ``request.dont_filter`` is set or ``skip_dupefilter_once``
+        bypasses filtering for this enqueue only.
 
         **Dedup-outage envelope (round-2, C6 fix).** The
         ``dupefilter.request_seen`` call is INSIDE the try-block. A
@@ -3410,6 +3413,8 @@ class BackendScheduler:
         # meta until the replacement push, durable duplicate handoff, or ordinary
         # tokenless duplicate drop commits.
         self._restore_original_errback(request)
+        # Consume even when filtering is disabled: the flag must not reach the wire.
+        skip_once = request.meta.pop("skip_dupefilter_once", False)
         priority = request.priority
         phase = "dedup"
         dedup_reserved = False
@@ -3431,7 +3436,11 @@ class BackendScheduler:
             # `phase` distinguishes WHICH call raised so the stat + retry are
             # attributed correctly (review follow-up: the prior branch couldn't
             # tell a dedup raise from a push raise → wrong stat + redundant retry).
-            if self.dupefilter is not None and not request.dont_filter:
+            if (
+                self.dupefilter is not None
+                and not request.dont_filter
+                and not skip_once
+            ):
                 atomic_methods = _atomic_dupefilter_methods(self.dupefilter)
                 if atomic_methods is not None:
                     (

@@ -741,6 +741,11 @@ when logical-name, priority, or date mappings drift. MongoDB set adds now also w
 (including `DocumentTooLarge`) as `BackendConnectionError`, so the dupefilter
 takes its normal degradation path instead of crashing.
 
+For a single retry, set `request.meta["skip_dupefilter_once"] = True` rather
+than `dont_filter=True`. `BackendScheduler` consumes the key before enqueueing,
+so later redirects and copies go through normal duplicate filtering unless
+`dont_filter` is set independently.
+
 Retry, redirect, and user-errback replacement requests retain the source
 delivery until the replacement queue commit. An errback iterable is one commit
 group: every returned request must be accepted before the source is acked. The
