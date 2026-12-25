@@ -824,6 +824,41 @@ def test_peer_count_is_bounded():
         WorkStealingQueueStrategy(cm, worker_id="owner", peer_ids=peers)
 
 
+@pytest.mark.parametrize("method_name", ["pop", "pop_with_ack"])
+def test_timed_steal_budget_rotates_to_unprobed_peer(mocker, method_name) -> None:
+    """A peer that consumed the budget cannot starve the next peer forever."""
+    s, qb = _strategy(worker_id="w1", peer_ids=("w2", "w3"), steal_timeout=0.05)
+    now = [0.0]
+    method = getattr(qb, method_name)
+    empty = (None, None) if method_name == "pop_with_ack" else None
+    delivered = (b"from-w3", "token") if method_name == "pop_with_ack" else b"from-w3"
+
+    def probe(queue_name, timeout):
+        if queue_name == s._worker_queue("q", "w3"):
+            return delivered
+        now[0] += timeout
+        return empty
+
+    method.side_effect = probe
+    mocker.patch.object(
+        work_stealing_module.time, "monotonic", side_effect=lambda: now[0]
+    )
+
+    pop = getattr(s, method_name)
+    assert pop("q", timeout=0.02) == empty
+    assert method.call_args_list == [
+        mocker.call(s._own_queue("q"), 0.0),
+        mocker.call(s._worker_queue("q", "w2"), 0.02),
+    ]
+
+    method.reset_mock()
+    assert pop("q", timeout=0.02) == delivered
+    assert method.call_args_list == [
+        mocker.call(s._own_queue("q"), 0.0),
+        mocker.call(s._worker_queue("q", "w3"), 0.02),
+    ]
+
+
 def test_timed_pop_stops_scanning_peers_when_budget_expires(mocker) -> None:
     s, qb = _strategy(worker_id="w1", peer_ids=("w2", "w3"), steal_timeout=0.05)
     now = [0.0]

@@ -15,7 +15,8 @@ v2 may use a StorageBackend heartbeat registry for dynamic peer discovery.
 2. Round-robin steal across ``peer_ids``. Each probe is capped by
    ``steal_timeout`` and the caller's remaining total timeout; ``timeout=0``
    keeps every probe non-blocking. Hit → return + advance ``_steal_idx`` past
-   the stolen peer.
+   the stolen peer. If the deadline cuts a scan short, the next scan starts
+   at the first unprobed peer.
 3. If all empty and budget remains: one blocking pop on the own queue using
    only that remaining budget.
 
@@ -365,6 +366,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                     peer = self._peer_ids[idx]
                     remaining = self._remaining_timeout(deadline)
                     if deadline is not None and remaining <= 0:
+                        # Resume here so short timeouts cannot starve later peers.
+                        self._steal_idx = idx
                         break
                     peer_timeout = min(self._steal_timeout, remaining)
                     item = qb.pop(self._worker_queue(queue_name, peer), peer_timeout)
@@ -430,6 +433,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
                     peer = self._peer_ids[idx]
                     remaining = self._remaining_timeout(deadline)
                     if deadline is not None and remaining <= 0:
+                        # Resume here so short timeouts cannot starve later peers.
+                        self._steal_idx = idx
                         break
                     peer_timeout = min(self._steal_timeout, remaining)
                     data, token = self._pop_backend_instance_with_ack(
