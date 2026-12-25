@@ -798,6 +798,28 @@ def test_reconnect_between_health_check_and_lease_cannot_redirect_operation(
         new_channel.basic_get.assert_not_called()
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_empty_probe_cannot_hide_a_generation_change(mocker, method: str) -> None:
+    backend = _backend()
+    connection_a, channel_a = _handles("a")
+    connection_b, channel_b = _handles("b")
+    backend._activate_channel(connection_a, channel_a)
+    clock = mocker.patch("scrapy_extension.backends.rabbitmq.time")
+
+    def replace_generation(**_kwargs):
+        backend._activate_channel(connection_b, channel_b)
+        return None, None, None
+
+    channel_a.basic_get.side_effect = replace_generation
+    with pytest.raises(QueueError, match="connection changed"):
+        getattr(backend, method)("jobs")
+    clock.monotonic.assert_not_called()
+    channel_a.basic_get.assert_called_once()
+    channel_b.basic_get.assert_not_called()
+    channel_a.close.assert_called_once_with()
+    connection_a.process_data_events.assert_not_called()
+
+
 def test_timeout_pop_does_not_cross_connection_generation() -> None:
     backend = _backend()
     connection_a, channel_a = _handles("a")

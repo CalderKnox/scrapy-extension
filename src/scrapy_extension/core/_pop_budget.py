@@ -42,7 +42,7 @@ class _PopBudget:
         # 1.1 - (100.1 - 100.0) is just above one, not a two-second wait.
         return max(0, math.ceil((self._started + self.timeout) - now))
 
-    def acquire(self, lock: threading.Lock) -> bool:
+    def acquire(self, lock: threading.Lock | threading.RLock) -> bool:
         """Always try once. Never read the clock while handing off a held lock."""
         if lock.acquire(blocking=False):
             return True

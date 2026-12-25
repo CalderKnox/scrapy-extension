@@ -483,6 +483,106 @@ def test_ssl_verify_mode_rejects_hostile_subclass_fail_closed() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("lock_delay", "acquired", "event_wait"),
+    [(0.03125, True, 0.03125), (0.0625, True, None), (0.0625, False, None)],
+)
+def test_empty_get_charges_channel_contention_before_next_wait(
+    mocker: Any,
+    method: str,
+    lock_delay: float,
+    acquired: bool,
+    event_wait: float | None,
+) -> None:
+    backend, connection, channel = _activated()
+    clock = mocker.patch.object(rabbitmq_module, "time")
+    clock.monotonic.return_value = 100.0
+    lock = MagicMock()
+    backend._delivery_lock = lock
+
+    def empty(**_kwargs):
+        clock.monotonic.return_value += 0.0625
+        return None, None, None
+
+    def acquire(*, blocking=True, timeout=None):
+        if not blocking:
+            return False
+        assert timeout == 0.0625
+        clock.monotonic.return_value += lock_delay
+        return acquired
+
+    def enter() -> None:
+        # The old unbounded lock path also pays for contention after the get.
+        if channel.basic_get.called:
+            clock.monotonic.return_value += lock_delay
+
+    channel.basic_get.side_effect = empty
+    lock.__enter__.side_effect = enter
+    lock.acquire.side_effect = acquire
+    result = getattr(backend, method)("jobs", timeout=0.125)
+    assert result == (None if method == "pop" else (None, None))
+    if event_wait is None:
+        connection.process_data_events.assert_not_called()
+        channel.basic_get.assert_called_once()
+    else:
+        connection.process_data_events.assert_called_once_with(time_limit=event_wait)
+        assert channel.basic_get.call_count == 2
+    assert lock.acquire.call_args_list[:2] == [
+        mocker.call(blocking=False),
+        mocker.call(timeout=0.0625),
+    ]
+    assert lock.release.call_count == int(acquired)
+    assert backend._generation_gate.current.active_leases == 0
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_tiny_positive_wait_preserves_delivery_on_the_final_probe(
+    mocker: Any, method: str
+) -> None:
+    backend, connection, channel = _activated()
+    clock = mocker.patch.object(rabbitmq_module, "time")
+    clock.monotonic.return_value = 1_000_000.0
+    channel.basic_get.side_effect = [
+        (None, None, None),
+        (SimpleNamespace(delivery_tag=7), None, b""),
+    ]
+
+    def advance(**_kwargs) -> None:
+        clock.monotonic.return_value += 1.0
+
+    connection.process_data_events.side_effect = advance
+    result = getattr(backend, method)("jobs", timeout=1e-12)
+    connection.process_data_events.assert_called_once_with(time_limit=1e-12)
+    if method == "pop":
+        assert result == b""
+        backend.ack("jobs")
+    else:
+        body, token = result
+        assert body == b""
+        assert token is not None
+        backend.ack("jobs", token=token)
+    assert channel.basic_ack.call_args.kwargs["delivery_tag"] == 7
+    assert backend._pending_deliveries == {}
+
+
+def test_interrupted_poll_clock_releases_channel_and_generation(mocker: Any) -> None:
+    backend, connection, channel = _activated()
+    channel.basic_get.return_value = (None, None, None)
+    clock = mocker.patch.object(rabbitmq_module, "time")
+    interrupt = KeyboardInterrupt()
+    clock.monotonic.side_effect = [100.0, interrupt]
+    lock = MagicMock()
+    backend._delivery_lock = lock
+    lock.acquire.return_value = True
+    with pytest.raises(KeyboardInterrupt) as caught:
+        backend.pop("jobs", timeout=1.0)
+    assert caught.value is interrupt
+    lock.release.assert_called_once_with()
+    connection.process_data_events.assert_not_called()
+    assert backend._generation_gate.current.active_leases == 0
+
+
 def test_large_finite_pop_timeout_is_sliced(mocker: Any) -> None:
     backend, connection, channel = _activated()
     channel.basic_get.return_value = (None, None, None)

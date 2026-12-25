@@ -25,6 +25,7 @@ from scrapy_extension.backends._optional import (
     _is_missing_optional_dependency,
     _optional_dependency_install_hint,
 )
+from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -1573,9 +1574,10 @@ class RabbitMQBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue.
-            timeout: Seconds to wait for an item (0 = non-blocking). While
-                waiting, the queue is polled in ~50ms slices until the
-                deadline elapses or an item arrives.
+            timeout: Seconds until the polling deadline. Zero makes one
+                non-blocking probe for work, still serialized with purge.
+                Setup and contention reduce subsequent event waits (at most
+                50 ms each). The deadline cannot cancel synchronous calls.
 
         Returns:
             The popped item, or None if queue is empty.
@@ -1602,9 +1604,10 @@ class RabbitMQBackend(Backend, QueueBackend):
 
         Args:
             queue_name: Name of the queue.
-            timeout: Seconds to wait for an item (0 = non-blocking). While
-                waiting, the queue is polled in ~50ms slices until the
-                deadline elapses or an item arrives.
+            timeout: Seconds until the polling deadline. Zero makes one
+                non-blocking probe for work, still serialized with purge.
+                Setup and contention reduce subsequent event waits (at most
+                50 ms each). The deadline cannot cancel synchronous calls.
 
         Returns:
             ``(body, token)`` where ``token`` carries the AMQP delivery tag and
@@ -1705,25 +1708,14 @@ class RabbitMQBackend(Backend, QueueBackend):
         timeout: float = 0.0,
         track_in_flight: bool = False,
     ) -> tuple[bytes | None, _RabbitMQAckToken | None]:
-        """Fetch one message via ``basic_get(auto_ack=False)``.
+        """Poll one leased channel for either public pop method.
 
-        Shared by :meth:`pop` and :meth:`pop_with_ack` so channel validation,
-        queue declaration, and error wrapping live in one place.
-
-        Args:
-            queue_name: Name of the queue.
-            track_in_flight: Track the issued token for diagnostics instead of
-                installing it as the sole legacy delivery.
-
-        Returns:
-            ``(body, token)``. ``body`` is ``None`` when the queue is empty.
-
-        Raises:
-            QueueError: If the get fails at the AMQP layer.
+        Keep the first probe even at zero timeout. A successful probe publishes
+        either a diagnostic token (``track_in_flight``) or the legacy delivery.
+        The public error boundaries normalize driver failures.
         """
         _validate_key_name(queue_name, "queue_name")
-        timeout = normalize_pop_timeout(timeout)
-        deadline = time.monotonic() + timeout if timeout > 0 else None
+        budget = _PopBudget(normalize_pop_timeout(timeout), time.monotonic)
         with self._lease_generation("pop", queue_name) as generation:
             if generation is None:
                 raise QueueError(
@@ -1731,87 +1723,87 @@ class RabbitMQBackend(Backend, QueueBackend):
                     queue_name=queue_name,
                     operation="pop",
                 )
-            handles = generation.value
-            channel_generation = handles.channel_generation
-            channel = handles.channel
-            try:
-                while True:
-                    with (
-                        self._delivery_lock,
-                        handles.delivery_transition(queue_name, "pop"),
-                    ):
-                        if not self._generation_is_current(generation):
-                            raise QueueError(
-                                "RabbitMQ connection changed while waiting for a message",
-                                queue_name=queue_name,
-                                operation="pop",
-                            )
-                        self._ensure_queue_exists(
-                            queue_name,
-                            channel=channel,
-                            snapshot=handles.snapshot,
-                            declared_queues=handles.declared_queues,
-                            generation=generation,
-                            operation="pop",
-                        )
-                        method_frame, _header_frame, body = channel.basic_get(
-                            queue=queue_name,
-                            auto_ack=False,
-                        )
-                        if method_frame:
-                            delivery_tag = method_frame.delivery_tag
-                            # A decoded Basic.GetOk always carries a delivery
-                            # tag; the stub only exposes it as optional.
-                            assert delivery_tag is not None
-                            token = _RabbitMQAckToken(
-                                delivery_tag,
-                                channel_generation,
-                                queue_name,
-                                generation_key=generation.key,
-                            )
-                            self._record_pending_delivery(
-                                queue_name, handles.pending_deliveries
-                            )
-                            if track_in_flight:
-                                self._track_in_flight(
-                                    token,
-                                    in_flight_tags=handles.in_flight_tags,
-                                    handles=handles,
-                                )
-                            else:
-                                handles.legacy_delivery = token
-                                if self._mirrors_belong_to_handles_locked(handles):
-                                    self._last_delivery_tag = delivery_tag
-                                    self._last_delivery_queue = queue_name
-                            if not self._generation_is_current(generation):
-                                raise QueueError(
-                                    "RabbitMQ connection changed while waiting for a message",
-                                    queue_name=queue_name,
-                                    operation="pop",
-                                )
-                            return (body, token)
-                    if deadline is None:
-                        return (None, None)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return (None, None)
-                    with self._delivery_lock:
-                        if not self._generation_is_current(generation):
-                            raise QueueError(
-                                "RabbitMQ connection changed while waiting for a message",
-                                queue_name=queue_name,
-                                operation="pop",
-                            )
-                        handles.connection.process_data_events(
-                            time_limit=min(0.05, remaining)
-                        )
-            except AMQPError as e:
-                msg = f"Failed to pop from queue {queue_name}: {e}"
-                raise QueueError(
-                    msg,
-                    queue_name=queue_name,
-                    operation="pop",
-                ) from e
+            # The first get always serializes with purge. Only retries are
+            # optional, and each event wait and its probe share one lock turn.
+            with self._delivery_lock:
+                delivery = self._get_once_locked(
+                    generation, queue_name, track_in_flight
+                )
+            while delivery is None and budget.timeout > 0.0:
+                if not budget.acquire(self._delivery_lock):
+                    break
+                try:
+                    remaining = budget.remaining()
+                    if remaining <= 0.0:
+                        break
+                    self._require_pop_generation(generation, queue_name)
+                    generation.value.connection.process_data_events(
+                        time_limit=min(0.05, remaining)
+                    )
+                    delivery = self._get_once_locked(
+                        generation, queue_name, track_in_flight
+                    )
+                finally:
+                    self._delivery_lock.release()
+            if delivery is not None:
+                return delivery
+            self._require_pop_generation(generation, queue_name)
+            return None, None
+
+    def _require_pop_generation(
+        self, generation: GenerationRecord[_RabbitMQGenerationHandles], queue_name: str
+    ) -> None:
+        if not self._generation_is_current(generation):
+            raise QueueError(
+                "RabbitMQ connection changed while waiting for a message",
+                queue_name=queue_name,
+                operation="pop",
+            )
+
+    def _get_once_locked(
+        self,
+        generation: GenerationRecord[_RabbitMQGenerationHandles],
+        queue_name: str,
+        track_in_flight: bool,
+    ) -> tuple[bytes | None, _RabbitMQAckToken] | None:
+        """Probe the leased channel and publish any delivery before allowing purge."""
+        self._require_pop_generation(generation, queue_name)
+        handles = generation.value
+        with handles.delivery_transition(queue_name, "pop"):
+            self._ensure_queue_exists(
+                queue_name,
+                channel=handles.channel,
+                snapshot=handles.snapshot,
+                declared_queues=handles.declared_queues,
+                generation=generation,
+                operation="pop",
+            )
+            method_frame, _header_frame, body = handles.channel.basic_get(
+                queue=queue_name, auto_ack=False
+            )
+            if not method_frame:
+                return None
+            # Basic.GetOk always includes the tag, despite its optional stub type.
+            delivery_tag = method_frame.delivery_tag
+            assert delivery_tag is not None
+            token = _RabbitMQAckToken(
+                delivery_tag,
+                handles.channel_generation,
+                queue_name,
+                generation_key=generation.key,
+            )
+            self._record_pending_delivery(queue_name, handles.pending_deliveries)
+            if track_in_flight:
+                self._track_in_flight(
+                    token, in_flight_tags=handles.in_flight_tags, handles=handles
+                )
+            else:
+                handles.legacy_delivery = token
+                if self._mirrors_belong_to_handles_locked(handles):
+                    self._last_delivery_tag = delivery_tag
+                    self._last_delivery_queue = queue_name
+            self._require_pop_generation(generation, queue_name)
+            return body, token
 
     @queue_operation_error_boundary(
         "ack",
