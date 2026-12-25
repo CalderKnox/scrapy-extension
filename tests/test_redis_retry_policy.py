@@ -192,7 +192,11 @@ def test_direct_data_clients_receive_explicit_no_replay_policy(
     )
     backend = RedisBackend(RedisSettings(mode=mode))
 
-    backend.connect()
+    if mode == RedisMode.MASTER_SLAVE:
+        with pytest.warns(FutureWarning, match="master_slave.*primary-only"):
+            backend.connect()
+    else:
+        backend.connect()
 
     kwargs = constructor.call_args.kwargs
     assert "retry_on_timeout" not in kwargs

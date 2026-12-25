@@ -2363,7 +2363,10 @@ class TestRedisBackendConnectErrors:
         mock = mocker.patch("scrapy_extension.backends.redis.Redis")
         mock.return_value.ping.side_effect = RedisError("Master error")
         backend = RedisBackend(settings)
-        with pytest.raises(BackendConnectionError):
+        with (
+            pytest.warns(FutureWarning, match="master_slave.*primary-only"),
+            pytest.raises(BackendConnectionError),
+        ):
             backend.connect()
 
     def test_connect_sentinel_error(self, mocker):
@@ -2481,7 +2484,7 @@ class TestRedisBackendCoverageGaps:
         assert backend.is_connected()
 
     def test_connect_master_slave_no_replicas(self, mock_redis, mocker):
-        """Test _connect_master_slave with no replicas skips logging (line 169->exit)."""
+        """The legacy mode still warns and connects when no replicas are given."""
         from scrapy_extension.backends.redis import RedisBackend
         from scrapy_extension.settings import RedisMode, RedisSettings
 
@@ -2493,9 +2496,9 @@ class TestRedisBackendCoverageGaps:
         )
         mocker.patch("scrapy_extension.backends.redis.Redis", return_value=mock_redis)
         backend = RedisBackend(settings)
-        backend.connect()
+        with pytest.warns(FutureWarning, match="master_slave.*primary-only"):
+            backend.connect()
         assert backend.is_connected()
-        # With replicas=None, the `if self.config.replicas:` branch is skipped
 
     def test_disconnect_separate_master_client(self, redis_settings, mocker):
         """Test disconnect closes separate _master_client (lines 283-285)."""
