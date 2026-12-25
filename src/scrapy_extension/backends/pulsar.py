@@ -36,7 +36,10 @@ from scrapy_extension.backends._generation import (
     GenerationRecord,
     GenerationUnavailable,
 )
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -47,7 +50,7 @@ except ImportError as e:
         raise
     raise ImportError(
         "Pulsar backend requires 'pulsar-client'. "
-        "Install with: pip install scrapy-extension[pulsar]"
+        f"{_optional_dependency_install_hint('pulsar')}"
     ) from e
 
 from scrapy_extension.backends._redaction import _diagnostic_repr, _redact

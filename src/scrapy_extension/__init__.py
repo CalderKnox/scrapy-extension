@@ -11,7 +11,10 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import TYPE_CHECKING
 
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -261,7 +264,7 @@ def __getattr__(name: str) -> object:
                 extra = _BACKEND_EXTRAS.get(name, name)
                 raise ImportError(
                     f"{name} requires additional dependencies. "
-                    f"Install with: pip install scrapy-extension[{extra}]"
+                    f"{_optional_dependency_install_hint(extra)}"
                 ) from e
             # Real bug (or a non-dep ImportError) — surface the original chain.
             raise

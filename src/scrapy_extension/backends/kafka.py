@@ -24,7 +24,10 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.core.types import normalize_pop_timeout
 
 try:
@@ -46,7 +49,8 @@ except ImportError as e:
     if not _is_missing_optional_dependency(e, "kafka"):
         raise
     raise ImportError(
-        "Kafka backend requires 'kafka-python'. Install with: pip install scrapy-extension[kafka]"
+        "Kafka backend requires 'kafka-python'. "
+        f"{_optional_dependency_install_hint('kafka')}"
     ) from e
 
 from scrapy_extension.backends._generation import (

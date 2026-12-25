@@ -26,7 +26,10 @@ from scrapy_extension.backends._cleanup import (
 from scrapy_extension.backends._cleanup import (
     run_bounded_cleanup as _run_bounded_cleanup,
 )
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.backends._untrusted import (
     is_mapping_like as _is_mapping_like,
 )
@@ -52,7 +55,8 @@ except ImportError as e:
     if not _is_missing_optional_dependency(e, "pymongo"):
         raise
     raise ImportError(
-        "MongoDB backend requires 'pymongo'. Install with: pip install scrapy-extension[mongodb]"
+        "MongoDB backend requires 'pymongo'. "
+        f"{_optional_dependency_install_hint('mongodb')}"
     ) from e
 
 try:
@@ -62,7 +66,8 @@ except ImportError as e:
     if not _is_missing_optional_dependency(e, "bson"):
         raise
     raise ImportError(
-        "MongoDB backend requires 'pymongo'. Install with: pip install scrapy-extension[mongodb]"
+        "MongoDB backend requires 'pymongo'. "
+        f"{_optional_dependency_install_hint('mongodb')}"
     ) from e
 
 from scrapy_extension.backends._json_codec import secret_value

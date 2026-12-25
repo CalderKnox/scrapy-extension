@@ -35,7 +35,10 @@ from typing import Any
 from scrapy_extension.backends._cleanup import (
     run_bounded_cleanup as _run_bounded_cleanup,
 )
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.backends._untrusted import (
     is_mapping_like as _is_mapping_like,
 )
@@ -50,7 +53,7 @@ except ImportError as e:
         raise
     raise ImportError(
         "DynamoDB backend requires 'boto3'. "
-        "Install with: pip install scrapy-extension[dynamodb]"
+        f"{_optional_dependency_install_hint('dynamodb')}"
     ) from e
 
 from scrapy_extension.backends._close import swallow_close_failures

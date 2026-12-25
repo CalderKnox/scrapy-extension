@@ -30,7 +30,10 @@ from typing import Any, ParamSpec, TypeVar
 from scrapy_extension.backends._cleanup import (
     run_bounded_cleanup as _run_bounded_cleanup,
 )
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
 try:
@@ -40,7 +43,7 @@ except ImportError as e:
         raise
     raise ImportError(
         "Memcached backend requires 'pymemcache'. "
-        "Install with: pip install scrapy-extension[memcached]"
+        f"{_optional_dependency_install_hint('memcached')}"
     ) from e
 
 from scrapy_extension.backends._close import (

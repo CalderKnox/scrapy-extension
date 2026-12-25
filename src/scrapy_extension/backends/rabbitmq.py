@@ -21,7 +21,10 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Literal, cast
 
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -33,7 +36,8 @@ except ImportError as e:
     if not _is_missing_optional_dependency(e, "pika"):
         raise
     raise ImportError(
-        "RabbitMQ backend requires 'pika'. Install with: pip install scrapy-extension[rabbitmq]"
+        "RabbitMQ backend requires 'pika'. "
+        f"{_optional_dependency_install_hint('rabbitmq')}"
     ) from e
 
 from scrapy_extension.backends._generation import (

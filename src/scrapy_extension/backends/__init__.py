@@ -10,7 +10,10 @@ importing optional dependencies at module level.
 import importlib
 from typing import TYPE_CHECKING
 
-from scrapy_extension.backends._optional import _is_missing_optional_dependency
+from scrapy_extension.backends._optional import (
+    _is_missing_optional_dependency,
+    _optional_dependency_install_hint,
+)
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -120,7 +123,7 @@ def __getattr__(name: str) -> object:
                 extra = _BACKEND_EXTRAS.get(name, name.replace("Backend", "").lower())
                 raise ImportError(
                     f"{name} requires the '{extra}' extra. "
-                    f"Install with: pip install scrapy-extension[{extra}]"
+                    f"{_optional_dependency_install_hint(extra)}"
                 ) from e
             raise
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -422,43 +422,43 @@ class TestBackendImportErrorMessage:
         (
             "scrapy_extension.backends.redis",
             "redis",
-            "pip install scrapy-extension[redis]",
+            "pip install -e '.[redis]'",
         ),
         (
             "scrapy_extension.backends.mongodb",
             "pymongo",
-            "pip install scrapy-extension[mongodb]",
+            "pip install -e '.[mongodb]'",
         ),
         (
             "scrapy_extension.backends.kafka",
             "kafka",
-            "pip install scrapy-extension[kafka]",
+            "pip install -e '.[kafka]'",
         ),
         (
             "scrapy_extension.backends.rabbitmq",
             "pika",
-            "pip install scrapy-extension[rabbitmq]",
+            "pip install -e '.[rabbitmq]'",
         ),
         (
             "scrapy_extension.backends.elasticsearch",
             "elasticsearch",
-            "pip install scrapy-extension[elasticsearch]",
+            "pip install -e '.[elasticsearch]'",
         ),
         (
             "scrapy_extension.backends.pulsar",
             "pulsar",
-            "pip install scrapy-extension[pulsar]",
+            "pip install -e '.[pulsar]'",
         ),
         (
             "scrapy_extension.backends.memcached",
             "pymemcache",
-            "pip install scrapy-extension[memcached]",
+            "pip install -e '.[memcached]'",
         ),
-        ("scrapy_extension.backends.sqs", "boto3", "pip install scrapy-extension[sqs]"),
+        ("scrapy_extension.backends.sqs", "boto3", "pip install -e '.[sqs]'"),
         (
             "scrapy_extension.backends.dynamodb",
             "boto3",
-            "pip install scrapy-extension[dynamodb]",
+            "pip install -e '.[dynamodb]'",
         ),
         # Note: RocketMQ uses deferred imports inside connect(), not a
         # module-level guard. Its ImportError path is tested in
@@ -500,10 +500,17 @@ class TestBackendImportErrorMessage:
         try:
             with pytest.raises(ImportError) as exc_info:
                 importlib.import_module(module_path)
-            assert install_hint in str(exc_info.value), (
+            message = str(exc_info.value)
+            assert install_hint in message, (
                 f"Expected install hint {install_hint!r} in error message, "
                 f"got: {exc_info.value}"
             )
+            extra = module_path.rsplit(".", maxsplit=1)[-1]
+            assert (
+                f"pip install './scrapy_extension-<version>-py3-none-any.whl[{extra}]'"
+                in message
+            )
+            assert "This project is not published to PyPI." in message
         finally:
             if cached is not None:
                 sys.modules[module_path] = cached
@@ -535,7 +542,13 @@ class TestBackendImportErrorMessage:
         try:
             with pytest.raises(ImportError) as exc_info:
                 importlib.import_module(module_path)
-            assert "pip install scrapy-extension[mongodb]" in str(exc_info.value)
+            message = str(exc_info.value)
+            assert "pip install -e '.[mongodb]'" in message
+            assert (
+                "pip install './scrapy_extension-<version>-py3-none-any.whl[mongodb]'"
+                in message
+            )
+            assert "This project is not published to PyPI." in message
         finally:
             if cached is not None:
                 sys.modules[module_path] = cached
@@ -650,7 +663,7 @@ class TestBaseModuleAll:
 
 class TestLazyImportRealBugSurfacesChain:
     """R14-H: a real bug inside a backend module must surface its real chain, NOT
-    the misleading "Install with: pip install scrapy-extension[X]" hint.
+    the misleading PyPI-style install hint.
 
     Background: ``__getattr__`` in scrapy_extension/__init__.py and
     scrapy_extension/backends/__init__.py previously wrapped ANY ImportError as
@@ -797,8 +810,13 @@ class TestLazyImportRealBugSurfacesChain:
             with pytest.raises(ImportError) as exc_info:
                 getattr(scrapy_extension, "RedisBackend")
 
-            assert "pip install scrapy-extension[redis]" in str(exc_info.value)
-            # And the original is preserved in the chain.
+            message = str(exc_info.value)
+            assert "pip install -e '.[redis]'" in message
+            assert (
+                "pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'"
+                in message
+            )
+            assert "This project is not published to PyPI." in message
             assert (
                 exc_info.value.__cause__ is missing or exc_info.value.__cause__ is None
             )
@@ -880,7 +898,13 @@ class TestBackendsGetattrInstallHint:
             with pytest.raises(ImportError) as exc_info:
                 getattr(backends_pkg, "RedisBackend")
 
-            assert "pip install scrapy-extension[redis]" in str(exc_info.value)
+            message = str(exc_info.value)
+            assert "pip install -e '.[redis]'" in message
+            assert (
+                "pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'"
+                in message
+            )
+            assert "This project is not published to PyPI." in message
         finally:
             if cached is not None:
                 sys.modules[module_path] = cached

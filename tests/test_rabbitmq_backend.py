@@ -1492,7 +1492,7 @@ def test_rabbitmq_backend_import_error():
                 "    sys.exit(1)\n"
                 "except ImportError as e:\n"
                 "    msg = str(e)\n"
-                '    if "pip install scrapy-extension[rabbitmq]" in msg:\n'
+                "    if \"pip install -e '.[rabbitmq]'\" in msg:\n"
                 "        print('PASS')\n"
                 "    else:\n"
                 "        print(f'ERROR: Wrong message: {msg}')\n"
