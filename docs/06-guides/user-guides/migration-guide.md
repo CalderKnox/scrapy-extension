@@ -3,7 +3,7 @@
 - **Status:** active
 - **Audience:** operators upgrading an existing deployment
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [CHANGELOG](../../../.github/CHANGELOG.md), [runbook](../../05-runbooks/runbook.md), [configuration reference](../../07-reference/configuration.md)
 
 This guide covers the persisted-state and configuration changes in the current

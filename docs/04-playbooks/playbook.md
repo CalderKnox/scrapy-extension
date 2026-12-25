@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-20
+- **Last reviewed:** 2026-12-25
 - **Related:** [runbook](../05-runbooks/runbook.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), [migration guide](../06-guides/user-guides/migration-guide.md)
 
 **Decide who owns the work before changing a component.** Trace a request
