@@ -221,6 +221,50 @@ def test_zero_timeout_never_accumulates_blocking_peer_probes():
     assert [call.args[1] for call in qb.pop.call_args_list] == [0.0, 0.0, 0.0]
 
 
+@pytest.mark.parametrize(
+    ("method_name", "backend_method", "backend_empty", "expected"),
+    [
+        ("pop", "pop", None, None),
+        ("pop_with_ack", "pop_with_ack", (None, None), (None, None)),
+    ],
+)
+def test_zero_timeout_skips_contended_steal_scan(
+    method_name, backend_method, backend_empty, expected
+):
+    """A zero-timeout pop must not wait behind another worker's steal scan."""
+    s, qb = _strategy(worker_id="w1", peer_ids=("w2",))
+    getattr(qb, backend_method).return_value = backend_empty
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_steal_lock() -> None:
+        s._steal_lock.acquire()
+        acquired.set()
+        release.wait(timeout=2.0)
+        s._steal_lock.release()
+
+    holder = threading.Thread(target=hold_steal_lock)
+    holder.start()
+    assert acquired.wait(timeout=1.0)
+
+    result: list[object] = []
+    worker = threading.Thread(
+        target=lambda: result.append(getattr(s, method_name)("q", timeout=0.0))
+    )
+    worker.start()
+    try:
+        worker.join(timeout=0.5)
+        assert not worker.is_alive()
+        assert result == [expected]
+        assert getattr(qb, backend_method).call_count == 1
+    finally:
+        release.set()
+        holder.join(timeout=1.0)
+        worker.join(timeout=1.0)
+        assert not holder.is_alive()
+        assert not worker.is_alive()
+
+
 def test_pop_timeout_rescans_own_and_all_peers_before_returning_empty():
     """After the own wait, every consumable queue gets one final scan."""
     s, qb = _strategy(worker_id="w1", peer_ids=("w2", "w3"))

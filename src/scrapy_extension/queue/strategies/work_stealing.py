@@ -267,20 +267,18 @@ class WorkStealingQueueStrategy(QueueStrategy):
         """Acquire the steal cursor lock without overshooting ``deadline``.
 
         The lock remains held across peer backend probes because concurrent
-        steal scans must serialize: they share the round-robin cursor, and the
-        concurrency regression pins that a second scanner cannot issue a peer
-        probe while the first is in flight. A contending caller still waits
-        for a non-blocking ``timeout=0`` pop (preserving that serialized scan
-        contract), while a timed pop waits at most its remaining caller
-        budget. An uncontended acquisition takes the fast non-blocking path so
-        the caller-supplied timeout reaches the blocking own-queue fallback
-        unchanged.
+        steal scans must serialize: they share the round-robin cursor, and a
+        second scanner cannot issue a peer probe while the first is in flight.
+        A ``timeout=0`` caller never waits for a contended scan; it skips peer
+        probes and returns through the non-blocking path. A timed pop waits at
+        most its remaining caller budget. An uncontended acquisition takes the
+        fast non-blocking path so the caller-supplied timeout reaches the
+        blocking own-queue fallback unchanged.
         """
         if self._steal_lock.acquire(blocking=False):
             return True
         if deadline is None:
-            self._steal_lock.acquire()
-            return True
+            return False
         remaining = self._remaining_timeout(deadline)
         if remaining <= 0:
             return False
