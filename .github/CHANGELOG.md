@@ -22,11 +22,12 @@ successfully can still miss the existing backlog if its queue names changed.
 
 **What changes without a data migration:**
 
-- **[Queue delivery](#fixed):** Kafka ignores another backend's delivery token.
-  Timed work stealing resumes at the first peer the previous scan missed.
-  Neither fix changes stored requests or broker data.
-- **[Worker lifecycle](#fixed):** a queued close stops new pipeline work, and
-  delayed requests wait for their slot's release tick even during catch-up.
+- **[Delayed requests](../docs/05-runbooks/runbook.md#diagnose-delayed-requests):**
+  `delay` and `time_wheel` share one timeout across publication and polling.
+  A release due at the deadline gets a final check without another wait.
+- **[Delivery and shutdown](#fixed):** Kafka ignores another backend's delivery
+  token. Timed work stealing resumes at the first missed peer. A queued close
+  stops new pipeline work.
 - **[Installation and release](#changed):** optional-dependency errors point to
   source checkouts and GitHub Release wheels. Verification rejects mismatched
   artifact roots, incomplete policy evidence and malformed checksum manifests.
@@ -1084,6 +1085,20 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Delayed queues keep the original pop deadline.** No request or snapshot
+  format changes are required.
+  - `delay` and `time_wheel` now subtract time spent publishing ready items
+    from the wait requested by `pop` and `pop_with_ack`. A synchronous push can
+    still run past the deadline, but it no longer starts a fresh timeout.
+  - If local work becomes eligible by the deadline during publication or an
+    empty backend wait, the strategy publishes it and checks once without
+    waiting. A delivery with only an acknowledgement token ends the poll.
+  - `time_wheel` now uses the same tick boundary for scheduling and release,
+    including after restore. At 100 ticks per second, a deadline of 0.29 seconds
+    is eligible at tick 29. A positive delay too small to advance the clock
+    no longer lands in a slot that was just scanned.
+  - A catch-up scan after a full rotation still releases overdue requests
+    without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
   - **Kafka ignores tokens from other backend instances.** Two consumers can
     issue their first delivery for the same topic, partition and offset. Passing
@@ -1092,13 +1107,10 @@ before allowing a new worker to consume the backlog.
     `pop` or `pop_with_ack` runs out of time mid-scan, the next scan starts at
     the first unprobed peer. With `timeout=0`, both methods skip a contended
     peer scan instead of waiting for the steal lock.
-- **Pipeline shutdown and delayed dispatch.**
-  - `BackendPipeline` rejects new items and another open while shutdown waits
-    for an async open to finish. Previously, new work could slip in between
-    worker completion and the reactor callback. Already admitted work can finish.
-  - `time_wheel` no longer publishes a fractional delay before its release tick
-    when an idle worker scans a full rotation. An overdue request in the same
-    slot still goes out immediately on that poll.
+- **Pipeline shutdown stops new work.** `BackendPipeline` rejects new items
+  and another open while shutdown waits for an async open to finish. Previously,
+  new work could slip in between worker completion and the reactor callback.
+  Already admitted work can finish.
 - **Teardown, lifecycle, ownership, and close reliability.**
   - Queue, snapshot, dupefilter, pipeline, scheduler, and spider teardown now
     recover from interrupted waits without leaking reservations, leases, handles,

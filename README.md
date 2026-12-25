@@ -400,8 +400,21 @@ methods validate `priority` as a finite non-boolean number before I/O
 
 #### How workers find ready requests
 
-`work_stealing` checks the local queue first. When it is empty, `pop` and
-`pop_with_ack` scan peers in round-robin order:
+**Choose `delay` for per-request deadlines or `time_wheel` for many short
+waits.** A wheel slot becomes eligible on the first tick at or after its
+request's deadline. Delays longer than one rotation use their deadlines
+without tick rounding. Both strategies need a worker to poll.
+
+For either strategy, `pop` and `pop_with_ack` use one timeout. Time spent
+publishing ready requests reduces the remaining backend wait. If a release
+falls exactly at the deadline during an empty wait, the worker publishes it
+and checks the live queue once more without waiting. `timeout=0` publishes
+due work and checks once. Neither mode interrupts a synchronous backend call.
+See [Diagnose delayed requests](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-delayed-requests)
+for timing examples.
+
+**Use `work_stealing` to check peer queues after the local queue.** If the
+local queue is empty, `pop` and `pop_with_ack` scan peers in round-robin order:
 
 - **Timed scan:** if the deadline expires, the next scan starts at the first
   unprobed peer. Short timeouts no longer favor the first empty peer.
@@ -410,12 +423,6 @@ methods validate `priority` as a finite non-boolean number before I/O
   peers, a blocking pop still rechecks the local queue after the wait.
 - **Zero timeout:** if another thread holds the steal lock, skip the peer scan
   rather than waiting.
-
-`time_wheel` scans slots linearly and recomputes each touched slot's minimum
-deadline once per drain batch, including failure paths. The per-entry transfer
-semantics below still apply. The `queue/delay_depth` gauge refreshes on push,
-drain, and restore. Clear and close reset it when they discard held items.
-Monitor failures do not change queue state.
 
 #### When a push counts as durable
 

@@ -199,6 +199,7 @@ or cancel an SDK call already in progress.
 | Where time is spent | Check first |
 |---|---|
 | One backend request | The driver's native timeout and retry settings. |
+| Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
 | Long Pulsar or RocketMQ receives | The `pop()` timeout. These backends split long finite condition waits to avoid platform `OverflowError`. |
@@ -317,14 +318,8 @@ SCRAPY_QUEUE_STRATEGY = "delay"
 SCRAPY_QUEUE_DELAY_DEFAULT = 2.0  # seconds
 ```
 
-**Allow for tick rounding when measuring short delays.** A request in a
-`time_wheel` slot becomes eligible on the first tick at or after its deadline.
-At one tick per second, a deadline of 4.25 seconds becomes eligible at 5, even
-if a worker catches up at 4.5 and scans the entire wheel. The worker still
-needs to poll. Delays longer than one rotation use the overflow heap and
-are checked against their deadlines directly.
-
-**Caveat:** `delay`, `round_robin`, `throttle`, `time_wheel`, and `ring_buffer`
+**Check where requests live before switching strategies.** `delay`,
+`round_robin`, `throttle`, `time_wheel`, and `ring_buffer`
 keep scheduling or buffering state in-process. `priority` stores its bucket state
 backend-side; `work_stealing` stores payloads backend-side but keeps a local
 fairness cursor. Treat the in-process strategies as performance/fairness tools
@@ -375,6 +370,39 @@ until the 65,536-entry shadow evicts it or the queue lifecycle ends. Choose
 `full_policy="block"` is rejected by `BackendScheduler`; direct pushes on the
 reactor thread degrade to rejection, while worker threads retain true blocking
 semantics.
+
+### Diagnose delayed requests
+
+**Check when the request becomes eligible, then when its worker polls.**
+Neither `delay` nor `time_wheel` publishes held requests in the background.
+Once published, another consumer of the live queue can claim the request.
+
+| Where the request is held | Earliest eligible time |
+|---|---|
+| `delay`, or a `time_wheel` delay longer than one rotation | The request's deadline, without tick rounding. |
+| `time_wheel` slot | The first tick at or after the deadline. One rotation lasts `wheel_size / ticks_per_second` seconds. |
+
+At 100 ticks per second, a deadline of 0.29 seconds falls on tick 29. A
+slightly later deadline waits for tick 30. At one tick per second, a request
+due at 4.25 waits until 5, even if the worker scans every slot at 4.5 while
+catching up.
+
+**If the pop itself runs long, measure publication separately.** The strategy's
+`pop` and `pop_with_ack` share a single budget per call. With `timeout=0.1`,
+75 ms spent acquiring the local lock and publishing ready requests leaves at
+most 25 ms of requested backend wait. A synchronous publish can run longer
+than the budget; check the [backend timeout](#timeout-ownership) in that case.
+
+- With `timeout=0`, the worker publishes due requests and checks the live
+  queue once without requesting a wait.
+- If work becomes eligible by the deadline during publication or an empty
+  wait, the worker can still publish it and make one final zero-wait check.
+  A returned acknowledgement token ends polling even without a payload.
+
+For `delay`, watch `queue/delay_depth` on push, drain and restore. Clear and
+close reset it when they discard held items. Monitor failures do not change
+queue state. For `time_wheel`, a drain scans slots linearly and recomputes
+each touched slot's minimum deadline once per batch, even on failure.
 
 ### Snapshot ownership
 

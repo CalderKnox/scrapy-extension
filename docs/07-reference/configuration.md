@@ -85,7 +85,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_QUEUE_DELAY_DEFAULT` | `0.0` | Default delay seconds for the `delay` and `time_wheel` strategies (`>= 0`). |
 | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` | `0.0` | Minimum seconds between throttle-strategy pops (`0..3600`). |
 | `SCRAPY_QUEUE_PRIORITY_LEVELS` | `3` | Priority-strategy buckets (`1..256`). |
-| `SCRAPY_QUEUE_TIME_WHEEL_SIZE` / `SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND` | `60` / `1.0` | Time-wheel slots (`1..100000`) and tick rate (`> 0`). |
+| `SCRAPY_QUEUE_TIME_WHEEL_SIZE` / `SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND` | `60` / `1.0` | Slots (`1..100000`) and ticks per second (`> 0`). Increasing the rate shortens each tick. To keep the same rotation duration, increase the slot count proportionally. See [release timing](../05-runbooks/runbook.md#diagnose-delayed-requests). |
 | `SCRAPY_QUEUE_STEAL_TIMEOUT` | `0.05` | Per-peer pop timeout seconds for work stealing (`>= 0`). |
 | `SCRAPY_QUEUE_WORKER_ID` / `SCRAPY_QUEUE_PEER_IDS` | unset / empty | Work-stealing identity (auto UUID with a warning if unset) and comma-separated or list peer IDs (at most 256). |
 | `SCRAPY_QUEUE_RING_BUFFER_CAPACITY` / `SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY` | `1024` / `reject` | Slot count (`>= 1`) and overflow policy (`reject`, `drop_oldest`, `block`). `block` is rejected by `BackendScheduler`; direct pushes on the reactor thread degrade to rejection, while worker threads keep true blocking. |
