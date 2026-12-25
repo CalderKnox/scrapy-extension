@@ -691,6 +691,11 @@ before allowing a new worker to consume the backlog.
 
 ### Changed
 
+- **Documentation and module hygiene.** Active playbook, runbook, and migration
+  metadata now records the latest review date. The scheduler keeps one module
+  logger binding, removing redundant initialization without changing runtime
+  behavior.
+
 - **Configuration, validation, endpoints, and security defaults.**
   - Configuration and component settings share one canonical scalar grammar and
     consistently validate transport, TLS, timeout, and backend-specific policies.
