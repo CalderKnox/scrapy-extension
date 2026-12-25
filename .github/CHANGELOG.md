@@ -714,6 +714,11 @@ before allowing a new worker to consume the backlog.
 - **Release installation guidance now matches the delivery channel.** The playbook,
   first-crawl tutorial, and backend matrix use source-checkout or GitHub Release
   artifact paths; this project does not publish to PyPI.
+- **Queue strategy guidance now distinguishes state ownership.** The runbook
+  identifies process-local scheduling/buffering state separately from backend-side
+  `priority` buckets and `work_stealing` payloads, while retaining their topology
+  and ownership caveats.
+
 - **Configuration, validation, endpoints, and security defaults.**
   - Configuration and component settings share one canonical scalar grammar and
     consistently validate transport, TLS, timeout, and backend-specific policies.

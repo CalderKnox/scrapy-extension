@@ -329,7 +329,12 @@ if a worker catches up at 4.5 and scans the entire wheel. The worker still
 needs to poll. Delays longer than one rotation use the overflow heap and
 are checked against their deadlines directly.
 
-**Caveat:** every non-`passthrough` queue strategy keeps at least some state in-process. Only `passthrough` is distributed-exact. Treat delay heaps, timing wheels, rate limiters, work-stealing cursors, and ring buffers as performance/fairness tools rather than durable scheduling logs.
+**Caveat:** `delay`, `round_robin`, `throttle`, `time_wheel`, and `ring_buffer`
+keep scheduling or buffering state in-process. `priority` stores its bucket state
+backend-side; `work_stealing` stores payloads backend-side but keeps a local
+fairness cursor. Treat the in-process strategies as performance/fairness tools
+rather than durable scheduling logs; `priority` and `work_stealing` still require
+their documented topology/name limits.
 
 When a strategy accepts only into process-local state, the bundled duplicate
 filter records a lifecycle-local shadow instead of a persistent marker. The
