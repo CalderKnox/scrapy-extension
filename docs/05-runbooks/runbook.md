@@ -192,29 +192,27 @@ discovery to plaintext when the Redis data-plane TLS flag is set.
 
 ## Timeout ownership
 
-`SCRAPY_REACTOR_IO_TIMEOUT` bounds caller-visible waits and caps connection
-manager retry sleeps. Spider-mixin lifecycle waits honor it when a crawler is
-attached (crawler-less instances retain the 5-second default). It does not
-interrupt a synchronous Python thread or cancel an SDK call already in progress. The selected backend's native socket or
-RPC timeout must therefore bound each individual request; configure both
-policies when a tighter scheduler heartbeat is required. Large finite `pop()`
-timeouts remain valid: Pulsar and RocketMQ slice long condition waits so
-platform wait limits cannot raise `OverflowError`.
+**Set the backend's socket or RPC timeout as well as the caller's wait
+budget.** `SCRAPY_REACTOR_IO_TIMEOUT` cannot stop a synchronous Python thread
+or cancel an SDK call already in progress.
 
-Worst-case synchronous connect latency is therefore:
+| Where time is spent | Check first |
+|---|---|
+| One backend request | The driver's native timeout and retry settings. |
+| Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
+| Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
+| Long Pulsar or RocketMQ receives | The `pop()` timeout. These backends split long finite condition waits to avoid platform `OverflowError`. |
 
-```text
-min(SCRAPY_REACTOR_IO_TIMEOUT, Σₖ min(3600 s, retry_delay·2ᵏ) / 2)
-  + (attempts made) · backend RPC timeout
-```
+**Treat `deadline-truncated` as a warning about expected backoff, not a latency
+limit.** The manager warns once if half the sum of the configured backoff caps
+exceeds the budget. This estimate excludes time in the driver.
 
-where the sum runs over `k = 0..retry_attempts-1` and the `/2` reflects full
-jitter drawing each wait from `uniform(0, cap)`. When the expected backoff
-total exceeds the budget, retries are deadline-truncated (later attempts are
-not made) and the manager emits a one-shot
-`deadline-truncated` warning naming the configured attempts, base delay, and
-budget; raise the budget or lower `retry_attempts`/`retry_delay` if every
-configured attempt must run.
+With the defaults, the three retry sleeps have caps of 1, 2 and 4 seconds.
+Before the deadline shortens any waits, their combined mean is 3.5 seconds.
+Slow attempts also consume the 5-second budget, so later retries can be
+skipped even without a warning. Check the actual attempt count in the
+connection error before increasing the budget or reducing the retry count or
+base delay.
 
 Lifecycle drains that wait on a condition record a process-control exception
 (`KeyboardInterrupt`/`SystemExit`/`GeneratorExit`), continue draining admitted
@@ -1004,7 +1002,7 @@ per-component config and is the single chokepoint for the fallback chain.
 | Setting | Default | Contract |
 |---|---:|---|
 | `SCRAPY_RETRY_ATTEMPTS` | `3` | Retries **after** the initial attempt; range 0..20. Default therefore permits at most four total attempts. |
-| `SCRAPY_RETRY_DELAY` | `1.0` | Base seconds for full-jitter exponential backoff: retry `n` sleeps uniformly between 0 and `min(base * 2**n, 3600s)`, then scheduler-facing synchronous calls cap that wait by `SCRAPY_REACTOR_IO_TIMEOUT`. Must be finite and non-negative. Huge attempt counts cap safely without overflowing the backoff calculation. |
+| `SCRAPY_RETRY_DELAY` | `1.0` | Finite, non-negative base in seconds. Starting at `n = 0`, draw each retry wait uniformly from 0 to `min(base * 2**n, 3600)` seconds, then cap it at the remaining [shared budget](#timeout-ownership). |
 | `SCRAPY_REACTOR_IO_TIMEOUT` | `5.0` | Maximum reactor-facing wait budget, bounded to 60s. Deferred-capable pipeline lifecycle, scheduler queue close/connection warm-up/manager release, spider-mixin lifecycle waits, and ack calls run in the thread pool; synchronous scheduler methods use it only to cap retry waits. Configure the selected backend's native socket/RPC timeout separately because an arbitrary synchronous SDK call cannot be interrupted. |
 
 These are ConnectionManager-level controls. Backend-native retry settings are

@@ -716,7 +716,10 @@ before allowing a new worker to consume the backlog.
 - **Backend contract clarifications.** The [API reference](../docs/03-api/backend-interfaces.md)
   distinguishes mandatory deferred-ack methods from atomic-pop defaults and
   explains why Memcached cannot clear a prefix. Its opt-in flush affects every
-  key on the server. Neither behavior changed.
+  key on the server. The [timeout runbook](../docs/05-runbooks/runbook.md#timeout-ownership)
+  corrects a latency estimate: the default retry sleeps average 3.5 seconds
+  before deadline limits, not counting driver calls. These are documentation
+  corrections, not changes to backend or retry behavior.
 - **Documentation and module hygiene.** Active playbook, runbook, migration guide,
   and backend interface metadata now records the latest review date. The
   scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type

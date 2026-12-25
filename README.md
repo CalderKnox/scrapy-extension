@@ -1285,8 +1285,9 @@ finally:
 - **Lazy singleton**: thread-safe registry keyed by `backend_type:settings_digest`
 - **Retry logic**: one initial attempt plus up to `SCRAPY_RETRY_ATTEMPTS`
   retries (default 3, range 0..20), with full-jitter exponential backoff whose
-  base is `SCRAPY_RETRY_DELAY` (default 1 second). On scheduler synchronous
-  paths, each retry wait is additionally capped by `SCRAPY_REACTOR_IO_TIMEOUT`.
+  base is `SCRAPY_RETRY_DELAY` (default 1 second). Retry waits share one
+  `SCRAPY_REACTOR_IO_TIMEOUT` budget from the initial attempt. Set the backend's
+  own timeout to bound an in-flight call.
 - **Reference-counted lifecycle**: every successful `get_manager()` acquisition
   must be paired with exactly one `close()`. A shared manager is disconnected
   only when its final holder releases it; do not close the same acquisition
