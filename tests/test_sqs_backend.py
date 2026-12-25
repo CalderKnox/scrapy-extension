@@ -1569,6 +1569,60 @@ class TestSqsLenClear:
             QueueUrl="https://sqs/qB-url", ReceiptHandle="rh-b"
         )
 
+    @pytest.mark.parametrize("nested", ["queue_len", "clear_queue"])
+    def test_active_operation_cannot_wait_for_a_clear_draining_it(
+        self, mocker, nested
+    ) -> None:
+        backend, client = _connected(mocker)
+        url = backend._queue_url("jobs")
+        lifecycle = backend._queue_lifecycle_for_generation(backend._generation, url)
+        owner = threading.get_ident()
+        draining = threading.Event()
+        errors = []
+        wait = lifecycle._condition.wait
+
+        def observe_wait():
+            if threading.get_ident() == owner:
+                # The public boundary wraps regular exceptions in QueueError.
+                # Record the attempted self-wait independently of that wrapper.
+                errors.append("active operation waited for its own completion")
+                raise AssertionError("circular wait")
+            draining.set()
+            assert wait(timeout=5)
+
+        def clear():
+            try:
+                backend.clear_queue("jobs")
+            except BaseException as exc:  # noqa: BLE001 - asserted after join
+                errors.append(exc)
+
+        def send(**_kwargs):
+            clearer.start()
+            assert draining.wait(5)
+            with pytest.raises(QueueError) as error:
+                getattr(backend, nested)("jobs")
+            assert error.value.operation == nested
+            client.purge_queue.assert_not_called()
+
+        mocker.patch.object(lifecycle._condition, "wait", observe_wait)
+        clock = mocker.patch.object(sqs_mod, "time")
+        client.send_message.side_effect = send
+        clearer = threading.Thread(target=clear)
+        try:
+            backend.push("jobs", b"payload")
+        finally:
+            if clearer.ident is not None:
+                clearer.join(5)
+
+        assert not clearer.is_alive()
+        assert errors == []
+        client.get_queue_attributes.assert_not_called()
+        client.purge_queue.assert_called_once_with(QueueUrl=url)
+        clock.sleep.assert_called_once_with(60.0)
+        assert lifecycle.epoch == 1
+        assert lifecycle._active_operations == 0
+        assert not lifecycle._clearing
+
     def test_same_queue_push_waits_for_the_purge_barrier(self, mocker) -> None:
         b, client = _connected(mocker)
         sleep_entered = threading.Event()

@@ -306,7 +306,12 @@ class _SqsQueueLifecycle:
         try:
             with self._condition:
                 while self._clearing:
-                    if self._clearing_owner == owner_thread:
+                    # A clear draining this thread's outer operation cannot
+                    # finish until its callback returns. Never wait on it here.
+                    if (
+                        self._clearing_owner == owner_thread
+                        or owner_thread in self._active_threads
+                    ):
                         raise QueueError(
                             "SQS queue operation cannot re-enter an active clear_queue."
                         )
@@ -338,16 +343,17 @@ class _SqsQueueLifecycle:
         epoch = 0
         try:
             with self._condition:
+                # Check before waiting: an existing clear may be draining us.
+                if owner_thread in self._active_threads:
+                    raise QueueError(
+                        "Cannot clear SQS queue re-entrantly from an active operation."
+                    )
                 while self._clearing:
                     if self._clearing_owner == owner_thread:
                         raise QueueError(
                             "SQS clear_queue is already active on this thread."
                         )
                     self._condition.wait()
-                if self._active_threads.get(owner_thread, 0):
-                    raise QueueError(
-                        "Cannot clear SQS queue re-entrantly from an active operation."
-                    )
                 self._clearing = True
                 self._clearing_owner = owner_thread
                 acquired = True
