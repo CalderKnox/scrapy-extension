@@ -205,6 +205,7 @@ or cancel an SDK call already in progress.
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
+| SQS receives and redelivery | [Distinguish receive waits from visibility leases](#diagnose-sqs-receives). A busy queue lookup or purge can exhaust a pop budget before a receive is sent. |
 | Long Pulsar or RocketMQ receives | The `pop()` timeout. These backends split long finite condition waits to avoid platform `OverflowError`. |
 
 **Treat `deadline-truncated` as a warning about expected backoff, not a latency
@@ -225,6 +226,22 @@ traceback once the drain completes. If the drain deadline expires while a
 signal is pending, the signal still wins and carries a static note that the
 deadline expired; ordinary exceptions propagate unchanged instead of being
 misreported as a backend timeout.
+
+### Diagnose SQS receives
+
+**An empty pop means no delivery, not necessarily an empty queue.** Check
+whether the backend could reach `ReceiveMessage` before changing settings.
+
+| Symptom | Check first |
+|---|---|
+| Empty result without a receive | Another caller may be resolving the queue URL, or a [clear](#clear-an-sqs-queue) may be pending. `timeout=0` skips either wait. A timed call returns empty if it cannot enter in time. Neither case creates a receipt. |
+| Receive lasts longer than requested | A positive remainder rounds **up** to whole seconds, capped at 20. Check native SDK timeouts and retries separately. Even a short poll can perform network I/O. |
+| Work reappears during a download | Set `SCRAPY_SQS_VISIBILITY_TIMEOUT` above the slowest expected pop-to-response time. This lease starts on delivery and is not renewed automatically. |
+
+For example, if queue lookup and ownership verification take 2.25 seconds
+of a 3-second `pop()` or `pop_with_ack()`, SQS gets `WaitTimeSeconds=1`.
+If setup uses all 3 seconds and the queue is available, the backend still
+tries once with `WaitTimeSeconds=0`. Neither path changes `VisibilityTimeout`.
 
 ## Operate Pulsar receive pumps
 
@@ -811,19 +828,37 @@ prefer a maintained storage backend when that dependency posture is unacceptable
   or nack every token first. If a worker is being reset, disconnect so RabbitMQ
   requeues its deliveries, reconnect, and only then retry clear. In-flight work
   on another logical queue does not block the target.
-- SQS queue clear is synchronous at the library boundary but takes at least 60
-  seconds after the PurgeQueue RPC. Budget that interval in maintenance and
-  shutdown deadlines. Same-queue traffic waits; unrelated SQS queues continue.
-  `clear_queue()` is refused on the reactor thread and retires that queue's
-  locally tracked delivery tokens. PurgeQueue does not remove messages already
-  in flight (not visible); those deliveries may reappear after their visibility
-  timeout. Stop or settle in-flight work before clearing, or treat post-clear
-  redeliveries as expected. Interrupted waits roll back the queue lifecycle
-  barrier and its active-operation counts instead of pinning the queue.
+- Amazon SQS purge includes in-flight messages. [Stop all producers and allow
+  for the post-request window](#clear-an-sqs-queue) before resuming writes.
 - Elasticsearch queue/set/storage clear uses delete-by-query with a
   no-replay client view. A timed-out, malformed, or partially failed response
   raises the corresponding `*OutcomeIndeterminateError`; reconcile counts or
   documents before retrying, because a clear may have committed partially.
+
+### Clear an SQS queue
+
+**Use purge only to discard work.** Amazon SQS
+[`PurgeQueue`](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_PurgeQueue.html)
+deletes in-flight messages as well as visible ones. It cannot stop code already
+processing a delivery. A visibility lease does not protect work from purge.
+
+1. **Pause writers across all clients.** Drain and settle any work to keep,
+   then stop consumers. The local barrier cannot stop another process from
+   sending messages that SQS may delete during the purge.
+2. **Call `clear_queue()` off the reactor thread.** Budget for ongoing calls
+   to finish, the purge RPC, and **at least 60 seconds after the RPC**. Same-queue
+   sends, depth checks and settlement on this backend wait. [Receives](#diagnose-sqs-receives)
+   can time out. Other queues stay available.
+3. **Check the outcome before restarting.** A lost response does not prove the
+   purge failed. Keep writers paused and reconcile the queue before retrying;
+   another purge could discard fresh work. Pre-purge local receipts are retired
+   and cannot be reused to settle messages.
+
+| Interruption or error | What happens |
+|---|---|
+| A clear is still waiting for admitted operations to finish | An interrupt cancels the reservation. No purge was sent and the queue epoch is unchanged. |
+| A callback tries to wait for a clear that is waiting for that callback | The nested operation raises `QueueError` instead of deadlocking. Move it outside the callback. |
+| The purge request or safety wait raises `KeyboardInterrupt` or `SystemExit` | The backend completes the remaining window, then re-raises the first signal. It does not repeat the purge. A forced process exit cannot preserve a local barrier. |
 
 ## Ack and durability matrix
 
@@ -1090,9 +1125,8 @@ budget must cover an SQS long poll, SDK retries, and any active 60-second purge
 barrier. A live `connect()` is idempotent. Apply endpoint, region, prefix, or
 visibility changes with an explicit `disconnect()` / `connect()` sequence;
 receipt tokens from the retired generation are locally stale and must never be
-replayed through the replacement client. Interrupted waits roll back the queue
-lifecycle barrier and active-operation accounting rather than pinning
-same-queue operations.
+replayed through the replacement client. For interruption handling before and
+after a purge request, see [Clear an SQS queue](#clear-an-sqs-queue).
 
 SQS and DynamoDB region names accept lowercase ASCII, hyphen-delimited,
 multi-label forms used across AWS partitions and ending in a numeric label (for

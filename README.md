@@ -178,16 +178,13 @@ opposite action—does not issue another broker call. A client failure raises
 `QueueError` and leaves the same token retryable. The token path is independent
 of the legacy `pop()` / tokenless settlement slot.
 
-**SQS clear barrier**: `clear_queue()` waits at least 60 seconds after the
-PurgeQueue RPC because AWS may delete messages sent during that asynchronous
-window. Operations on the same physical queue wait behind the barrier; other
-queues remain live. Even an ambiguous purge failure waits out the window before
-raising `QueueError`, and it retires cached delivery tokens for that queue so
-stale receipts are never settled after the purge. The call is refused on the
-reactor thread. PurgeQueue does not remove messages already in flight (not
-visible); those deliveries may reappear after their visibility timeout. Stop or
-settle in-flight work before clearing, or treat post-clear redeliveries as
-expected.
+**SQS: stop all writers and drain work you need to keep before clearing.**
+Unlike RabbitMQ, Amazon SQS purges in-flight messages too. It can also delete
+new sends during the purge. Run `clear_queue()` off the reactor thread and
+allow at least 60 seconds **after** the purge request, even if the response
+is lost or the call is interrupted. The barrier protects only this backend's
+operations on the target queue, not other workers. See the
+[SQS clearing procedure](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#clear-an-sqs-queue).
 
 ### Queue depth and storage limits
 
@@ -1106,11 +1103,15 @@ SCRAPY_SQS_ENDPOINT_URL = "http://localhost:4566"  # optional standalone overrid
 SCRAPY_SQS_VISIBILITY_TIMEOUT = 300
 ```
 
+**Set visibility for processing time, not polling time.** The backend does not
+renew the visibility lease. Set it above the longest expected time from pop to
+downloader response. Explicit nack makes the message immediately visible
+(`VisibilityTimeout=0`). A separate [receive budget](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-sqs-receives)
+covers setup, waiting behind a purge, and long polling. An empty pop does not
+prove the queue is drained.
+
 Standalone mode defaults an omitted endpoint to loopback LocalStack. To use
-real AWS, set `SCRAPY_SQS_MODE = "cloud"` and leave the endpoint unset. The
-visibility lease is not auto-renewed; size it above the maximum expected
-pop-to-downloader-response time. Explicit nack makes the message immediately
-visible (`VisibilityTimeout=0`).
+real AWS, set `SCRAPY_SQS_MODE = "cloud"` and leave the endpoint unset.
 
 Region names use a future-compatible ASCII structural check. Multi-label region
 identifiers used across AWS partitions, such as `us-gov-west-1`,

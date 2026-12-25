@@ -23,9 +23,12 @@ successfully can still miss the existing backlog if its queue names changed.
 **What changes without a data migration:**
 
 - **[Queue timeouts](../docs/05-runbooks/runbook.md#timeout-ownership):** backend
-  setup and lock waits now count against timed work-stealing and throttled pops.
-  Priority scans and delayed publication also reduce the remaining wait. Keep
-  driver timeouts in place: a pop deadline cannot interrupt a backend call.
+  setup and lock waits now count against timed work-stealing, throttled and SQS
+  pops. Priority scans and delayed publication also reduce the remaining wait.
+  Keep driver timeouts in place: a pop deadline cannot interrupt a backend call.
+- **[SQS maintenance](../docs/05-runbooks/runbook.md#clear-an-sqs-queue):** stop
+  all writers before clearing. Amazon SQS purges in-flight messages too. Allow
+  the full minute after the request, even if interrupted.
 - **[Delivery and shutdown](#fixed):** Kafka ignores another backend's delivery
   token. Timed work stealing resumes at the first missed peer. A queued close
   stops new pipeline work.
@@ -464,15 +467,12 @@ before allowing a new worker to consume the backlog.
   the token to a retryable state and retain diagnostic in-flight tracking.
   Token-aware pops no longer populate the legacy last-message slot; callers
   using `pop_with_ack()` must settle the returned token explicitly.
-- **SQS `clear_queue()` is now a real completion barrier and takes at least 60
-  seconds.** AWS PurgeQueue can keep deleting newly sent messages during that
-  window, so same-queue operations wait while clear is active; unrelated queues
-  remain available. A possibly accepted purge that returns an error also waits
-  out the window before raising, and delivery tokens from the prior queue epoch
-  are retired without another broker call. PurgeQueue does not remove messages
-  already in flight (not visible); those deliveries may reappear after their
-  visibility timeout. Stop or settle in-flight work before clearing, or treat
-  post-clear redeliveries as expected.
+- **SQS `clear_queue()` takes at least 60 seconds after the purge request.**
+  Run it off the reactor thread. It retires old local receipts and blocks
+  same-queue sends and settlement on this backend. Receives can time out;
+  unrelated queues remain available. The barrier does not protect producers
+  using other clients. Contrary to earlier guidance, Amazon SQS includes
+  in-flight messages in a purge and can delete new sends during that minute.
 - **Workers reject null and empty queue identity stamps.**
   When identity checks apply, only envelopes with both fields absent qualify
   as unstamped legacy data. A partial pair, `null`, an empty string or a
@@ -1101,6 +1101,17 @@ before allowing a new worker to consume the backlog.
   - A catch-up scan after a full rotation still releases overdue requests
     without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
+  - **SQS receives share one wait budget.** `pop()` and `pop_with_ack()` count
+    URL resolution, ownership checks and purge contention before rounding the
+    remaining long poll up to whole seconds (maximum 20). A busy lookup or
+    purge no longer blocks a zero-timeout call. An expired admission returns
+    empty without a receive; an available queue still gets a short poll.
+  - **SQS clears no longer deadlock on callback reentry.** A callback that
+    would wait for a clear draining its own operation gets `QueueError`.
+    After a purge attempt the barrier now survives `KeyboardInterrupt` and
+    `SystemExit`, re-raising the first signal after the remaining window.
+    A lost response still raises `QueueError` after the full window if no
+    signal intervenes.
   - **Priority queues no longer start a fresh timeout after scanning.** `pop`
     and `pop_with_ack` deduct backend acquisition and the first scan from the
     wait on the highest bucket. They still check lower buckets if the budget

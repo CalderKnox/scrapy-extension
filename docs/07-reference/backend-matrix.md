@@ -47,7 +47,15 @@ selected for set or storage components; bind them with
 
 All bundled queue backends declare concurrent-ack support. A third-party deferred-ack backend must explicitly declare this capability when `CONCURRENT_REQUESTS > 1`.
 
-`clear_queue()` is bounded by backend capabilities: Kafka, Pulsar, and RocketMQ reject it with `QueueError` (no safe bundled purge); RabbitMQ refuses while the target queue has local unsettled deliveries; SQS waits out the 60-second purge window and refuses reactor-thread calls; Memcached allows server-wide `clear_storage(None)` only with `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL`. Elasticsearch queue pops quarantine structurally identified corrupt payload hits within a bounded 32-record-per-pop budget.
+## Before clearing data
+
+| Backend | What to check |
+|---|---|
+| Kafka, Pulsar, RocketMQ | `clear_queue()` raises `QueueError`. Use broker administration or drain the queue. |
+| RabbitMQ | Settle local deliveries for the target queue first. The backend refuses to purge while any remain. |
+| Amazon SQS | [Pause writers and drain needed work](../05-runbooks/runbook.md#clear-an-sqs-queue). Purge includes in-flight messages. Run off the reactor and allow 60 seconds after the request. |
+| Elasticsearch | A normal queue pop can quarantine up to 32 structurally identified corrupt records per call. See [safe clearing](../05-runbooks/runbook.md#safe-clearing) for ambiguous delete-by-query failures. |
+| Memcached | Server-wide `clear_storage(None)` requires `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL`. |
 
 ## Examples
 

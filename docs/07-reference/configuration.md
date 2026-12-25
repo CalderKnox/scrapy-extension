@@ -341,7 +341,7 @@ Direct Memcached storage keys (and clear prefixes) are limited to 250 bytes
 | `SCRAPY_SQS_AWS_SECRET_ACCESS_KEY` | unset | AWS secret access key (`SecretStr`; must pair with key ID). |
 | `SCRAPY_SQS_QUEUE_NAME_PREFIX` | `scrapy-` | Prefix applied to physical queue names. |
 | `SCRAPY_SQS_QUEUE_NAME_GENERATION` | `v2` | `v2` or migration-only `legacy_v1`. |
-| `SCRAPY_SQS_VISIBILITY_TIMEOUT` | `300` | Redelivery visibility lease seconds (`1..43200`). |
+| `SCRAPY_SQS_VISIBILITY_TIMEOUT` | `300` | Seconds a received message stays hidden (`1..43200`). No automatic renewal. This does not control [receive waits](../05-runbooks/runbook.md#diagnose-sqs-receives) or the [purge window](../05-runbooks/runbook.md#clear-an-sqs-queue). |
 
 #### DynamoDB (`SCRAPY_DYNAMODB_`)
 

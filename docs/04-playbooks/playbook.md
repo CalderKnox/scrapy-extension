@@ -268,7 +268,7 @@ managers.
 | rabbitmq | ✔ | — | — | standalone, cluster, mirrored_queues | token (delivery_tag + channel generation) | durable push receipt; clear refuses with pending deliveries |
 | rocketmq | ✔ | — | — | standalone, cluster, cloud | token (message + consumer generation) | gRPC **proxy** endpoint `:8081` (not NameServer 9876); broker `--enable-proxy`; Set/Storage rejected at config time |
 | pulsar | ✔ | — | — | standalone, cluster | token (MessageId) | Shared subscription; `queue_len` raises `NotImplementedError` |
-| sqs | ✔ | — | — | standalone (LocalStack), cloud | token (receipt_handle); ack=delete, nack=visibility 0 | payload ceiling 786,432 raw bytes (three quarters of the 1 MiB MessageBody limit after base64); clear sleeps the 60s purge window |
+| sqs | ✔ | — | — | standalone (LocalStack), cloud | token (receipt_handle); ack=delete, nack=visibility 0 | payload ceiling 786,432 raw bytes (three quarters of the 1 MiB MessageBody limit after base64); [purge includes in-flight messages](../05-runbooks/runbook.md#clear-an-sqs-queue) |
 | memcached | — | — | ✔ | standalone | — | storage-only; relative TTL > 30 days converted to absolute exptime; values that would exceed `2**32 - 1` are rejected before I/O; `clear_storage(None)` needs `allow_flush_all=True` |
 | dynamodb | — | — | ✔ | standalone (LocalStack), cloud | — | storage-only; items ≤ 400 KiB; app-level TTL checked on read |
 
