@@ -279,6 +279,30 @@ def test_pop_timeout_rescans_own_and_all_peers_before_returning_empty():
     assert timeouts[4:] == [0.0, 0.0, 0.0]
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_early_empty_own_wait_never_blocks_on_the_rescan_lock(mocker, method):
+    """A driver can return early while a different caller begins a peer scan."""
+    strategy, backend = _strategy(peer_ids=("w2",))
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.return_value = 100.0
+    gate = mocker.patch.object(strategy, "_steal_lock")
+    gate.acquire.side_effect = [True, False, False]
+    empty = None if method == "pop" else (None, None)
+    poll = getattr(backend, method)
+    poll.return_value = empty
+
+    assert getattr(strategy, method)("q", timeout=1.0) == empty
+    own = strategy._own_queue("q")
+    assert poll.call_args_list == [
+        mocker.call(own, 0.0),
+        mocker.call(strategy._worker_queue("q", "w2"), 0.05),
+        mocker.call(own, 1.0),
+        mocker.call(own, 0.0),
+    ]
+    assert gate.acquire.call_args_list == [mocker.call(blocking=False)] * 2
+    gate.release.assert_called_once_with()
+
+
 def test_pop_rechecks_peers_after_blocking_own_timeout():
     """R77: after the blocking pop on own times out empty, pop must re-scan own
     + all peers non-blocking before returning None -- otherwise an item a peer
@@ -571,11 +595,43 @@ def test_pop_blocking_fallback_on_own_when_timeout():
     qb.pop.side_effect = [None, None, None, b"arrived"]
     item = s.pop("q", timeout=5.0)
     assert item == b"arrived"
-    # 3 non-blocking (own + 2 peers) + 1 blocking (own, full timeout).
+    # Own probe, two bounded peer probes, then the remaining wait on own.
     assert qb.pop.call_count == 4
     final_queue, final_timeout = qb.pop.call_args_list[3].args
     assert final_queue == s._own_queue("q")
     assert 0 < final_timeout <= 5.0
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize("peers", [(), ("w2",)], ids=["own-wait", "peer-wait"])
+@pytest.mark.parametrize("lookup_cost", [0.75, 1.0, 1.25])
+def test_backend_lookup_spends_the_steal_budget(mocker, method, peers, lookup_cost):
+    manager = MagicMock()
+    backend = MagicMock()
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.return_value = 100.0
+
+    def acquire():
+        clock.monotonic.return_value += lookup_cost
+        return backend
+
+    manager.get_queue_backend.side_effect = acquire
+    strategy = WorkStealingQueueStrategy(
+        manager, worker_id="w1", peer_ids=peers, steal_timeout=2.0
+    )
+    empty = None if method == "pop" else (None, None)
+    delivery = b"" if method == "pop" else (b"", "receipt")
+    poll = getattr(backend, method)
+    poll.side_effect = [empty, delivery]
+
+    result = getattr(strategy, method)("q", timeout=1.0)
+    manager.get_queue_backend.assert_called_once_with()
+    expected = [mocker.call(strategy._own_queue("q"), 0.0)]
+    if lookup_cost < 1.0:
+        target = "w2" if peers else "w1"
+        expected.append(mocker.call(strategy._worker_queue("q", target), 0.25))
+    assert poll.call_args_list == expected
+    assert result == (delivery if lookup_cost < 1.0 else empty)
 
 
 def test_peer_probes_and_fallback_share_one_total_timeout_budget(mocker):

@@ -10,7 +10,7 @@ queues (round-robin, short timeout each) when own is empty.
 Worker IDs are explicit in v1 (``worker_id`` + ``peer_ids`` config). A future
 v2 may use a StorageBackend heartbeat registry for dynamic peer discovery.
 
-``pop`` semantics:
+Both pop methods share one timeout starting before backend lookup:
 1. Non-blocking check of own queue (``timeout=0``). Hit → return.
 2. Round-robin steal across ``peer_ids``. Each probe is capped by
    ``steal_timeout`` and the caller's remaining total timeout; ``timeout=0``
@@ -18,7 +18,8 @@ v2 may use a StorageBackend heartbeat registry for dynamic peer discovery.
    the stolen peer. If the deadline cuts a scan short, the next scan starts
    at the first unprobed peer.
 3. If all empty and budget remains: one blocking pop on the own queue using
-   only that remaining budget.
+   only that remaining budget. If empty, rescan own and peers once without
+   waiting for either the steal lock or deliveries.
 
 All payload state lives backend-side. The in-process steal cursor is only a
 fairness hint, so resetting it on restart cannot lose or duplicate a message;
@@ -55,7 +56,11 @@ from scrapy_extension.queue.strategies.base import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from scrapy_extension.backends.connectors import ConnectionManager
+
+_Delivery = tuple[bytes | None, object | None]
 
 #: Default per-peer steal-pop timeout (50ms — cheap probe).
 DEFAULT_STEAL_TIMEOUT: float = 0.05
@@ -270,11 +275,8 @@ class WorkStealingQueueStrategy(QueueStrategy):
         The lock remains held across peer backend probes because concurrent
         steal scans must serialize: they share the round-robin cursor, and a
         second scanner cannot issue a peer probe while the first is in flight.
-        A ``timeout=0`` caller never waits for a contended scan; it skips peer
-        probes and returns through the non-blocking path. A timed pop waits at
-        most its remaining caller budget. An uncontended acquisition takes the
-        fast non-blocking path so the caller-supplied timeout reaches the
-        blocking own-queue fallback unchanged.
+        The first scan can wait for the lock only within the caller's budget.
+        A zero-timeout pop and the final rescan skip contended peers.
         """
         if self._steal_lock.acquire(blocking=False):
             return True
@@ -337,143 +339,71 @@ class WorkStealingQueueStrategy(QueueStrategy):
         )
 
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
-        """Own queue first; steal from peers round-robin; final blocking fallback.
+        """Check own queue first, then steal from peers within one timeout."""
+        return self._pop_with_stealing(queue_name, timeout, with_ack=False)[0]
 
-        Args:
-            queue_name: The logical queue name.
-            timeout: Seconds to block on own queue if both own and all peers empty.
+    def pop_with_ack(self, queue_name: str, timeout: float = 0.0) -> _Delivery:
+        """Keep the delivery token bound to the issuing backend and worker queue."""
+        return self._pop_with_stealing(queue_name, timeout, with_ack=True)
 
-        Returns:
-            The next item (own or stolen), or None if everything empty.
-        """
+    def _pop_with_stealing(
+        self, queue_name: str, timeout: float, *, with_ack: bool
+    ) -> _Delivery:
         timeout = normalize_queue_timeout(timeout)
         self._require_queue_name(queue_name)
-        qb = self._connection_manager.get_queue_backend()
-        own = self._own_queue(queue_name)
         deadline = time.monotonic() + timeout if timeout > 0 else None
-
-        # 1. Non-blocking check of own queue.
-        item = qb.pop(own, 0.0)
-        if item is not None:
-            return item
-
-        # 2. Round-robin steal from peers.
-        n_peers = len(self._peer_ids)
-        if n_peers and self._acquire_steal_lock(deadline):
-            try:
-                for i in range(n_peers):
-                    idx = (self._steal_idx + i) % n_peers
-                    peer = self._peer_ids[idx]
-                    remaining = self._remaining_timeout(deadline)
-                    if deadline is not None and remaining <= 0:
-                        # Resume here so short timeouts cannot starve later peers.
-                        self._steal_idx = idx
-                        break
-                    peer_timeout = min(self._steal_timeout, remaining)
-                    item = qb.pop(self._worker_queue(queue_name, peer), peer_timeout)
-                    if item is not None:
-                        # Advance cursor PAST the peer we stole from, so the next steal
-                        # round starts at the next peer (fair round-robin).
-                        self._steal_idx = (idx + 1) % n_peers
-                        return item
-            finally:
-                self._steal_lock.release()
-            # All peers empty — fall through.
-
-        # 3. Blocking fallback on own queue honoring caller's wait contract.
-        remaining = self._remaining_timeout(deadline)
-        if remaining > 0:
-            item = qb.pop(own, remaining)
-            if item is not None:
-                return item
-            # A peer queue may have received an item during the blocking wait
-            # on own; re-scan own + all peers non-blocking so the caller's
-            # "next ready item or None if empty" contract holds (R84 sibling).
-            item = qb.pop(own, 0.0)
-            if item is not None:
-                return item
-            if n_peers and self._acquire_steal_lock(deadline):
-                # Keep the rescan on the same round-robin rotation as the
-                # steal phase: starting at ``_steal_idx`` and advancing past the
-                # stolen peer prevents a peer that arrives during the blocking
-                # wait from being favored over the rotation cursor on every pop.
-                try:
-                    for i in range(n_peers):
-                        idx = (self._steal_idx + i) % n_peers
-                        peer = self._peer_ids[idx]
-                        candidate = qb.pop(self._worker_queue(queue_name, peer), 0.0)
-                        if candidate is not None:
-                            self._steal_idx = (idx + 1) % n_peers
-                            return candidate
-                finally:
-                    self._steal_lock.release()
-        return None
-
-    def pop_with_ack(
-        self, queue_name: str, timeout: float = 0.0
-    ) -> tuple[bytes | None, object | None]:
-        """Own queue first, steal from peers, then blocking fallback -- via
-        ``pop_with_ack`` so the MQ per-message ack token threads through (#28).
-        Mirrors ``pop`` but returns ``(data, token)``.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self._require_queue_name(queue_name)
-        qb = self._connection_manager.get_queue_backend()
+        backend = self._connection_manager.get_queue_backend()
         own = self._own_queue(queue_name)
-        deadline = time.monotonic() + timeout if timeout > 0 else None
-        data, token = self._pop_backend_instance_with_ack(qb, own, 0.0)
-        # Token-only broker tombstones still need BackendQueue._pop settlement.
+
+        def poll(physical: str, wait: float) -> _Delivery:
+            if with_ack:
+                return self._pop_backend_instance_with_ack(backend, physical, wait)
+            return backend.pop(physical, wait), None
+
+        data, token = self._scan(queue_name, own, poll, deadline)
         if data is not None or token is not None:
-            return (data, token)
-        n_peers = len(self._peer_ids)
-        if n_peers and self._acquire_steal_lock(deadline):
-            try:
-                for i in range(n_peers):
-                    idx = (self._steal_idx + i) % n_peers
-                    peer = self._peer_ids[idx]
-                    remaining = self._remaining_timeout(deadline)
-                    if deadline is not None and remaining <= 0:
-                        # Resume here so short timeouts cannot starve later peers.
-                        self._steal_idx = idx
-                        break
-                    peer_timeout = min(self._steal_timeout, remaining)
-                    data, token = self._pop_backend_instance_with_ack(
-                        qb,
-                        self._worker_queue(queue_name, peer),
-                        peer_timeout,
-                    )
-                    if data is not None or token is not None:
-                        self._steal_idx = (idx + 1) % n_peers
-                        return (data, token)
-            finally:
-                self._steal_lock.release()
+            return data, token
         remaining = self._remaining_timeout(deadline)
-        if remaining > 0:
-            data, token = self._pop_backend_instance_with_ack(qb, own, remaining)
-            if data is not None or token is not None:
-                return (data, token)
-            # A peer queue may have received an item during the blocking wait
-            # on own; re-scan own + all peers non-blocking so the caller's
-            # "next ready item or None if empty" contract holds (R84 sibling).
-            data, token = self._pop_backend_instance_with_ack(qb, own, 0.0)
-            if data is not None or token is not None:
-                return (data, token)
-            if n_peers and self._acquire_steal_lock(deadline):
-                try:
-                    for i in range(n_peers):
-                        idx = (self._steal_idx + i) % n_peers
-                        peer = self._peer_ids[idx]
-                        pdata, ptoken = self._pop_backend_instance_with_ack(
-                            qb,
-                            self._worker_queue(queue_name, peer),
-                            0.0,
-                        )
-                        if pdata is not None or ptoken is not None:
-                            self._steal_idx = (idx + 1) % n_peers
-                            return (pdata, ptoken)
-                finally:
-                    self._steal_lock.release()
-        return (None, None)
+        if remaining <= 0.0:
+            return None, None
+        data, token = poll(own, remaining)
+        if data is not None or token is not None:
+            return data, token
+        # A peer may have received work during the own-queue wait. Even if
+        # the driver returned early, the rescan must not wait on the cursor.
+        return self._scan(queue_name, own, poll, deadline=None)
+
+    def _scan(
+        self,
+        queue_name: str,
+        own: str,
+        poll: Callable[[str, float], _Delivery],
+        deadline: float | None,
+    ) -> _Delivery:
+        """Check own without the lock; serialize only the round-robin peer scan."""
+        data, token = poll(own, 0.0)
+        if data is not None or token is not None:
+            return data, token
+        n_peers = len(self._peer_ids)
+        if not n_peers or not self._acquire_steal_lock(deadline):
+            return None, None
+        try:
+            for offset in range(n_peers):
+                idx = (self._steal_idx + offset) % n_peers
+                remaining = self._remaining_timeout(deadline)
+                if deadline is not None and remaining <= 0.0:
+                    # Resume at the first unprobed peer on the next call.
+                    self._steal_idx = idx
+                    break
+                peer = self._worker_queue(queue_name, self._peer_ids[idx])
+                data, token = poll(peer, min(self._steal_timeout, remaining))
+                # A token-only tombstone is a successful steal, not an empty poll.
+                if data is not None or token is not None:
+                    self._steal_idx = (idx + 1) % n_peers
+                    return data, token
+        finally:
+            self._steal_lock.release()
+        return None, None
 
     def queue_len(self, queue_name: str) -> int:
         """Return backlog across every queue this worker is able to consume."""
