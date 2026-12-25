@@ -26,6 +26,9 @@ successfully can still miss the existing backlog if its queue names changed.
   setup and lock waits now count against timed work-stealing, throttled and SQS
   pops. Priority scans and delayed publication also reduce the remaining wait.
   Keep driver timeouts in place: a pop deadline cannot interrupt a backend call.
+- **[RabbitMQ deliveries](../docs/05-runbooks/runbook.md#clear-a-rabbitmq-queue):**
+  keep a token for each overlapping delivery. Settle outstanding work before
+  clearing. Never retry a tokenless acknowledgement on a replacement channel.
 - **[SQS maintenance](../docs/05-runbooks/runbook.md#clear-an-sqs-queue):** stop
   all writers before clearing. Amazon SQS purges in-flight messages too. Allow
   the full minute after the request, even if interrupted.
@@ -415,9 +418,9 @@ before allowing a new worker to consume the backlog.
   excludes unacknowledged messages, which could previously be nacked after a
   successful clear and resurrect pre-clear work. Exact per-queue pending counts
   now block purge until every local delivery is acked/nacked, or until a
-  disconnect lets the broker requeue it for a post-reconnect purge. Channel
-  operations and purge share a linearization lock; unrelated queues do not
-  block one another. Token-aware pops no longer populate the legacy ack slot.
+  disconnect lets the broker requeue it for a post-reconnect purge. A pending
+  delivery on another queue does not prevent the purge, but operations on the
+  same channel still serialize. Token-aware pops do not fill the legacy slot.
 - **RabbitMQ connections now have explicit generations.** Calling `connect()`
   on a healthy backend is idempotent instead of replacing and leaking the live
   Pika session. Connection candidates remain private until fully prepared;
@@ -1101,6 +1104,18 @@ before allowing a new worker to consume the backlog.
   - A catch-up scan after a full rotation still releases overdue requests
     without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
+  - **RabbitMQ operations no longer switch channels during admission.** A
+    reconnect between the health check and the operation now raises
+    `QueueError` rather than redirecting a receive, purge or settlement.
+    Even an empty get reports a detected channel change.
+  - **RabbitMQ callbacks cannot settle the same delivery twice or bypass
+    purge checks.** Legacy ack and nack now release the original queue’s
+    pending count without erasing a newer delivery. A conflicting same-queue
+    get or clear from a callback raises `QueueError`.
+  - **[RabbitMQ polling retries](../docs/05-runbooks/runbook.md#diagnose-rabbitmq-polls)
+    share the remaining budget.** Channel contention reduces the next event
+    wait, capped at 50 ms. A tiny positive timeout no longer rounds away on
+    an unchanged clock. The first get still serializes with purge.
   - **SQS receives share one wait budget.** `pop()` and `pop_with_ack()` count
     URL resolution, ownership checks and purge contention before rounding the
     remaining long poll up to whole seconds (maximum 20). A busy lookup or

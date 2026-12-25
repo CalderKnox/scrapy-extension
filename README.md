@@ -164,13 +164,13 @@ offsets, so it cannot provide the queue abstraction's safe-clear boundary.
 Stop producers/consumers and use an operator-controlled Kafka maintenance or
 drain workflow instead.
 
-**RabbitMQ clear barrier**: broker purge removes ready messages, not
-unacknowledged deliveries. `clear_queue()` therefore fails before purge while
-that logical queue has any locally issued, unsettled delivery. Ack/nack those
-tokens first; after disconnect, reconnect before clearing so the broker has
-requeued the old deliveries. Operations and purge are serialized at the channel
-boundary, while in-flight deliveries on unrelated queues do not block the
-target clear.
+**RabbitMQ: settle the target queue’s deliveries before clearing.** Purge
+removes ready messages, not unacknowledged deliveries. `clear_queue()` refuses
+while this backend has unsettled work on that queue. Use `pop_with_ack()` for
+overlapping deliveries: `pop()` remembers only the last one across **all**
+queues on the backend. Never replay a tokenless ack or nack after reconnecting.
+See [safe clearing](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#clear-a-rabbitmq-queue)
+and [polling during contention](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-rabbitmq-polls).
 
 **Pulsar token settlement**: each token returned by `pop_with_ack()` accepts
 one successful ACK or NACK. Repeating that action—or racing it with the

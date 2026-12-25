@@ -1215,16 +1215,24 @@ reserved capability-domain marker and would also remove queue and set
 documents. Keep the marker in each new collection; deleting it removes the
 cross-component/process ownership fence until the next successful connection.
 
-RabbitMQ `clear_queue()` now fails with `QueueError` when the target queue has
-an unacknowledged local delivery. RabbitMQ purge only removes ready messages;
-allowing a later nack would otherwise resurrect work from before the clear.
-Direct callers must retain and settle every token before clearing. To abandon a
-worker's deliveries, disconnect, wait for the broker to requeue them, reconnect,
-and then retry clear. A pending delivery on another queue does not block the
-target queue. Push failures from both `push()` and the scheduler's direct
-durability-receipt path now use a fixed redacted `QueueError` (no driver or
-input text, no chained cause); only the internal durability-policy rejection is
-passed through as a non-failure that leaves the source token replayable.
+**RabbitMQ: check direct callers, not stored messages.** No data migration
+is needed. If you use the backend directly:
+
+- **Keep the token when deliveries overlap.** Use `pop_with_ack()` and pass
+  `token=` to `ack()` or `nack()`. A tokenless call targets only the latest
+  legacy delivery across the backend. Do not replay it after a reconnect.
+- **Move clearing out of delivery callbacks.** [Settle the target queue’s
+  deliveries](../../05-runbooks/runbook.md#clear-a-rabbitmq-queue) before
+  `clear_queue()`. A conflicting same-queue callback now raises `QueueError`
+  instead of bypassing the purge check.
+- **Review timing assumptions.** [Polling retries](../../05-runbooks/runbook.md#diagnose-rabbitmq-polls)
+  now spend the remaining timeout on channel contention and event waits.
+  The first probe still serializes with purge, even at zero timeout.
+
+Push failures from both `push()` and the scheduler's direct durability-receipt
+path use a fixed redacted `QueueError` (no driver or input text, no chained
+cause); only the internal durability-policy rejection is passed through as a
+non-failure that leaves the source token replayable.
 
 RabbitMQ no longer treats repeated `connect()` as an implicit session
 replacement. A healthy call is idempotent, and queue durability, auto-delete,

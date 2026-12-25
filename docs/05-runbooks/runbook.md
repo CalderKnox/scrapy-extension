@@ -205,6 +205,7 @@ or cancel an SDK call already in progress.
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
+| RabbitMQ polling | [Check channel contention and the first get](#diagnose-rabbitmq-polls). Even `timeout=0` can wait behind a purge. |
 | SQS receives and redelivery | [Distinguish receive waits from visibility leases](#diagnose-sqs-receives). A busy queue lookup or purge can exhaust a pop budget before a receive is sent. |
 | Long Pulsar or RocketMQ receives | The `pop()` timeout. These backends split long finite condition waits to avoid platform `OverflowError`. |
 
@@ -226,6 +227,23 @@ traceback once the drain completes. If the drain deadline expires while a
 signal is pending, the signal still wins and carries a static note that the
 deadline expired; ordinary exceptions propagate unchanged instead of being
 misreported as a backend timeout.
+
+### Diagnose RabbitMQ polls
+
+**Separate the first probe from retries.** Both `pop()` and `pop_with_ack()`
+make one synchronous `basic_get` on an available connection. `timeout=0`
+skips waiting for new work, not waiting for the channel or the broker reply.
+
+| Symptom | What to do |
+|---|---|
+| A zero-timeout pop is slow | Check for a [purge](#clear-a-rabbitmq-queue), another operation on the same channel, or a slow queue declaration. Raising the pop timeout will not speed up the first probe. |
+| A timed poll stops after one empty get | Check how much time setup and the first get took. Reacquiring the channel for a retry uses the same budget. An empty result does not establish that the queue is drained. |
+| `QueueError` reports a connection change | Retry the **pop** through the normal queue loop. Do not repeat a tokenless ack or nack: the new channel can reuse the old tag for different work. |
+
+For example, if setup and the first get take 65 ms of a 100 ms budget and
+reacquiring the channel takes another 20 ms, the next event wait gets at most
+15 ms, not a fresh 50 ms. Each event wait is capped at 50 ms and followed by
+one probe. Keep any delivery from that probe even if the deadline has passed.
 
 ### Diagnose SQS receives
 
@@ -823,17 +841,37 @@ prefer a maintained storage backend when that dependency posture is unacceptable
   `clear_queue()` raises `QueueError` (RocketMQ also raises it while
   disconnected). Use broker-native administration or drain the backlog before
   stopping traffic.
-- RabbitMQ queue purge does not include unacknowledged deliveries. The backend
-  rejects `clear_queue()` while the target queue has local in-flight work; ack
-  or nack every token first. If a worker is being reset, disconnect so RabbitMQ
-  requeues its deliveries, reconnect, and only then retry clear. In-flight work
-  on another logical queue does not block the target.
+- RabbitMQ purge removes only ready messages. [Settle outstanding deliveries
+  first](#clear-a-rabbitmq-queue) so old work cannot return after clearing.
 - Amazon SQS purge includes in-flight messages. [Stop all producers and allow
   for the post-request window](#clear-an-sqs-queue) before resuming writes.
 - Elasticsearch queue/set/storage clear uses delete-by-query with a
   no-replay client view. A timed-out, malformed, or partially failed response
   raises the corresponding `*OutcomeIndeterminateError`; reconcile counts or
   documents before retrying, because a clear may have committed partially.
+
+### Clear a RabbitMQ queue
+
+**Pause producers and consumers across workers before purging.** RabbitMQ
+does not purge unacknowledged deliveries. A later nack or channel close can
+put those messages back. The backend checks only its own outstanding work.
+
+1. **Finish work you need to keep.** For overlapping deliveries, retain each
+   `pop_with_ack()` token and pass it back to the issuing backend. Ack finished
+   work. Nack requeues a message, so a subsequent purge can discard it.
+2. **Resolve any outstanding deliveries.** If a worker lost its tokens, stop
+   it or disconnect, allow the broker to requeue its deliveries, then reconnect.
+   Do not use a tokenless ack to recover a lost token. It applies only to the
+   last legacy `pop()` on that backend, even across queue names.
+3. **Call `clear_queue()` outside callbacks.** Check the result before resuming
+   traffic. A replacement channel can reuse tag numbers. If the connection
+   changed, verify the target queue and outstanding work before trying again.
+
+| Symptom | What to do |
+|---|---|
+| `QueueError` mentions in-flight deliveries | Check unsettled work on the target queue, including failed settlements. The diagnostic token set is capped; its size is not a count of outstanding deliveries. |
+| `QueueError` mentions re-entry | Let the callback return. Do not purge during a get or start another get or purge on the same queue inside a purge. |
+| Another queue seems to delay the clear | An unsettled delivery on that queue does not block the purge. A synchronous operation using the same channel can still delay it. |
 
 ### Clear an SQS queue
 
@@ -1144,9 +1182,9 @@ and cannot resurrect the backend. Replacing an already unhealthy published
 session closes the old channel and connection before the new candidate is
 created, allowing RabbitMQ to recover unacknowledged deliveries. A concurrent
 connect also waits for disconnect to finish retiring published handles before
-it constructs the successor. Treat a `QueueError` from a timed pop during
-reconnect as an interrupted operation and retry through the caller's normal
-queue loop. Both `push()` and the scheduler's direct durability-receipt path
+it constructs the successor. A [poll interrupted by reconnect](#diagnose-rabbitmq-polls)
+raises `QueueError` rather than switching channels, even at zero timeout.
+Both `push()` and the scheduler's direct durability-receipt path
 redact driver failures to a fixed `QueueError` without copying input or broker
 text; only the internal durability-policy rejection is passed through as a
 non-failure.

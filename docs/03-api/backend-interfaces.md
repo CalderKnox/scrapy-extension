@@ -124,16 +124,34 @@ Bundled backends split into two families:
 
 - **Atomic-pop** — Redis, MongoDB, ElasticSearch. Pop removes the item in one
   step; `pop_with_ack()` returns `(item, None)` and `ack()` / `nack()` are no-ops.
-- **Deferred-ack** — Kafka, RabbitMQ, RocketMQ, Pulsar, SQS. Pop yields a
-  message that must be acked before its visibility/invisibility window elapses
-  (at-least-once redelivery). Each backend tracks a per-message token that
-  rides in `request.meta["_backend_ack_token"]` so `ack`/`nack` settle the
-  *specific* message, not merely the last-popped one.
+- **Deferred-ack** — Kafka, RabbitMQ, RocketMQ, Pulsar, SQS. The broker may
+  redeliver unsettled work. The scheduler carries each delivery’s token in
+  `request.meta["_backend_ack_token"]` so `ack`/`nack` settle the *specific*
+  message, not merely the last-popped one. Redelivery conditions vary by
+  broker: RabbitMQ delivery tags belong to a channel, while SQS receipts
+  have a visibility timeout.
 
 The scheduler raises `ConfigurationError` for a backend with
 `requires_ack and not supports_concurrent_ack` under `CONCURRENT_REQUESTS > 1`,
 unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` opts out. No bundled backend can
 hit this gate — it is a defensive backstop for third-party implementations.
+
+### RabbitMQ direct callers
+
+**Use `pop_with_ack()` for overlapping deliveries.** Pass the returned token
+back to the issuing backend. `pop()` has one legacy slot per backend, not per
+queue. A tokenless `ack()` or `nack()` acts on that slot; the `queue_name`
+argument does not select a delivery.
+
+- **Polling:** `timeout=0` requests one probe. [The first probe and purge
+  serialize](../05-runbooks/runbook.md#diagnose-rabbitmq-polls); the timeout
+  limits retries, not synchronous broker calls.
+- **Reconnect:** an operation that detects a channel change during admission
+  raises `QueueError` rather than using the replacement. An old token passed
+  to a later call on a new channel is ignored.
+- **Clearing:** [settle outstanding deliveries](../05-runbooks/runbook.md#clear-a-rabbitmq-queue)
+  on the target queue first. A callback cannot start a conflicting same-queue
+  get or purge inside an active purge, or purge during delivery registration.
 
 ## `SetBackend` — membership operations
 
