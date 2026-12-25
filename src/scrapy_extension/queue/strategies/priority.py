@@ -14,10 +14,9 @@ zero, so zero maps to the middle bucket; positive/negative finite values move
 toward the high/low end and saturate at the configured bounds. Integers too
 large to convert to a finite float are rejected with ``ValueError``.
 
-``pop`` scans ``p0, p1, …, p(N-1)`` non-blocking and returns the first non-empty
-level's item. If all levels are empty AND ``timeout > 0``, one blocking pop on
-``p0`` (the highest-priority bucket) follows — this preserves the caller's
-"wait for an item" contract without multiplying the wait across N levels.
+Both pop methods scan ``p0, p1, …, p(N-1)`` without waiting. If all levels
+are empty, only the remaining timeout can be spent waiting on ``p0``. An
+empty wait triggers one more non-blocking scan for arrivals in other buckets.
 
 All state lives backend-side (no in-process holding); ``snapshot`` returns
 ``None`` and ``restore`` is a no-op (ABC defaults).
@@ -32,6 +31,7 @@ __all__ = [
 ]
 
 import math
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from scrapy_extension.queue.strategies._names import (
@@ -47,11 +47,13 @@ from scrapy_extension.queue.strategies.base import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from scrapy_extension.backends.connectors import ConnectionManager
 
 #: Default discrete priority-bucket count (high / normal / low).
 DEFAULT_PRIORITY_LEVELS: int = 3
-#: Hard cap on bucket fan-out (each pop/len/clear performs one RPC per bucket).
+#: Hard cap on fan-out (a full scan makes one probe per bucket).
 MAX_PRIORITY_LEVELS: int = 256
 
 
@@ -248,75 +250,51 @@ class PriorityQueueStrategy(QueueStrategy):
         )
 
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
-        """Scan levels high-priority-first; fall through to a blocking wait on p0.
-
-        Non-blocking scan of ``p0..p(N-1)`` returns the first non-empty level's
-        item. If all are empty AND ``timeout > 0``, one blocking ``pop(p0, timeout)``
-        follows so the caller's wait contract is honored without multiplying the
-        wait across N levels.
-
-        Args:
-            queue_name: The logical queue name.
-            timeout: Seconds to block on ``p0`` if the non-blocking scan is empty.
-
-        Returns:
-            The next highest-priority item, or None if all levels empty.
-        """
-        timeout = normalize_queue_timeout(timeout)
-        self._require_queue_name(queue_name)
-        qb = self._connection_manager.get_queue_backend()
-        for level in range(self._levels):
-            item = qb.pop(self._bucket_queue(queue_name, level), 0.0)
-            if item is not None:
-                return item
-        if timeout > 0:
-            item = qb.pop(self._bucket_queue(queue_name, 0), timeout)
-            if item is not None:
-                return item
-            # A lower-priority bucket may have received an item during the
-            # blocking wait on p0; re-scan all levels non-blocking so the
-            # caller's "next ready item or None if empty" contract holds.
-            for level in range(self._levels):
-                candidate = qb.pop(self._bucket_queue(queue_name, level), 0.0)
-                if candidate is not None:
-                    return candidate
-        return None
+        """Return the first ready payload, highest-priority bucket first."""
+        return self._pop_by_priority(queue_name, timeout, with_ack=False)[0]
 
     def pop_with_ack(
         self, queue_name: str, timeout: float = 0.0
     ) -> tuple[bytes | None, object | None]:
-        """Scan levels high-priority-first via ``pop_with_ack``, threading the MQ
-        per-message ack token (#28). Mirrors ``pop`` but returns ``(data, token)``
-        so MQ backends paired with the priority strategy keep per-message ack
-        correlation (previously the token was silently None).
-        """
+        """Preserve the delivery token from the physical bucket that issued it."""
+        return self._pop_by_priority(queue_name, timeout, with_ack=True)
+
+    def _bucket_probes(
+        self, timeout: float, started: float | None
+    ) -> Iterator[tuple[int, float]]:
+        """Yield (level, wait) lazily so the initial scan counts against timeout."""
+        # Always visit lower buckets, even if an earlier RPC used the budget.
+        for level in range(self._levels):
+            yield level, 0.0
+        if started is None:
+            return
+        remaining = timeout - (monotonic() - started)
+        if remaining <= 0.0:
+            return
+        yield 0, remaining
+        # An item may have arrived in any bucket during the empty p0 wait.
+        for level in range(self._levels):
+            yield level, 0.0
+
+    def _pop_by_priority(
+        self, queue_name: str, timeout: float, *, with_ack: bool
+    ) -> tuple[bytes | None, object | None]:
         timeout = normalize_queue_timeout(timeout)
         self._require_queue_name(queue_name)
-        qb = self._connection_manager.get_queue_backend()
-        for level in range(self._levels):
-            physical_queue = self._bucket_queue(queue_name, level)
-            data, token = self._pop_backend_instance_with_ack(qb, physical_queue, 0.0)
-            # Token-only broker tombstones still need BackendQueue._pop settlement.
-            if data is not None or token is not None:
-                return (data, token)
-        if timeout > 0:
-            data, token = self._pop_backend_instance_with_ack(
-                qb,
-                self._bucket_queue(queue_name, 0),
-                timeout,
-            )
-            if data is not None or token is not None:
-                return (data, token)
-            # A lower-priority bucket may have received an item during the
-            # blocking wait on p0; re-scan all levels non-blocking so the
-            # caller's "next ready item or None if empty" contract holds.
-            for level in range(self._levels):
-                pdata, ptoken = self._pop_backend_instance_with_ack(
-                    qb, self._bucket_queue(queue_name, level), 0.0
+        started = monotonic() if timeout > 0.0 else None
+        backend = self._connection_manager.get_queue_backend()
+        for level, wait in self._bucket_probes(timeout, started):
+            physical = self._bucket_queue(queue_name, level)
+            if with_ack:
+                data, token = self._pop_backend_instance_with_ack(
+                    backend, physical, wait
                 )
-                if pdata is not None or ptoken is not None:
-                    return (pdata, ptoken)
-        return (None, None)
+            else:
+                data, token = backend.pop(physical, wait), None
+            # Token-only broker tombstones still require settlement.
+            if data is not None or token is not None:
+                return data, token
+        return None, None
 
     def queue_len(self, queue_name: str) -> int:
         """Sum the lengths of all priority buckets.

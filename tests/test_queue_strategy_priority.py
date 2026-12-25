@@ -4,7 +4,7 @@ Covers:
 - Arbitrary signed Scrapy priority → level mapping
 - Saturation at the configured high/low buckets
 - Pop scans p0..p(N-1), returns first non-empty
-- Pop falls through to blocking wait on level 0 when all empty + timeout > 0
+- Only the unspent timeout can be used to wait on level 0 after an empty scan
 - queue_len sums all levels
 - clear clears all levels
 - snapshot/restore ABC defaults (None / no-op — state is backend-side)
@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import scrapy_extension.queue.strategies.priority as priority_module
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.queue.strategies.priority import PriorityQueueStrategy
 
@@ -104,21 +105,78 @@ def test_pop_with_ack_binds_token_to_physical_bucket_and_issuer():
     assert backend.ack_calls == [("q:p0", "token:q:p0")]
 
 
-def test_pop_with_ack_uses_one_blocking_fallback_after_empty_scan():
-    s, qb = _strategy(levels=3)
-    qb.pop_with_ack.side_effect = [
-        (None, None),
-        (None, None),
-        (None, None),
-        (b"arrived", "token"),
-    ]
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(priority_module, "monotonic", lambda: now[0])
+    return now
 
-    assert s.pop_with_ack("q", timeout=2.5) == (b"arrived", "token")
-    assert qb.pop_with_ack.call_count == 4
-    assert qb.pop_with_ack.call_args_list[-1].args == (
-        s._bucket_queue("q", 0),
-        2.5,
-    )
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_backend_acquisition_uses_the_same_budget_as_the_scan(clock, method):
+    manager = MagicMock()
+    backend = MagicMock()
+
+    def acquire():
+        clock[0] += 0.75
+        return backend
+
+    manager.get_queue_backend.side_effect = acquire
+    strategy = PriorityQueueStrategy(manager, levels=1)
+    empty = None if method == "pop" else (None, None)
+    delivery = b"" if method == "pop" else (b"", None)
+    poll = getattr(backend, method)
+    poll.side_effect = [empty, delivery]
+
+    assert getattr(strategy, method)("q", timeout=1.0) == delivery
+    manager.get_queue_backend.assert_called_once_with()
+    assert [call.args[1] for call in poll.call_args_list] == [0.0, 0.25]
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("probe_cost", "remaining"),
+    [(0.0, 2.5), (0.75, 1.0), (1.25, 0.0), (1.5, 0.0)],
+    ids=["instant", "partial", "at-deadline", "over-budget"],
+)
+def test_priority_scan_spends_the_blocking_budget(clock, method, probe_cost, remaining):
+    s, qb = _strategy(levels=2)
+    empty = None if method == "pop" else (None, None)
+    delivery = b"arrived" if method == "pop" else (b"arrived", "token")
+    calls = []
+
+    def poll(name, wait):
+        calls.append((name, wait))
+        if wait > 0.0:
+            return delivery
+        clock[0] += probe_cost
+        return empty
+
+    getattr(qb, method).side_effect = poll
+    result = getattr(s, method)("q", timeout=2.5)
+    first = s._bucket_queue("q", 0)
+    expected = [(first, 0.0), (s._bucket_queue("q", 1), 0.0)]
+    if remaining > 0.0:
+        expected.append((first, remaining))
+    assert calls == expected
+    assert result == (delivery if remaining > 0.0 else empty)
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_expired_budget_still_checks_the_last_bucket(clock, method):
+    s, qb = _strategy(levels=2)
+    empty = None if method == "pop" else (None, None)
+    delivery = b"ready" if method == "pop" else (b"ready", "token")
+
+    def poll(name, wait):
+        assert wait == 0.0
+        if name == s._bucket_queue("q", 0):
+            clock[0] += 2.0
+            return empty
+        return delivery
+
+    getattr(qb, method).side_effect = poll
+    assert getattr(s, method)("q", timeout=1.0) == delivery
 
 
 @pytest.mark.parametrize(
@@ -150,6 +208,7 @@ def test_pop_with_ack_uses_one_blocking_fallback_after_empty_scan():
         ),
     ],
 )
+@pytest.mark.usefixtures("clock")
 def test_pop_with_ack_preserves_token_only_delivery_from_every_branch(
     branch, responses, expected_level, expected_timeout
 ):
@@ -482,39 +541,43 @@ def test_colon_bearing_queue_name_keeps_published_bucket_name():
     assert s._bucket_queue("jobs:a", 1) == "jobs:a:p1"
 
 
-def test_pop_returns_none_when_all_levels_empty_no_timeout():
-    """All levels empty, timeout=0 → scans all levels, returns None."""
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_zero_timeout_scans_once_without_reading_the_clock(monkeypatch, method):
     s, qb = _strategy(levels=3)
-    qb.pop.return_value = None
-    assert s.pop("q") is None
-    assert qb.pop.call_count == 3  # scanned all 3 levels non-blocking
+    clock = MagicMock()
+    monkeypatch.setattr(priority_module, "monotonic", clock)
+    empty = None if method == "pop" else (None, None)
+    poll = getattr(qb, method)
+    poll.return_value = empty
 
-
-def test_pop_timeout_rescans_all_levels_before_returning_empty():
-    """A lower bucket arriving during the p0 wait is not silently missed."""
-    s, qb = _strategy(levels=2)
-    qb.pop.side_effect = [None, None, None, None, None]
-
-    assert s.pop("q", timeout=2.5) is None
-    assert qb.pop.call_count == 5
-    assert [call.args[1] for call in qb.pop.call_args_list] == [
-        0.0,
-        0.0,
-        2.5,
-        0.0,
-        0.0,
+    assert getattr(s, method)("q", timeout=0.0) == empty
+    assert [call.args for call in poll.call_args_list] == [
+        (s._bucket_queue("q", level), 0.0) for level in range(3)
     ]
+    clock.assert_not_called()
 
 
-def test_pop_blocking_fallback_on_level_zero_when_timeout():
-    """All empty + timeout > 0 → non-blocking scan + 1 blocking pop on p0."""
-    s, qb = _strategy(levels=3)
-    qb.pop.side_effect = [None, None, None, b"arrived"]
-    item = s.pop("q", timeout=5.0)
-    assert item == b"arrived"
-    # 3 non-blocking scans (all None) + 1 blocking pop on p0 with full timeout.
-    assert qb.pop.call_count == 4
-    assert qb.pop.call_args_list[3].args == (s._bucket_queue("q", 0), 5.0)
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_empty_blocking_wait_gets_one_zero_wait_rescan(clock, method):
+    s, qb = _strategy(levels=2)
+    empty = None if method == "pop" else (None, None)
+    calls = []
+
+    def poll(name, wait):
+        calls.append((name, wait))
+        clock[0] += wait or 0.25
+        return empty
+
+    getattr(qb, method).side_effect = poll
+    assert getattr(s, method)("q", timeout=2.5) == empty
+    first, second = (s._bucket_queue("q", level) for level in range(2))
+    assert calls == [
+        (first, 0.0),
+        (second, 0.0),
+        (first, 2.0),
+        (first, 0.0),
+        (second, 0.0),
+    ]
 
 
 def test_pop_skip_blocking_when_scan_finds_item():
