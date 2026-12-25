@@ -46,10 +46,13 @@ class _PopBudget:
         """Always try once. Never read the clock while handing off a held lock."""
         if lock.acquire(blocking=False):
             return True
+        return self.wait(lambda seconds: lock.acquire(timeout=seconds))
+
+    def wait(self, attempt: Callable[[float], bool]) -> bool:
+        """Wait for a lock or notification, splitting oversized finite waits."""
         remaining = self.remaining()
-        # Keep finite waits bounded even on platforms with a small timeout limit.
         while remaining > threading.TIMEOUT_MAX:
-            if lock.acquire(timeout=threading.TIMEOUT_MAX):
+            if attempt(threading.TIMEOUT_MAX):
                 return True
             remaining = self.remaining()
-        return remaining > 0.0 and lock.acquire(timeout=remaining)
+        return remaining > 0.0 and attempt(remaining)

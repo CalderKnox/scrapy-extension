@@ -1345,6 +1345,126 @@ class TestSqsPushPop:
             QueueUrl="https://sqs/test", ReceiptHandle="receipt"
         )
 
+    @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+    @pytest.mark.parametrize("timeout", [0.0, 2.0])
+    def test_receive_skips_busy_url_resolution_after_budget(
+        self, mocker, method, timeout
+    ) -> None:
+        backend, client = _connected(mocker)
+        generation = backend._generation
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        lock = mocker.MagicMock()
+        lock.acquire.return_value = False
+        generation.queue_resolution_locks["jobs"] = lock
+        client.receive_message.return_value = {}
+
+        result = getattr(backend, method)("jobs", timeout=timeout)
+
+        assert result == (None if method == "pop" else (None, None))
+        attempts = [mocker.call(blocking=False)]
+        if timeout:
+            attempts.append(mocker.call(timeout=timeout))
+        assert lock.acquire.call_args_list == attempts
+        lock.release.assert_not_called()
+        client.get_queue_url.assert_not_called()
+        client.receive_message.assert_not_called()
+        assert generation.active_leases == 0
+        assert not backend._in_flight
+        assert backend._last_receipt is None
+
+    @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+    def test_receive_shares_wait_across_resolution_and_purge(
+        self, mocker, method
+    ) -> None:
+        backend, client = _connected(mocker)
+        generation = backend._generation
+        url = "https://sqs/test"
+        lifecycle = backend._queue_lifecycle_for_generation(generation, url)
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        lock = mocker.MagicMock()
+        generation.queue_resolution_locks["jobs"] = lock
+        waits = []
+
+        def acquire(*, blocking=True, timeout=None):
+            if not blocking:
+                return False
+            assert timeout == 4.0
+            clock.monotonic.return_value += 1.0
+            # The other resolver published a verified URL before handing off.
+            generation.queue_urls["jobs"] = url
+            return True
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            assert len(waits) <= 2
+            clock.monotonic.return_value += 1.25
+            if len(waits) == 2:  # first notification did not end the purge
+                lifecycle._clearing = False
+                lifecycle._clearing_owner = None
+            return True
+
+        lock.acquire.side_effect = acquire
+        lifecycle._clearing = True
+        lifecycle._clearing_owner = -1
+        lifecycle.epoch = 1
+        mocker.patch.object(lifecycle._condition, "wait", wait)
+        client.receive_message.return_value = {
+            "Messages": [{"Body": "eA==", "ReceiptHandle": "receipt"}]
+        }
+        result = getattr(backend, method)("jobs", timeout=4.0)
+
+        assert waits == [3.0, 1.75]
+        lock.release.assert_called_once_with()
+        client.get_queue_url.assert_not_called()
+        assert client.receive_message.call_args.kwargs["WaitTimeSeconds"] == 1
+        if method == "pop":
+            assert result == b"x"
+            assert backend._last_receipt_epoch == 1
+        else:
+            assert result[0] == b"x"
+            assert result[1].queue_epoch == 1
+        assert lifecycle._active_operations == 0
+        assert generation.active_leases == 0
+
+    @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+    def test_receive_cannot_outwait_its_budget_during_purge(
+        self, mocker, method
+    ) -> None:
+        backend, client = _connected(mocker)
+        generation = backend._generation
+        url = backend._queue_url("jobs")
+        lifecycle = backend._queue_lifecycle_for_generation(generation, url)
+        clock = mocker.patch.object(sqs_mod, "time")
+        clock.monotonic.return_value = 100.0
+        waits = []
+
+        def expire(timeout=None):
+            assert timeout is not None
+            assert len(waits) < 3
+            waits.append(timeout)
+            clock.monotonic.return_value += timeout
+            return False
+
+        mocker.patch.object(lifecycle._condition, "wait", expire)
+        lifecycle._clearing = True
+        lifecycle._clearing_owner = -1
+        empty = None if method == "pop" else (None, None)
+        receive = getattr(backend, method)
+        assert receive("jobs") == empty
+        assert waits == []
+        assert receive("jobs", timeout=0.5) == empty
+        assert waits == [0.5]
+        assert receive("jobs", timeout=threading.TIMEOUT_MAX + 2.0) == empty
+        assert waits == [0.5, threading.TIMEOUT_MAX, 2.0]
+        client.receive_message.assert_not_called()
+        assert lifecycle._clearing
+        assert lifecycle._active_operations == 0
+        assert generation.active_leases == 0
+        assert not backend._in_flight
+        assert backend._last_receipt is None
+
     def test_pop_caps_wait_at_20(self, mocker) -> None:
         b, client = _connected(mocker)
         client.receive_message.return_value = {}
@@ -1697,7 +1817,7 @@ class TestSqsLenClear:
             QueueUrl="https://sqs/qB-url", ReceiptHandle="rh-b"
         )
 
-    @pytest.mark.parametrize("nested", ["queue_len", "clear_queue"])
+    @pytest.mark.parametrize("nested", ["queue_len", "clear_queue", "pop"])
     def test_active_operation_cannot_wait_for_a_clear_draining_it(
         self, mocker, nested
     ) -> None:
@@ -1793,13 +1913,19 @@ class TestSqsLenClear:
         )
 
         clear_thread.start()
-        assert sleep_entered.wait(timeout=2)
-        push_thread.start()
-        assert push_reached_lifecycle.wait(timeout=2)
-        client.send_message.assert_not_called()
-        release_sleep.set()
-        clear_thread.join(timeout=2)
-        push_thread.join(timeout=2)
+        try:
+            assert sleep_entered.wait(timeout=2)
+            push_thread.start()
+            assert push_reached_lifecycle.wait(timeout=2)
+            assert b.pop("queue1") is None
+            assert b.pop_with_ack("queue1", timeout=0.01) == (None, None)
+            client.receive_message.assert_not_called()
+            client.send_message.assert_not_called()
+        finally:
+            release_sleep.set()
+            clear_thread.join(timeout=2)
+            if push_thread.ident is not None:
+                push_thread.join(timeout=2)
 
         assert not clear_thread.is_alive()
         assert not push_thread.is_alive()

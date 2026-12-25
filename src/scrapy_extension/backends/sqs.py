@@ -29,7 +29,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
@@ -277,6 +277,10 @@ def _validate_pop_arguments(
     _normalize_pop_timeout(timeout)
 
 
+class _ReceiveBusy(Exception):
+    """The receive budget expired before admission, not during SDK I/O."""
+
+
 class _SqsQueueLifecycle:
     """Shared-operation/exclusive-clear barrier for one physical queue."""
 
@@ -298,8 +302,10 @@ class _SqsQueueLifecycle:
         self.epoch = 0
 
     @contextmanager
-    def operation(self) -> Generator[int, None, None]:
-        """Enter a normal operation, waiting only for a destructive clear."""
+    def operation(
+        self, *, budget: _PopBudget | None = None
+    ) -> Generator[int, None, None]:
+        """Enter a normal operation; only receives can time out behind a clear."""
         owner_thread = threading.get_ident()
         acquired = False
         epoch = 0
@@ -315,7 +321,10 @@ class _SqsQueueLifecycle:
                         raise QueueError(
                             "SQS queue operation cannot re-enter an active clear_queue."
                         )
-                    self._condition.wait()
+                    if budget is None:
+                        self._condition.wait()
+                    elif not budget.wait(self._condition.wait):
+                        raise _ReceiveBusy
                 self._active_operations += 1
                 self._active_threads[owner_thread] = (
                     self._active_threads.get(owner_thread, 0) + 1
@@ -925,6 +934,7 @@ class SqsBackend(Backend, QueueBackend):
         queue_name: str,
         *,
         operation: str,
+        budget: _PopBudget | None = None,
     ) -> str:
         """Resolve a QueueUrl through one generation and cache it there."""
         _validate_key_name(queue_name, "queue_name")
@@ -940,7 +950,11 @@ class SqsBackend(Backend, QueueBackend):
         # Only callers resolving the same logical queue serialize across network
         # I/O. The generation cache lock remains a short dict critical section so
         # a slow qA lookup cannot delay an already-issued qB acknowledgement.
-        with resolution_lock:
+        if budget is None:
+            resolution_lock.acquire()
+        elif not budget.acquire(resolution_lock):
+            raise _ReceiveBusy
+        try:
             with generation.cache_lock:
                 cached = generation.queue_urls.get(queue_name)
                 if cached is not None:
@@ -1004,6 +1018,8 @@ class SqsBackend(Backend, QueueBackend):
             with generation.cache_lock:
                 generation.queue_urls[queue_name] = url
             return url
+        finally:
+            resolution_lock.release()
 
     @staticmethod
     def _verify_v2_queue_owner(
@@ -1121,23 +1137,13 @@ class SqsBackend(Backend, QueueBackend):
                 wait up to whole seconds (maximum 20; 0 = short poll).
 
         Returns:
-            The message bytes, or None if no message arrived.
+            The message bytes, or None if admission timed out or no message arrived.
 
         Raises:
             QueueError: If the receive fails.
             ValueError: If queue_name contains invalid characters.
         """
-        url, body, receipt, _epoch, _token = self._receive(
-            queue_name, timeout, record_legacy=True
-        )
-        if body is None:
-            return None
-        # Track the URL the message arrived FROM, so legacy ack deletes the
-        # right queue (round-2 C3 fix). receipt is non-None when body is non-None.
-        # receipt is non-None when body is non-None (invariant from _receive);
-        # bandit B101 accepted — invariant check, not a security control.
-        assert receipt is not None  # noqa: S101  # nosec B101
-        return body
+        return self._receive(queue_name, timeout)[0]
 
     @queue_operation_error_boundary(
         "pop",
@@ -1165,18 +1171,13 @@ class SqsBackend(Backend, QueueBackend):
 
         Returns:
             ``(body, token)`` where ``token`` is a :class:`_SqsAckToken`, or
-            ``(None, None)`` when the queue is empty.
+            ``(None, None)`` if admission timed out or no message arrived.
 
         Raises:
             QueueError: If the receive fails.
             ValueError: If queue_name contains invalid characters.
         """
-        _url, body, _receipt, _epoch, token = self._receive(
-            queue_name, timeout, issue_token=True
-        )
-        if body is None or token is None:
-            return (None, None)
-        return (body, token)
+        return self._receive(queue_name, timeout, issue_token=True)
 
     def _track_in_flight(self, token: _SqsAckToken) -> None:
         """Add ``token`` to the diagnostic in-flight set, bounded.
@@ -1338,35 +1339,22 @@ class SqsBackend(Backend, QueueBackend):
         queue_name: str,
         timeout: float,
         *,
-        record_legacy: bool = False,
         issue_token: bool = False,
-    ) -> tuple[str, bytes | None, str | None, int, _SqsAckToken | None]:
-        """Fetch one message from ``queue_name``; shared by pop and pop_with_ack.
-
-        Args:
-            queue_name: Name of the queue (validated here).
-            timeout: Wait budget in seconds. After setup, round the remaining
-                wait up to whole seconds (maximum 20; 0 = short poll).
-
-        Returns:
-            ``(queue_url, body, receipt_handle, queue_epoch, token)``. ``body``
-            and ``receipt_handle`` are both ``None`` when the queue is empty.
-            ``token`` is populated only when ``issue_token`` is true.
-
-        Raises:
-            QueueError: If the receive fails at the SQS layer.
-            ValueError: If queue_name contains invalid characters.
-        """
+    ) -> tuple[bytes | None, _SqsAckToken | None]:
+        """Publish one token or legacy receipt while the queue epoch is pinned."""
         _validate_key_name(queue_name, "queue_name")
         budget = _PopBudget(_normalize_pop_timeout(timeout), time.monotonic)
-        with self._lease_generation("pop", queue_name=queue_name) as generation:
+        with (
+            suppress(_ReceiveBusy),
+            self._lease_generation("pop", queue_name=queue_name) as generation,
+        ):
             if generation is None:  # pragma: no cover - non-token lease is required
                 raise AssertionError("current SQS generation lease returned None")
             url = self._queue_url_for_generation(
-                generation, queue_name, operation="pop"
+                generation, queue_name, operation="pop", budget=budget
             )
             lifecycle = self._queue_lifecycle_for_generation(generation, url)
-            with lifecycle.operation() as epoch:
+            with lifecycle.operation(budget=budget) as epoch:
                 try:
                     wait = min(budget.remaining_seconds(), _MAX_WAIT_SECONDS)
                     resp = generation.client.receive_message(
@@ -1383,7 +1371,7 @@ class SqsBackend(Backend, QueueBackend):
                     ) from e
                 messages = resp.get("Messages") or []
                 if not messages:
-                    return (url, None, None, epoch, None)
+                    return None, None
                 msg = messages[0]
                 receipt = msg.get("ReceiptHandle")
                 if not isinstance(receipt, str) or not receipt:
@@ -1421,22 +1409,23 @@ class SqsBackend(Backend, QueueBackend):
                         queue_name=queue_name,
                         operation="pop",
                     )
-                if record_legacy:
+                if not issue_token:
                     with self._in_flight_lock:
                         self._last_receipt = (url, receipt)
                         self._last_receipt_epoch = epoch
                         self._last_receipt_generation_key = generation.key
-                token: _SqsAckToken | None = None
-                if issue_token:
-                    token = _SqsAckToken(
-                        queue_url=url,
-                        receipt_handle=receipt,
-                        generation_key=generation.key,
-                        queue_epoch=epoch,
-                        owner=self,
-                    )
-                    self._add_in_flight(token)
-                return (url, body, receipt, epoch, token)
+                    return body, None
+                token = _SqsAckToken(
+                    queue_url=url,
+                    receipt_handle=receipt,
+                    generation_key=generation.key,
+                    queue_epoch=epoch,
+                    owner=self,
+                )
+                self._add_in_flight(token)
+                return body, token
+        # Admission timed out. No broker receive took place and no receipt changed.
+        return None, None
 
     @queue_operation_error_boundary(
         "ack",
@@ -1631,11 +1620,12 @@ class SqsBackend(Backend, QueueBackend):
     def clear_queue(self, queue_name: str) -> None:
         """Purge the SQS queue and wait out AWS's destructive async window.
 
-        AWS documents that PurgeQueue can keep deleting old and newly sent
-        messages for up to 60 seconds. This method holds a per-queue lifecycle
-        lock and does not report success (or a possibly ambiguous failure) until
-        that full window has elapsed. Push/pop/depth/settlement operations for the
-        same physical queue wait behind the barrier; unrelated queues remain live.
+        AWS can delete in-flight messages and new sends for up to 60 seconds.
+        Once the RPC is attempted, keep this backend's barrier through the full
+        post-call window, even on an ambiguous failure or process interrupt.
+        Same-queue receives can time out behind it; sends, depth and settlement
+        wait. A callback cannot wait for a clear that is draining its caller.
+        Unrelated queues remain live.
 
         Args:
             queue_name: Name of the queue.
