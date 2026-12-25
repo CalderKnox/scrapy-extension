@@ -12,9 +12,9 @@ Layout:
 - Overflow heap (``(ready_at, seq, item, priority)``) for delays longer than
   one wheel rotation — graceful degradation to Delay's behavior.
 
-``push``: ``delay ≤ wheel_duration`` → slot index
-``ceil(ready_at * ticks_per_second) % wheel_size``; ``delay > wheel_duration`` →
-overflow heap. ``delay ≤ 0`` → straight to the live queue.
+``push``: short delays use the first tick at or after ``ready_at``, modulo
+``wheel_size``. Delays longer than one rotation use the overflow heap. A zero
+effective delay goes straight to the live queue.
 
 ``pop``: advance the wheel by draining every slot from ``_last_tick+1`` to
 ``now_tick`` (capped to one full rotation), then drain due overflow, then pop
@@ -200,19 +200,24 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
             raise ValueError("clock must return a finite value")
         return normalized
 
-    def _tick_at(self, timestamp: float) -> int:
-        """Convert a timestamp to its wheel tick without accepting overflow."""
+    def _tick_at(self, timestamp: float, *, round_up: bool = False) -> int:
+        """Round down for the clock and up for an item's release."""
         scaled = timestamp * self._ticks_per_second
         if not math.isfinite(scaled):
-            raise ValueError(f"clock tick must be finite, got {scaled}")
-        return math.floor(scaled)
+            label = "ready time" if round_up else "clock"
+            raise ValueError(f"{label} tick must be finite, got {scaled}")
+        # Multiplication can move a boundary to either side of its tick
+        # (0.29 * 100 < 29). Compare against the timestamp we advertise,
+        # without treating a float just before or after it as equal.
+        tick = round(scaled)
+        boundary = tick / self._ticks_per_second
+        if round_up:
+            return tick + 1 if timestamp > boundary else tick
+        return tick - 1 if timestamp < boundary else tick
 
     def _slot_at(self, ready_at: float) -> int:
         """Return the first wheel slot whose tick is not before ``ready_at``."""
-        scaled = ready_at * self._ticks_per_second
-        if not math.isfinite(scaled):
-            raise ValueError(f"ready time tick must be finite, got {scaled}")
-        return math.ceil(scaled) % self._wheel_size
+        return self._tick_at(ready_at, round_up=True) % self._wheel_size
 
     def _rebuild_release_heap(self) -> None:
         """Rebuild the derived slot-release heap from current slot minima."""
@@ -422,7 +427,7 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
     # ------------------------------------------------------------------ pop
 
     def _wheel_release_at(self, ready_at: float) -> float:
-        return math.ceil(ready_at * self._ticks_per_second) / self._ticks_per_second
+        return self._tick_at(ready_at, round_up=True) / self._ticks_per_second
 
     def _next_release_at(self) -> float | None:
         """Return the next release using the slot-release heap + overflow head.
@@ -460,6 +465,9 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
             qb = self._connection_manager.get_queue_backend()
             now = self._clock_now()
             now_tick = self._tick_at(now)
+            # A catch-up scan may visit next tick's slot one rotation early.
+            # Only wheel entries due by the last elapsed tick may leave it.
+            wheel_cutoff = min(now, now_tick / self._ticks_per_second)
             # (ready_at, sequence, source, slot, item, priority)
             candidates: list[tuple[float, int, str, int, bytes, float]] = []
             # Original wheel index captured during the scan. Deletions shift
@@ -502,12 +510,7 @@ class TimeWheelQueueStrategy(_DelayedQueueStrategy):
                     entries_iter = ()
                 for index, (entry, sequence) in enumerate(entries_iter):
                     ready_at, item, priority = entry
-                    # A catch-up scan can touch next tick's slot one rotation
-                    # early. Require its release tick, not just the raw delay.
-                    if (
-                        ready_at <= now
-                        and ready_at * self._ticks_per_second <= now_tick
-                    ):
+                    if ready_at <= wheel_cutoff:
                         wheel_origin[(slot, sequence)] = index
                         candidates.append(
                             (

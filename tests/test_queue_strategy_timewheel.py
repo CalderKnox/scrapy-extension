@@ -214,6 +214,39 @@ def test_sub_tick_delay_releases_on_next_tick_not_after_full_rotation():
     qb.push.assert_called_once_with("q", b"soon", 0.0)
 
 
+@pytest.mark.parametrize(
+    ("delay", "release"),
+    [
+        (0.07, 0.07),  # Scaling rounds above tick 7.
+        (0.29, 0.29),  # Scaling rounds below tick 29.
+        (0.17, 0.17),  # The preceding float also scales to 17.
+        (math.nextafter(0.35, math.inf), 0.36),  # Just past tick 35.
+    ],
+)
+@pytest.mark.parametrize("restore", [False, True], ids=["live", "restored"])
+def test_fractional_tick_release_matches_the_advertised_deadline(
+    delay, release, restore
+):
+    def wheel():
+        return _strategy(wheel_size=100, ticks_per_second=100.0, clock_value=0.0)
+
+    s, qb, clock = wheel()
+    s.push("q", b"held", delay=delay)
+    if restore:
+        snapshot = s.snapshot()
+        s, qb, clock = wheel()
+        s.restore(snapshot)
+
+    assert s._next_release_at() == release
+    clock[0] = math.nextafter(release, -math.inf)
+    s.pop("q")
+    qb.push.assert_not_called()
+    clock[0] = release
+    s.pop("q")
+    qb.push.assert_called_once_with("q", b"held", 0.0)
+    assert s._next_release_at() is None
+
+
 def test_negative_monotonic_epoch_uses_floor_for_tick_boundary():
     """Monotonic epochs are arbitrary; negative fractional ticks stay valid."""
     s, qb, clock = _strategy(
