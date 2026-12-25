@@ -1387,21 +1387,18 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ) from e
         # The Lua script returns a 2-element table {status, payload_or_errmsg}
         # so a real payload can never collide with a control signal:
-        #   {0, _}             empty queue          -> None
+        #   {0, false}         empty queue          -> None
         #   {1, payload}       success              -> bytes(payload)
         #   {2, _}             orphaned member      -> DEBUG log, None
         #   {3, errmsg}        structural corruption -> QueueError
-        # redis-py decodes Lua tables as Python lists. A legacy / unexpected
-        # non-list result is treated as corruption (defensive — the script
-        # always returns a list now, but a future edit could regress).
-        if type(result) is not list or len(result) < 2:
+        # Never let a malformed reply authorize another destructive probe.
+        if type(result) is not list or len(result) != 2:
             raise QueueError(
                 "Malformed Redis pop response.",
                 queue_name=queue_name,
                 operation="pop",
             )
-        status = result[0]
-        detail = result[1]
+        status, detail = result
         if type(status) is not int:
             raise QueueError(
                 "Redis pop reported structural corruption.",
@@ -1409,6 +1406,13 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 operation="pop",
             )
         if status == 0:
+            # Lua false may arrive as null or False, not a falsey payload.
+            if detail is not None and detail is not False:
+                raise QueueError(
+                    "Malformed Redis pop response.",
+                    queue_name=queue_name,
+                    operation="pop",
+                )
             return None
         if status == 1:
             # decode_responses=True returns str; normalize to bytes for the queue contract.

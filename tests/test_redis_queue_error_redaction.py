@@ -123,6 +123,37 @@ def test_direct_redis_queue_operations_rebuild_private_error_graphs(
 
 
 @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param([0, None, _MARKER], id="extra-empty-field"),
+        pytest.param([1, b"", _MARKER], id="extra-delivery-field"),
+        pytest.param([2, False, _MARKER], id="extra-orphan-field"),
+        pytest.param([0, b""], id="empty-with-payload"),
+        pytest.param([0, 0], id="integer-is-not-false"),
+    ],
+)
+def test_malformed_pop_cannot_authorize_another_destructive_probe(
+    mocker: Any, method: str, reply: list[object]
+) -> None:
+    backend, client = _connected_backend(mocker)
+    generation = backend._generation
+    assert generation is not None
+    wait = mocker.patch.object(generation.retired, "wait", return_value=False)
+    script = client.register_script.return_value
+    script.side_effect = [reply, [1, b"next"]]
+
+    with pytest.raises(QueueError, match="Malformed Redis pop response") as caught:
+        getattr(backend, method)(_MARKER, timeout=1.0)
+
+    script.assert_called_once()
+    wait.assert_not_called()
+    assert generation.active_leases == 0
+    assert caught.value.operation == "pop"
+    _assert_terminal_queue_error_is_redacted(caught.value, _MARKER)
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
 def test_redis_pop_timeout_validation_happens_before_boundary_io(
     mocker: Any, method: str
 ) -> None:
