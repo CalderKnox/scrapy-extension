@@ -1049,11 +1049,11 @@ Session, Resource, and data-plane-usable Table as one generation. A live
 `connect()` is idempotent; apply endpoint, region, table, or credential-setting
 changes with `disconnect()` / `connect()`. Data-plane calls use the generation's
 thread-safe low-level client (`resource.meta.client`), table lifecycle remains
-on the Resource under the connect lock, and storage calls, health probes, and
-the entire paginated clear are still serialized by the per-instance operation
-lock. Disconnect waits for an admitted call or table creation before closing
-the botocore client, so the shutdown budget must cover SDK retries and a full
-clear. This linearizes clear against writes made through the same backend instance.
+on the Resource under the connect lock, and independent calls may overlap. The
+clear barrier remains exclusive. Disconnect waits for all admitted operations
+and table creation to finish before closing the botocore client, so the shutdown
+budget must cover SDK retries and a full clear. This linearizes clear against
+writes made through the same backend instance.
 Every package `store()` generates `_scrapy_revision` with `uuid.uuid4().hex`;
 the required stored grammar is exactly 32 lowercase hexadecimal characters.
 Clear conditions each deletion on the exact observed revision. A same-key
@@ -1073,12 +1073,12 @@ The backend sends one conditional `DeleteItem(ALL_OLD)` per observed row and
 validates the returned identity; key-only BatchWrite cannot express the revision
 fence and is not used. Botocore owns RPC retries and network timeouts, so
 page/item count and SDK policy determine the unbounded whole-clear and
-disconnect-drain budget. The operation lock covers Scan and deletes so local
-writes cannot interleave. A condition loss, malformed response, or SDK failure
-raises `StorageError` with an explicit possibly-partial contract; after fixing
-the cause, rerun clear as a new idempotent convergence pass rather than
-attempting rollback. Never call `disconnect()` re-entrantly from a synchronous
-logging hook or signal handler; schedule teardown on another thread.
+disconnect-drain budget. The exclusive clear barrier covers Scan and conditional
+deletes, so local writes cannot interleave. A condition loss, malformed response,
+or SDK failure raises `StorageError` with an explicit possibly-partial contract;
+after fixing the cause, rerun clear as a new idempotent convergence pass rather
+than attempting rollback. Never call `disconnect()` re-entrantly from a
+synchronous logging hook or signal handler; schedule teardown on another thread.
 
 The stored schema reserves `_scrapy_revision` alongside `pk`, `value`, and the
 optional `expire_at`. Direct writers must set `_scrapy_revision` to a freshly

@@ -1168,11 +1168,10 @@ the prepared Session/Resource/Table set as one generation. A live `connect()`
 is idempotent; apply endpoint, region, table, or credential-setting changes with
 an explicit `disconnect()` / `connect()`. Data-plane operations (`put_item`,
 `get_item`, `delete_item`, `scan`, clear-fence deletes, and the `DescribeTable`
-health check) run on the generation's thread-safe low-level client; table
-lifecycle stays on the Resource under the connect lock, and the per-instance
-operation lock is retained so calls remain serialized. Disconnect drains an
-admitted operation, then closes that generation's botocore client. Paginated
-clears and lazy TTL cleanup remain on their issuing generation.
+health check) use the generation's thread-safe low-level client and may overlap;
+the clear barrier remains exclusive. Disconnect drains all admitted operations
+before closing that generation's botocore client. Paginated clears and lazy TTL
+cleanup remain on their issuing generation.
 
 The item schema is a string partition key `pk`, binary `value`, optional numeric
 `expire_at`, and package-reserved string `_scrapy_revision`. Every `store()`

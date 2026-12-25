@@ -715,6 +715,7 @@ before allowing a new worker to consume the backlog.
 - **Release installation guidance now matches the delivery channel.** The playbook,
   first-crawl tutorial, and backend matrix use source-checkout or GitHub Release
   artifact paths; this project does not publish to PyPI.
+
 - **Queue strategy guidance now distinguishes state ownership.** The runbook
   identifies process-local scheduling/buffering state separately from backend-side
   `priority` buckets and `work_stealing` payloads, while retaining their topology
@@ -809,10 +810,10 @@ before allowing a new worker to consume the backlog.
     the clear-fence conditional deletes, lazy TTL reaps, and the
     `DescribeTable` health check) goes through it with `TableName` threaded
     from the snapshot. Table lifecycle (create / load / wait-until-exists)
-    stays on the Resource under the connect lock, where it is safe. The
-    global operation lock is retained for now — the lease conversion
-    (the throughput payoff) is phase 2 and stays gated on the integration
-    suite and benchmarks.
+    stays on the Resource under the connect lock, where it is safe. Data-plane
+    calls use that thread-safe low-level client and may overlap; the clear
+    barrier remains exclusive. Disconnect drains all admitted operations before
+    closing the retired client.
   - **Driver-handle close failures have one shared outcome.** The same
     event — a backend driver's `close()` raising — previously produced four
     different behaviors across the ten backends; redis suppressed ordinary

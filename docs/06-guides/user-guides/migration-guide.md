@@ -1344,10 +1344,11 @@ that mutates `DynamoDBSettings` after startup must call `disconnect()` and then
 boto3 Session. Data-plane calls (`put_item`, `get_item`, `delete_item`, `scan`,
 the clear-fence deletes, and the `DescribeTable` health check) run on the
 generation's thread-safe low-level client, while table lifecycle stays on the
-Resource under the connect lock. Shared backend instances still serialize all
-storage operations, including the complete paginated clear, under the
-per-instance operation lock; budget for one in-flight operation per generation.
-Disconnect drains that call and closes the underlying botocore client. Local
+Resource under the connect lock. Shared backend instances allow independent
+data-plane calls to overlap. The complete paginated clear remains exclusive,
+and disconnect drains all admitted operations before closing the client; budget
+for concurrent data-plane work rather than one in-flight operation per
+generation. Clear/store ordering remains serialized at the clear barrier. Local
 clear/store ordering is now linearized.
 Package stores generate `_scrapy_revision` with `uuid.uuid4().hex`; the required
 stored grammar is exactly 32 lowercase hexadecimal characters. This per-write
