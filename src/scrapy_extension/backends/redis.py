@@ -99,8 +99,12 @@ _REDIS_SAFE_CONNECTION_MESSAGES: frozenset[str] = frozenset(
         "Cannot connect to Redis re-entrantly during disconnect.",
     }
 )
+_ORPHAN_LIMIT_MESSAGE = (
+    "Redis queue orphan cleanup limit reached with members remaining."
+)
 _REDIS_SAFE_QUEUE_MESSAGES: frozenset[str] = frozenset(
     {
+        _ORPHAN_LIMIT_MESSAGE,
         "Redis queue push failed.",
         "Redis queue pop failed.",
         "Redis disconnected while waiting to pop from a queue.",
@@ -190,26 +194,26 @@ def _is_falsey_exact_builtin(value: object) -> bool:
 
 
 _POP_LUA = """
-local popped = redis.call('ZPOPMIN', KEYS[1])
-if #popped == 0 then return {0, false} end
-local member = popped[1]
-local score = popped[2]
-local payload = redis.pcall('HGET', KEYS[2], member)
-if type(payload) == 'table' and payload.err then
-  redis.pcall('ZADD', KEYS[1], score, member)
-  return {3, payload.err}
+-- Bound work on the shard even if the entire payload hash is missing.
+local empty_status = 0
+for attempt = 1, 16 do
+  local popped = redis.call('ZPOPMIN', KEYS[1])
+  if #popped == 0 then return {empty_status, false} end
+  local member, score = popped[1], popped[2]
+  local payload = redis.pcall('HGET', KEYS[2], member)
+  if payload ~= false then
+    if type(payload) == 'string' and redis.pcall('HDEL', KEYS[2], member) == 1 then
+      return {1, payload}
+    end
+    -- A command error is not a missing field. Restore the original priority.
+    redis.pcall('ZADD', KEYS[1], score, member)
+    return {3, false}
+  end
+  empty_status = 2
 end
-local deleted = redis.pcall('HDEL', KEYS[2], member)
-if type(deleted) == 'table' and deleted.err then
-  redis.pcall('ZADD', KEYS[1], score, member)
-  return {3, deleted.err}
-end
-if not payload then return {2, false} end
-if type(payload) ~= 'string' then
-  redis.pcall('ZADD', KEYS[1], score, member)
-  return {3, 'unexpected payload type: ' .. type(payload)}
-end
-return {1, payload}
+-- Do not remove the next member merely to find out if the queue is empty.
+if redis.call('ZCARD', KEYS[1]) == 0 then return {2, false} end
+return {4, false}
 """
 
 _PUSH_LUA = """
@@ -1281,26 +1285,23 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         before a separate payload read and could make the message unreachable if
         the worker exited between those operations.
 
-        Three outcomes are distinguished by the pop path:
-
-        - **Empty queue**: the ZSET had no member. Returns ``None`` (no error).
-        - **Orphaned member**: the ZSET referenced a missing sidecar payload.
-          The atomic script removes the stale member and returns ``None`` so a
-          blocking call can continue polling for a valid item.
-        - **Structural corruption**: the Lua script surfaced a payload whose
-          type cannot be normalized to bytes (an invariant violation).
-          Raises ``QueueError`` so the caller can surface it.
+        A missing payload does not mean the queue is empty. Each script checks
+        up to 16 members in priority order, skipping stale entries and consuming
+        at most one live payload. If all 16 are stale and members remain, raise
+        ``QueueError`` rather than report an empty queue or block the shard
+        with an unbounded scan. A failed hash command is not a missing field.
 
         Args:
             queue_name: Name of the queue.
             timeout: Seconds to wait (0 = non-blocking).
 
         Returns:
-            The popped item, or None if the queue is empty or an orphaned member
-            was discarded and no valid item was available before the deadline.
+            The popped item (including empty bytes), or None if the last probe
+            found no members left after cleanup.
 
         Raises:
-            QueueError: If the pop fails, or on structural corruption.
+            QueueError: If the pop fails, the cleanup limit leaves unexamined
+                members, or the response is corrupt.
             ValueError: If queue_name contains invalid characters, or timeout is
                 not a finite, non-negative number.
         """
@@ -1376,7 +1377,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         payload_key: str,
         pop_script: Any,
     ) -> bytes | None:
-        """Atomically remove one queue member and its sidecar payload."""
+        """Atomically consume at most one payload, skipping stale members."""
         try:
             result = pop_script(keys=[queue_key, payload_key])
         except _REDIS_OPERATION_ERRORS as e:
@@ -1385,13 +1386,8 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 queue_name=queue_name,
                 operation="pop",
             ) from e
-        # The Lua script returns a 2-element table {status, payload_or_errmsg}
-        # so a real payload can never collide with a control signal:
-        #   {0, false}         empty queue          -> None
-        #   {1, payload}       success              -> bytes(payload)
-        #   {2, _}             orphaned member      -> DEBUG log, None
-        #   {3, errmsg}        structural corruption -> QueueError
-        # Never let a malformed reply authorize another destructive probe.
+        # Only a two-field reply [status, detail] can authorize another
+        # destructive probe. The status distinguishes payloads from control data.
         if type(result) is not list or len(result) != 2:
             raise QueueError(
                 "Malformed Redis pop response.",
@@ -1435,18 +1431,16 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 operation="pop",
             )
         if status == 2:
-            # A stale ZSET member without its sidecar payload can be discarded. The
-            # script removed it atomically; the next blocking poll can make progress.
             try:
-                logger.debug(
-                    "Orphaned Redis queue member had no sidecar payload; "
-                    "discarding the stale member and returning None."
-                )
+                logger.debug("Redis queue empty after discarding orphaned members.")
             except BaseException:
-                # The stale member was already removed by the Lua transaction. A
-                # diagnostic failure cannot change this successful recovery result.
+                # Diagnostics cannot change a committed cleanup result.
                 pass
             return None
+        if status == 4:
+            raise QueueError(
+                _ORPHAN_LIMIT_MESSAGE, queue_name=queue_name, operation="pop"
+            )
         # status == 3 (or any unexpected status) is structural corruption.
         raise QueueError(
             "Redis pop reported structural corruption.",

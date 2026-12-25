@@ -156,6 +156,71 @@ def test_priority_ordering(redis_backend, unique_prefix):
         redis_backend.clear_queue(queue)
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_pop_skips_stale_members_before_one_live_delivery(
+    redis_backend, unique_prefix, method
+):
+    """A nonblocking probe must not mistake a missing hash field for an empty queue."""
+    queue = f"{unique_prefix}:stale"
+    try:
+        redis_backend.push(queue, b"later", priority=1)
+        redis_backend.push(queue, b"", priority=2)
+        redis_backend.client.zadd(
+            redis_backend._queue_key(queue), {f"missing-{i}": -3 for i in range(15)}
+        )
+
+        result = getattr(redis_backend, method)(queue)
+        assert result == (b"" if method == "pop" else (b"", None))
+        assert redis_backend.queue_len(queue) == 1
+        assert redis_backend.pop(queue) == b"later"
+        assert redis_backend.client.exists(redis_backend._payload_key(queue)) == 0
+    finally:
+        redis_backend.clear_queue(queue)
+
+
+@pytest.mark.parametrize("live_tail", [False, True])
+def test_pop_bounds_orphan_cleanup_without_reporting_a_false_empty(
+    redis_backend, unique_prefix, live_tail
+):
+    from scrapy_extension.exceptions import QueueError
+
+    queue = f"{unique_prefix}:limit"
+    try:
+        redis_backend.client.zadd(
+            redis_backend._queue_key(queue), {f"missing-{i}": -1 for i in range(16)}
+        )
+        if live_tail:
+            redis_backend.push(queue, b"intact")
+            with pytest.raises(QueueError, match="orphan cleanup limit"):
+                redis_backend.pop(queue, timeout=1.0)
+            assert redis_backend.queue_len(queue) == 1
+            assert redis_backend.pop(queue) == b"intact"
+        else:
+            assert redis_backend.pop(queue) is None
+        assert redis_backend.queue_len(queue) == 0
+    finally:
+        redis_backend.clear_queue(queue)
+
+
+def test_pop_restores_member_on_wrong_payload_key_type(redis_backend, unique_prefix):
+    """A hash read error is not evidence that a payload is missing."""
+    from scrapy_extension.exceptions import QueueError
+
+    queue = f"{unique_prefix}:wrong-type"
+    client = redis_backend.client
+    items = redis_backend._queue_key(queue)
+    payload = redis_backend._payload_key(queue)
+    try:
+        client.zadd(items, {"member": -3.25})
+        client.set(payload, b"not-a-hash")
+        with pytest.raises(QueueError, match="structural corruption"):
+            redis_backend.pop_with_ack(queue, timeout=1.0)
+        assert client.zrange(items, 0, -1, withscores=True) == [(b"member", -3.25)]
+        assert client.get(payload) == b"not-a-hash"
+    finally:
+        redis_backend.clear_queue(queue)
+
+
 def test_set_add_duplicate_contract(redis_backend, unique_prefix):
     """R31: add() returns True (new), then False (duplicate); contains honored.
 

@@ -154,6 +154,20 @@ def test_malformed_pop_cannot_authorize_another_destructive_probe(
 
 
 @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_orphan_limit_is_not_an_empty_poll(mocker: Any, method: str) -> None:
+    backend, client = _connected_backend(mocker)
+    script = client.register_script.return_value
+    script.side_effect = [[4, None], [1, b"intact"]]
+
+    with pytest.raises(QueueError, match="orphan cleanup limit") as caught:
+        getattr(backend, method)(_MARKER, timeout=1.0)
+
+    script.assert_called_once()
+    _assert_terminal_queue_error_is_redacted(caught.value, _MARKER)
+    assert backend.pop(_MARKER) == b"intact"
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
 def test_redis_pop_timeout_validation_happens_before_boundary_io(
     mocker: Any, method: str
 ) -> None:
