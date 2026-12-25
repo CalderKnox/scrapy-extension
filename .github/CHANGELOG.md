@@ -713,9 +713,10 @@ before allowing a new worker to consume the backlog.
   and backend interface metadata now records the latest review date. The
   scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type
   narrowing; both cleanups preserve runtime behavior.
-- **Release installation guidance now matches the delivery channel.** The playbook,
-  first-crawl tutorial, and backend matrix use source-checkout or GitHub Release
-  artifact paths; this project does not publish to PyPI.
+- **Release installation guidance now matches the delivery channel.** The README,
+  playbook, first-crawl tutorial, and backend matrix use source-checkout or GitHub
+  Release artifact paths; this project does not publish to PyPI, so the README no
+  longer describes PyPI publication as a future release step.
 
 - **Queue strategy guidance now distinguishes state ownership.** The runbook
   identifies process-local scheduling/buffering state separately from backend-side

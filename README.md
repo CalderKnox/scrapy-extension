@@ -57,7 +57,8 @@ Choose its behavior separately:
 Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Scrapy 2.20.0 fixes
 [CVE-2017-14158](https://github.com/advisories/GHSA-h7wm-ph43-c39p) by limiting
 memory used by in-flight responses. Update any older Scrapy pin before installing.
-There is no PyPI release yet; install the backend extra you need from a checkout:
+This project distributes through GitHub Release artifacts and does not publish to
+PyPI. For a source checkout, install the backend extra you need:
 
 ```bash
 git clone https://github.com/azwpayne/scrapy-extension.git
