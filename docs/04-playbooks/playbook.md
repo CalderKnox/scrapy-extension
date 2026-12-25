@@ -55,9 +55,13 @@ to identify persisted state that must survive a rollout.
   retry/backoff, optional circuit breaker, and per-component backend
   resolution (queue in Redis, dedup in MongoDB, storage in ES — simultaneously).
 
-Everything is **pure-Python, lazy-imported, and strictly typed**: `pip install
-scrapy-extension` works with zero backend deps; each backend's client is an
-optional extra loaded on first use (PEP 562). Python 3.11+, built with uv.
+Everything is **pure-Python, lazy-imported, and strictly typed**. After installing
+this checkout or a downloaded GitHub Release artifact, the core package has no
+backend SDK extras by default; each backend client is an optional extra loaded on
+first use (PEP 562). For a source checkout, install the extra you need with
+`pip install -e ".[redis]"`; for a release artifact, install the downloaded
+wheel, for example `pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'`.
+This project does not publish to PyPI. Python 3.11+, built with uv.
 
 ## Environment and everyday commands
 

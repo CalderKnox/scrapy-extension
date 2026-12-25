@@ -36,7 +36,14 @@
 | `memcached` | `MemcachedBackend` | `memcached` | — | — | ✓ | `standalone` | KV with TTL; no queue or set |
 | `dynamodb` | `DynamoDBBackend` | `dynamodb` | — | — | ✓ | `standalone` (LocalStack), `cloud` | KV with application-level TTL |
 
-Install only what the deployment uses, for example `pip install 'scrapy-extension[redis]'`; `all` installs every optional adapter. Core imports do not load optional dependencies. Queue-only backends cannot be selected for set or storage components; bind them with `SCRAPY_QUEUE_BACKEND_TYPE`.
+Install only what the deployment uses. From a source checkout use
+`pip install -e '.[redis]'`; from a GitHub Release install the downloaded wheel
+with the desired extra, where supported (for example,
+`pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'`). This
+project does not publish to PyPI; `all` installs every optional adapter. Core
+imports do not load optional dependencies. Queue-only backends cannot be
+selected for set or storage components; bind them with
+`SCRAPY_QUEUE_BACKEND_TYPE`.
 
 All bundled queue backends declare concurrent-ack support. A third-party deferred-ack backend must explicitly declare this capability when `CONCURRENT_REQUESTS > 1`.
 
@@ -45,5 +52,5 @@ All bundled queue backends declare concurrent-ack support. A third-party deferre
 ## Examples
 
 ```bash
-pip install 'scrapy-extension[redis,mongodb,elasticsearch]'
+pip install -e '.[redis,mongodb,elasticsearch]'
 ```

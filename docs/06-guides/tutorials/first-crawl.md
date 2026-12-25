@@ -36,8 +36,14 @@ docker run --rm --name scrapy-extension-redis \
   -p 127.0.0.1:6379:6379 -d redis:7-alpine
 ```
 
-Once a tagged release is published, `python -m pip install
-"scrapy-extension[redis]"` installs the same extra.
+Once a tagged release is published, download its wheel from the matching
+GitHub Release and install that artifact, for example:
+
+```bash
+python -m pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'
+```
+
+This project does not publish to PyPI.
 
 The loopback bind is for development only; configure TLS and authentication for
 shared or production networks.

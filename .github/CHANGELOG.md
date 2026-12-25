@@ -711,7 +711,9 @@ before allowing a new worker to consume the backlog.
   and backend interface metadata now records the latest review date. The
   scheduler keeps one module logger binding, and backend priority validation relies directly on exact-type
   narrowing; both cleanups preserve runtime behavior.
-
+- **Release installation guidance now matches the delivery channel.** The playbook,
+  first-crawl tutorial, and backend matrix use source-checkout or GitHub Release
+  artifact paths; this project does not publish to PyPI.
 - **Configuration, validation, endpoints, and security defaults.**
   - Configuration and component settings share one canonical scalar grammar and
     consistently validate transport, TLS, timeout, and backend-specific policies.
