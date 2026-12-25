@@ -634,12 +634,28 @@ def test_backend_lookup_spends_the_steal_budget(mocker, method, peers, lookup_co
     assert result == (delivery if lookup_cost < 1.0 else empty)
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize("timeout", [1e-12, 0.1])
+def test_frozen_clock_preserves_the_requested_peer_wait(mocker, method, timeout):
+    """A large clock epoch must not erase or inflate a small caller budget."""
+    strategy, backend = _strategy(peer_ids=("w2",), steal_timeout=1.0)
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.return_value = 1_000_000.0
+    empty = None if method == "pop" else (None, None)
+    delivery = b"item" if method == "pop" else (b"item", "receipt")
+    poll = getattr(backend, method)
+    poll.side_effect = [empty, delivery]
+
+    assert getattr(strategy, method)("q", timeout=timeout) == delivery
+    assert poll.call_args_list[-1] == mocker.call(
+        strategy._worker_queue("q", "w2"), timeout
+    )
+
+
 def test_peer_probes_and_fallback_share_one_total_timeout_budget(mocker):
     now = [100.0]
-    mocker.patch(
-        "scrapy_extension.queue.strategies.work_stealing.time.monotonic",
-        side_effect=lambda: now[0],
-    )
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.side_effect = lambda: now[0]
     s, qb = _strategy(
         worker_id="w1",
         peer_ids=("w2", "w3"),
@@ -881,10 +897,13 @@ def test_peer_count_is_bounded():
 
 
 @pytest.mark.parametrize("method_name", ["pop", "pop_with_ack"])
-def test_timed_steal_budget_rotates_to_unprobed_peer(mocker, method_name) -> None:
+@pytest.mark.parametrize("epoch", [0.0, 100.0, 1_000_000.0, 10_000_000.0])
+def test_timed_steal_budget_rotates_to_unprobed_peer(
+    mocker, method_name, epoch
+) -> None:
     """A peer that consumed the budget cannot starve the next peer forever."""
     s, qb = _strategy(worker_id="w1", peer_ids=("w2", "w3"), steal_timeout=0.05)
-    now = [0.0]
+    now = [epoch]
     method = getattr(qb, method_name)
     empty = (None, None) if method_name == "pop_with_ack" else None
     delivered = (b"from-w3", "token") if method_name == "pop_with_ack" else b"from-w3"
@@ -896,9 +915,8 @@ def test_timed_steal_budget_rotates_to_unprobed_peer(mocker, method_name) -> Non
         return empty
 
     method.side_effect = probe
-    mocker.patch.object(
-        work_stealing_module.time, "monotonic", side_effect=lambda: now[0]
-    )
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.side_effect = lambda: now[0]
 
     pop = getattr(s, method_name)
     assert pop("q", timeout=0.02) == empty
@@ -926,11 +944,8 @@ def test_timed_pop_stops_scanning_peers_when_budget_expires(mocker) -> None:
         return None
 
     qb.pop.side_effect = pop_side_effect
-    mocker.patch.object(
-        work_stealing_module.time,
-        "monotonic",
-        side_effect=lambda: now[0],
-    )
+    clock = mocker.patch.object(work_stealing_module, "time")
+    clock.monotonic.side_effect = lambda: now[0]
 
     assert s.pop("q", timeout=1.0) is None
     assert qb.pop.call_count == 2

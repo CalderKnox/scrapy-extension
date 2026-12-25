@@ -41,6 +41,7 @@ from scrapy_extension.queue.strategies._names import (
 )
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
+    _PopBudget,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_queue_timeout,
@@ -263,16 +264,12 @@ class PriorityQueueStrategy(QueueStrategy):
         """Preserve the delivery token from the physical bucket that issued it."""
         return self._pop_by_priority(queue_name, timeout, with_ack=True)
 
-    def _bucket_probes(
-        self, timeout: float, started: float | None
-    ) -> Iterator[tuple[int, float]]:
+    def _bucket_probes(self, budget: _PopBudget) -> Iterator[tuple[int, float]]:
         """Yield (level, wait) lazily so the initial scan counts against timeout."""
         # Always visit lower buckets, even if an earlier RPC used the budget.
         for level in range(self._levels):
             yield level, 0.0
-        if started is None:
-            return
-        remaining = timeout - (monotonic() - started)
+        remaining = budget.remaining()
         if remaining <= 0.0:
             return
         yield 0, remaining
@@ -285,9 +282,9 @@ class PriorityQueueStrategy(QueueStrategy):
     ) -> tuple[bytes | None, object | None]:
         timeout = normalize_queue_timeout(timeout)
         self._require_queue_name(queue_name)
-        started = monotonic() if timeout > 0.0 else None
+        budget = _PopBudget(timeout, monotonic)
         backend = self._connection_manager.get_queue_backend()
-        for level, wait in self._bucket_probes(timeout, started):
+        for level, wait in self._bucket_probes(budget):
             physical = self._bucket_queue(queue_name, level)
             if with_ack:
                 data, token = self._pop_backend_instance_with_ack(

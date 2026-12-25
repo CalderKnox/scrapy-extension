@@ -48,6 +48,7 @@ from scrapy_extension.queue.strategies._names import (
 )
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
+    _PopBudget,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_queue_timeout,
@@ -263,37 +264,6 @@ class WorkStealingQueueStrategy(QueueStrategy):
         self._physical_names[key] = name
         return name
 
-    @staticmethod
-    def _remaining_timeout(deadline: float | None) -> float:
-        if deadline is None:
-            return 0.0
-        return max(0.0, deadline - time.monotonic())
-
-    def _acquire_steal_lock(self, deadline: float | None) -> bool:
-        """Acquire the steal cursor lock without overshooting ``deadline``.
-
-        The lock remains held across peer backend probes because concurrent
-        steal scans must serialize: they share the round-robin cursor, and a
-        second scanner cannot issue a peer probe while the first is in flight.
-        The first scan can wait for the lock only within the caller's budget.
-        A zero-timeout pop and the final rescan skip contended peers.
-        """
-        if self._steal_lock.acquire(blocking=False):
-            return True
-        if deadline is None:
-            return False
-        remaining = self._remaining_timeout(deadline)
-        if remaining <= 0:
-            return False
-        try:
-            return self._steal_lock.acquire(timeout=remaining)
-        except OverflowError:
-            # Platform lock waits cannot represent enormous finite timeouts;
-            # the requested wait is effectively indefinite, matching the
-            # blocking fallback's own timeout contract.
-            self._steal_lock.acquire()
-            return True
-
     def is_push_durable(self, *, delay: float, source: str) -> bool:
         """Report that each worker queue is backed by durable queue storage."""
         del delay, source
@@ -351,7 +321,7 @@ class WorkStealingQueueStrategy(QueueStrategy):
     ) -> _Delivery:
         timeout = normalize_queue_timeout(timeout)
         self._require_queue_name(queue_name)
-        deadline = time.monotonic() + timeout if timeout > 0 else None
+        budget = _PopBudget(timeout, time.monotonic)
         backend = self._connection_manager.get_queue_backend()
         own = self._own_queue(queue_name)
 
@@ -360,10 +330,10 @@ class WorkStealingQueueStrategy(QueueStrategy):
                 return self._pop_backend_instance_with_ack(backend, physical, wait)
             return backend.pop(physical, wait), None
 
-        data, token = self._scan(queue_name, own, poll, deadline)
+        data, token = self._scan(queue_name, own, poll, budget)
         if data is not None or token is not None:
             return data, token
-        remaining = self._remaining_timeout(deadline)
+        remaining = budget.remaining()
         if remaining <= 0.0:
             return None, None
         data, token = poll(own, remaining)
@@ -371,27 +341,27 @@ class WorkStealingQueueStrategy(QueueStrategy):
             return data, token
         # A peer may have received work during the own-queue wait. Even if
         # the driver returned early, the rescan must not wait on the cursor.
-        return self._scan(queue_name, own, poll, deadline=None)
+        return self._scan(queue_name, own, poll, _PopBudget(0.0, time.monotonic))
 
     def _scan(
         self,
         queue_name: str,
         own: str,
         poll: Callable[[str, float], _Delivery],
-        deadline: float | None,
+        budget: _PopBudget,
     ) -> _Delivery:
         """Check own without the lock; serialize only the round-robin peer scan."""
         data, token = poll(own, 0.0)
         if data is not None or token is not None:
             return data, token
         n_peers = len(self._peer_ids)
-        if not n_peers or not self._acquire_steal_lock(deadline):
+        if not n_peers or not budget.acquire(self._steal_lock):
             return None, None
         try:
             for offset in range(n_peers):
                 idx = (self._steal_idx + offset) % n_peers
-                remaining = self._remaining_timeout(deadline)
-                if deadline is not None and remaining <= 0.0:
+                remaining = budget.remaining()
+                if budget.timeout > 0.0 and remaining <= 0.0:
                     # Resume at the first unprobed peer on the next call.
                     self._steal_idx = idx
                     break

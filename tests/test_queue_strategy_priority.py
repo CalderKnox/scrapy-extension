@@ -164,6 +164,36 @@ def test_priority_scan_spends_the_blocking_budget(clock, method, probe_cost, rem
 
 
 @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("scan_end", "can_wait"),
+    [
+        (math.nextafter(100.1, -math.inf), True),
+        (100.1, False),
+        (math.nextafter(100.1, math.inf), False),
+    ],
+    ids=["just-before", "at-deadline", "just-after"],
+)
+def test_decimal_deadline_controls_the_priority_fallback(
+    clock, method, scan_end, can_wait
+):
+    strategy, backend = _strategy(levels=2)
+    empty = None if method == "pop" else (None, None)
+    delivery = b"ready" if method == "pop" else (b"ready", "token")
+    waits = []
+
+    def poll(name, wait):
+        waits.append(wait)
+        clock[0] = scan_end
+        return delivery if wait > 0.0 else empty
+
+    getattr(backend, method).side_effect = poll
+    result = getattr(strategy, method)("q", timeout=0.1)
+    assert result == (delivery if can_wait else empty)
+    assert waits[:2] == [0.0, 0.0]
+    assert len(waits) == (3 if can_wait else 2)
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
 def test_expired_budget_still_checks_the_last_bucket(clock, method):
     s, qb = _strategy(levels=2)
     empty = None if method == "pop" else (None, None)

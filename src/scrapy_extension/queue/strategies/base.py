@@ -91,10 +91,18 @@ class _PopBudget:
         self._started = clock() if timeout > 0.0 else None
 
     def remaining(self) -> float:
-        """Subtract elapsed time, avoiding rounding a short timeout into the epoch."""
+        """Charge elapsed time without granting another wait at the deadline."""
         if self._started is None:
             return 0.0
-        return max(0.0, self.timeout - (self._clock() - self._started))
+        now = self._clock()
+        # A short timeout can round away when added to a large clock reading.
+        if now <= self._started:
+            return self.timeout
+        # At the represented deadline, subtraction can leave a positive residue
+        # (e.g. 0.1 - (100.1 - 100.0)) and trigger a whole extra backend poll.
+        if now >= self._started + self.timeout:
+            return 0.0
+        return self.timeout - (now - self._started)
 
     def acquire(self, lock: threading.Lock) -> bool:
         """Always try once. Never read the clock while handing off a held lock."""

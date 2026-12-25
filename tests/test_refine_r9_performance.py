@@ -70,7 +70,6 @@ import json
 import os
 import sys
 import threading
-import time
 import tracemalloc
 from typing import Any
 from unittest.mock import MagicMock
@@ -1028,43 +1027,45 @@ def test_work_stealing_lock_budget_scope_and_exception_release() -> None:
     assert lock.depth == 0
 
 
-def test_work_stealing_acquire_respects_deadline_without_overshooting() -> None:
-    """Contended acquisition honors an expired/short caller budget."""
+@pytest.mark.parametrize(
+    ("timeout", "expected_wait"),
+    [(2.0, 0.0), (5.0, 3.0), (threading.TIMEOUT_MAX + 10.0, threading.TIMEOUT_MAX)],
+    ids=["expired", "partial", "platform-limit"],
+)
+def test_work_stealing_acquire_respects_deadline_without_overshooting(
+    mocker, timeout, expected_wait
+) -> None:
+    """Only time left after the own probe may be spent on a contended cursor."""
+    from scrapy_extension.queue.strategies import work_stealing
+
+    clock = mocker.patch.object(work_stealing, "time")
+    clock.monotonic.return_value = 100.0
     manager = MagicMock(name="ConnectionManager")
     manager.backend_type = "redis"
     strategy = WorkStealingQueueStrategy(
-        manager,
-        worker_id="worker-0",
-        peer_ids=("peer-0",),
-        steal_timeout=0.0,
+        manager, worker_id="worker-0", peer_ids=("peer-0",), steal_timeout=0.0
     )
+    gate = mocker.patch.object(strategy, "_steal_lock")
+    gate.acquire.side_effect = [False, True]
 
-    class _FakeLock:
-        def __init__(self) -> None:
-            self.calls: list[tuple[bool, float]] = []
-            self.blocking_result = True
+    def poll(name, wait):
+        assert wait == 0.0
+        if name == strategy._own_queue("q"):
+            clock.monotonic.return_value += 2.0
+            return None
+        return b"peer"
 
-        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-            self.calls.append((blocking, timeout))
-            if not blocking:
-                return False
-            return self.blocking_result
-
-        def release(self) -> None:
-            pass
-
-    fake = _FakeLock()
-    strategy._steal_lock = fake  # type: ignore[assignment]
-    assert strategy._acquire_steal_lock(0.0) is False
-    # Only the non-blocking probe ran; no blocking/timeout wait past deadline.
-    assert len(fake.calls) == 1
-    assert fake.calls[0][0] is False
-
-    deadline = time.monotonic() + 5.0
-    assert strategy._acquire_steal_lock(deadline) is True
-    assert fake.calls[-1][0] is True
-    assert fake.calls[-1][1] > 0.0
-    assert fake.calls[-1][1] <= 5.0
+    manager.get_queue_backend.return_value.pop.side_effect = poll
+    result = strategy.pop("q", timeout=timeout)
+    calls = [mocker.call(blocking=False)]
+    if expected_wait:
+        calls.append(mocker.call(timeout=expected_wait))
+        gate.release.assert_called_once_with()
+        assert result == b"peer"
+    else:
+        gate.release.assert_not_called()
+        assert result is None
+    assert gate.acquire.call_args_list == calls
 
 
 # --------------------------------------------------------------------------- storage batching

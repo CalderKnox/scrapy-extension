@@ -242,12 +242,18 @@ class TestFactoryThrottle:
 
 @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
 @pytest.mark.parametrize(
-    ("gate_cost", "lookup_cost", "remaining"),
-    [(0.0, 0.75, 0.25), (0.25, 0.5, 0.25), (0.25, 0.75, 0.0), (0.0, 1.25, 0.0)],
-    ids=["uncontended", "contended", "at-deadline", "over-budget"],
+    ("budget", "gate_cost", "lookup_cost", "remaining"),
+    [
+        (1.0, 0.0, 0.75, 0.25),
+        (1.0, 0.25, 0.5, 0.25),
+        (1.0, 0.25, 0.75, 0.0),
+        (0.1, 0.0, 0.1, 0.0),
+        (1.0, 0.0, 1.25, 0.0),
+    ],
+    ids=["uncontended", "contended", "at-deadline", "decimal-deadline", "over-budget"],
 )
 def test_gate_and_backend_lookup_share_one_wait_budget(
-    mock_connection_manager, mocker, method, gate_cost, lookup_cost, remaining
+    mock_connection_manager, mocker, method, budget, gate_cost, lookup_cost, remaining
 ):
     wall = mocker.patch.object(throttle_module, "time")
     wall.monotonic.return_value = 100.0
@@ -260,7 +266,7 @@ def test_gate_and_backend_lookup_share_one_wait_budget(
     def acquire(blocking=True, timeout=None):
         if not blocking:
             return gate_cost == 0.0
-        assert timeout == 1.0
+        assert timeout == budget
         wall.monotonic.return_value += gate_cost
         return True
 
@@ -274,7 +280,7 @@ def test_gate_and_backend_lookup_share_one_wait_budget(
     poll = getattr(backend, method)
     poll.return_value = delivery
 
-    assert getattr(strategy, method)("q", timeout=1.0) == delivery
+    assert getattr(strategy, method)("q", timeout=budget) == delivery
     mock_connection_manager.get_queue_backend.assert_called_once_with()
     poll.assert_called_once_with("q", remaining)
     gate.release.assert_called_once_with()
