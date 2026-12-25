@@ -62,19 +62,58 @@ def _consumer_queue() -> tuple[BackendQueue, MagicMock]:
     return queue, backend
 
 
-def _malformed_identity_payload(queue: BackendQueue) -> bytes:
-    return queue._serializer.serialize(
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        {},
         {
             "_scrapy_extension_project": "project",
-            "_scrapy_extension_spider": 1,
-            "url": "https://example.com/malformed",
-        }
-    )
-
-
-def test_malformed_envelope_identity_is_poison_not_republished() -> None:
+            "_scrapy_extension_spider": "consumer",
+        },
+    ],
+    ids=["legacy", "current-owner"],
+)
+def test_pop_accepts_legacy_and_matching_identities(stamp: dict[str, str]) -> None:
     queue, backend = _consumer_queue()
-    backend.pop.return_value = _malformed_identity_payload(queue)
+    url = "https://example.com/ready"
+    backend.pop.return_value = queue._serializer.serialize({"url": url, **stamp})
+
+    request = queue.pop()
+
+    assert request is not None
+    assert request.url == url
+    backend.push.assert_not_called()
+
+
+@pytest.fixture(
+    params=[
+        {"_scrapy_extension_project": "project", "_scrapy_extension_spider": 1},
+        {"_scrapy_extension_project": None},
+        {"_scrapy_extension_spider": None},
+        {"_scrapy_extension_project": None, "_scrapy_extension_spider": None},
+        {"_scrapy_extension_project": "", "_scrapy_extension_spider": "consumer"},
+        {"_scrapy_extension_project": "project", "_scrapy_extension_spider": ""},
+    ],
+    ids=[
+        "non-string",
+        "null-project",
+        "null-spider",
+        "both-null",
+        "empty-project",
+        "empty-spider",
+    ],
+)
+def malformed_identity(request: pytest.FixtureRequest) -> bytes:
+    return json.dumps(
+        {"url": "https://example.com/malformed", **request.param}
+    ).encode()
+
+
+def test_malformed_envelope_identity_is_poison_not_republished(
+    malformed_identity: bytes,
+) -> None:
+    queue, backend = _consumer_queue()
+    backend.pop.return_value = malformed_identity
 
     with pytest.raises(SerializationError):
         queue.pop()
@@ -85,10 +124,12 @@ def test_malformed_envelope_identity_is_poison_not_republished() -> None:
 
 def test_malformed_envelope_identity_with_broker_token_is_acked_as_poison(
     monkeypatch: pytest.MonkeyPatch,
+    malformed_identity: bytes,
 ) -> None:
     queue, backend = _consumer_queue()
-    data = _malformed_identity_payload(queue)
-    monkeypatch.setattr(queue, "_pop_with_ack", lambda _timeout: (data, "token-1"))
+    monkeypatch.setattr(
+        queue, "_pop_with_ack", lambda _timeout: (malformed_identity, "token-1")
+    )
 
     with pytest.raises(SerializationError):
         queue.pop()

@@ -344,8 +344,10 @@ def test_envelope_identity_validation_classifies_stamps(
     actual_spider = payload.get(_ENVELOPE_SPIDER_FIELD)
     actual_project = payload.get(_ENVELOPE_PROJECT_FIELD)
     skipped = allow_cross or not isinstance(expected_spider, str)
-    legacy = actual_spider is None and actual_project is None
-    complete = isinstance(actual_spider, str) and isinstance(actual_project, str)
+    legacy = not present_spider and not present_project
+    complete = all(
+        isinstance(stamp, str) and stamp for stamp in (actual_spider, actual_project)
+    )
     matches = (
         complete
         and actual_spider == expected_spider

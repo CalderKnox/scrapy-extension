@@ -1730,16 +1730,11 @@ def test_queue_pop_envelope_fuzz_classifies_poison_and_foreign_without_leaks(
         )
         actual_spider = payload_dict.get(_ENVELOPE_SPIDER_FIELD)
         actual_project = payload_dict.get(_ENVELOPE_PROJECT_FIELD)
-        legacy = actual_spider is None and actual_project is None
-        complete = type(actual_spider) is str and type(actual_project) is str
-        matches = complete and actual_spider == "spider" and actual_project == "project"
-        foreign = (
-            priority_valid
-            and not allow_cross
-            and not legacy
-            and complete
-            and not matches
+        complete = all(
+            type(stamp) is str and stamp for stamp in (actual_spider, actual_project)
         )
+        matches = actual_spider == "spider" and actual_project == "project"
+        foreign = priority_valid and not allow_cross and complete and not matches
         expected_poison = not foreign
         expected_priority = (
             priority if priority_present and type(priority) is int else 0.0

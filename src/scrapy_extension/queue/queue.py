@@ -1389,11 +1389,21 @@ class BackendQueue:
             )
         if type(expected_spider) is not str:
             return
+        # Legacy writers omitted both fields. An explicit null is a broken
+        # stamp, not permission to consume the request as legacy data.
+        if (
+            _ENVELOPE_SPIDER_FIELD not in request_dict
+            and _ENVELOPE_PROJECT_FIELD not in request_dict
+        ):
+            return
         envelope_spider = request_dict.get(_ENVELOPE_SPIDER_FIELD)
         envelope_project = request_dict.get(_ENVELOPE_PROJECT_FIELD)
-        if envelope_spider is None and envelope_project is None:
-            return
-        if type(envelope_spider) is not str or type(envelope_project) is not str:
+        if (
+            type(envelope_spider) is not str
+            or type(envelope_project) is not str
+            or not envelope_spider
+            or not envelope_project
+        ):
             # A malformed stamp is deterministic and cannot belong to any owner;
             # treat it as poison instead of looping through nack/republish.
             raise QueueError(
