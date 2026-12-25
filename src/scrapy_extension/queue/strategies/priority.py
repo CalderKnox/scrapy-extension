@@ -123,8 +123,8 @@ class PriorityQueueStrategy(QueueStrategy):
         usually signed integers with zero as the default. The finite bucket count
         preserves that ordering monotonically and saturates finite values outside
         its representable range; integers that overflow float conversion are
-        rejected. Direct API callers may supply finite fractional values; those
-        are rounded to the nearest bucket boundary.
+        rejected. Direct API callers may supply finite fractional values. Round
+        to the nearest integer priority, choosing the lower priority on a tie.
 
         Args:
             priority: Caller priority (higher = more urgent).
@@ -163,7 +163,11 @@ class PriorityQueueStrategy(QueueStrategy):
                 type_name = _safe_type_name(priority)
                 priority = 0.0
                 raise ValueError(f"priority must be finite, got <{type_name}>")
-            level = math.floor(center - numeric + 0.5)
+            # Subtracting from center first can round the float just above a
+            # half-step back onto the tie, especially with many buckets.
+            lower = math.floor(numeric)
+            nearest = lower + 1 if numeric > lower + 0.5 else lower
+            level = center - nearest
         return min(self._levels - 1, max(0, level))
 
     def _bucket_queue(self, queue_name: str, level: int) -> str:

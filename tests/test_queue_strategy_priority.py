@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import math
 from unittest.mock import MagicMock
 
 import pytest
@@ -319,15 +320,42 @@ def test_push_mid_priority_goes_to_middle_level():
     qb.push.assert_called_once_with(s._bucket_queue("q", 1), b"normal")
 
 
+@pytest.mark.parametrize("levels", [2, 3, 4, 8, 256])
+def test_fractional_priorities_cross_each_bucket_boundary_only_above_the_tie(levels):
+    strategy, _ = _strategy(levels=levels)
+    for level in range(1, levels):
+        boundary = levels // 2 - level + 0.5
+        assert strategy._level_for(math.nextafter(boundary, -math.inf)) == level
+        assert strategy._level_for(boundary) == level
+        assert strategy._level_for(math.nextafter(boundary, math.inf)) == level - 1
+
+
+def test_direct_and_prepared_push_agree_just_above_negative_half_step():
+    manager = MagicMock()
+    strategy = PriorityQueueStrategy(manager, levels=3)
+    priority = math.nextafter(-0.5, math.inf)
+    middle = strategy._bucket_queue("q", 1)
+
+    strategy.push("q", b"direct", priority=priority)
+    strategy._prepare_push("q", priority=priority).commit(b"prepared")
+
+    manager.get_queue_backend.return_value.push.assert_called_once_with(
+        middle, b"direct"
+    )
+    manager._push_queue_with_durability.assert_called_once_with(
+        middle, b"prepared", 0.0, require_durable=False
+    )
+
+
 def test_push_priority_above_one_clamps_to_level_zero():
-    """priority > 1.0 clamps to 1.0 → level 0."""
+    """Priorities above the three-bucket range saturate at the first bucket."""
     s, qb = _strategy(levels=3)
     s.push("q", b"x", priority=99.0)
     qb.push.assert_called_once_with(s._bucket_queue("q", 0), b"x")
 
 
 def test_push_negative_priority_clamps_to_last_level():
-    """priority < 0.0 clamps to 0.0 → level N-1."""
+    """Priorities below the three-bucket range saturate at the last bucket."""
     s, qb = _strategy(levels=3)
     s.push("q", b"x", priority=-5.0)
     qb.push.assert_called_once_with(s._bucket_queue("q", 2), b"x")
