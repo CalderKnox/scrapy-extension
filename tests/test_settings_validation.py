@@ -1562,6 +1562,7 @@ class TestSV3KafkaSaslRequiresSaslProtocol:
         msg = str(exc_info.value)
         assert "security_protocol" in msg
         assert "SASL_" in msg
+        assert "silently ignores" in msg
         assert exc_info.value.setting_name == "security_protocol"
 
     def test_sasl_password_without_sasl_protocol_rejected(self) -> None:
@@ -1653,7 +1654,7 @@ class TestSV3KafkaSaslRequiresSaslProtocol:
 
     def test_oauthbearer_rejected_without_token_provider_support(self) -> None:
         """Advertised OAuth without a provider would fail later inside the SDK."""
-        with pytest.raises(ConfigurationError) as exc_info:
+        with pytest.raises(ConfigurationError, match="token-provider") as exc_info:
             KafkaSettings(security_protocol="SASL_SSL", sasl_mechanism="OAUTHBEARER")
         assert exc_info.value.setting_name == "sasl_mechanism"
 

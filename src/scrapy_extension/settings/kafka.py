@@ -133,7 +133,7 @@ def validate_kafka_authentication(
             (
                 "SASL credentials (sasl_username / sasl_password / sasl_mechanism) "
                 "require a 'SASL_'-prefixed security_protocol "
-                "('SASL_SSL'); kafka-python silently ignores "
+                "('SASL_SSL'); the Kafka client silently ignores "
                 "the SASL fields otherwise (auth never attempted)."
             ),
             setting_name="security_protocol",
@@ -176,7 +176,7 @@ def validate_kafka_authentication(
         elif mechanism == "OAUTHBEARER":
             raise ConfigurationError(
                 "OAUTHBEARER is unsupported because this backend does not expose the "
-                "token-provider object required by kafka-python.",
+                "token-provider object required by the Kafka client.",
                 setting_name="sasl_mechanism",
             )
         else:
