@@ -241,7 +241,7 @@ class TestBackendQueueRequestToDict:
         request = Request(url="https://example.com", method="GET")
         result = queue._request_to_dict(request)
 
-        assert result["url"] == "https://example.com"
+        assert result["url"] == request.url
         assert result["method"] == "GET"
         assert result["callback"] is None
         assert result["errback"] is None
@@ -2070,7 +2070,7 @@ class TestBackendQueuePop:
 
         assert result is not None
         assert isinstance(result, Request)
-        assert result.url == "https://example.com"
+        assert result.url == Request("https://example.com").url
 
     def test_pop_passes_timeout_to_backend(self, mock_connection_manager, mock_spider):
         """Test pop passes timeout to queue backend."""

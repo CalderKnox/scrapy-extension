@@ -487,6 +487,8 @@ class _BackendDownloadFailureErrback:
                         pass
                     return result
             return result
+        if isinstance(result, Request):
+            return self._finish_success(request, result)
         if isawaitable(result):
             return self._finish_awaitable(request, result)
         return self._finish_success(request, result)

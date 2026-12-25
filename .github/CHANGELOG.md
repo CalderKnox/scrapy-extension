@@ -688,6 +688,11 @@ before allowing a new worker to consume the backlog.
 
 ### Changed
 
+- **Scrapy 2.20 request compatibility.** Awaitable `Request` replacements from
+  user errbacks are now recognized as requests before generic awaitables, so
+  deferred-ack ownership transfers normally. Queue and scheduler tests use
+  Scrapy's canonical URL representation instead of a version-sensitive bare
+  host spelling.
 - **Retries can skip duplicate filtering just once.** `BackendScheduler` now
   supports Scrapy's `skip_dupefilter_once` request metadata. The scheduler
   removes the key before queueing, so a retry does not disable filtering for

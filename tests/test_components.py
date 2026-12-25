@@ -115,7 +115,8 @@ class TestBackendScheduler:
         self, mock_connection_manager, mocker
     ):
         """Test duplicate requests are rejected by the configured dupefilter."""
-        dupefilter = RecordingDupeFilter(duplicates={"https://example.com"})
+        request = Request(url="https://example.com")
+        dupefilter = RecordingDupeFilter(duplicates={request.url})
         spider = mocker.Mock()
         spider.name = "test_spider"
 
@@ -125,8 +126,6 @@ class TestBackendScheduler:
             dupefilter=dupefilter,
         )
         scheduler.open(spider)
-
-        request = Request(url="https://example.com")
 
         assert scheduler.enqueue_request(request) is False
         mock_connection_manager.get_queue_backend().push.assert_not_called()
