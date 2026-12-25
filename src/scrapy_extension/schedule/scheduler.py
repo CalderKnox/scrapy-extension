@@ -125,8 +125,6 @@ from scrapy_extension.schedule._queue_config import (
     _QueueComponentConfig as _QueueComponentConfig,
 )
 
-logger = logging.getLogger(__name__)
-
 
 def _submit_thread(
     function: Callable[..., Any], *args: Any, **kwargs: Any
