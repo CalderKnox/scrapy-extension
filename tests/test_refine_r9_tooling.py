@@ -119,7 +119,11 @@ def test_poe_verification_tasks_are_locked_and_read_only() -> None:
     assert audit_tokens[:2] == ["uv", "run"]
     assert "--isolated" in audit_tokens
     assert "--locked" in audit_tokens
-    assert audit_tokens[audit_tokens.index("--only-group") + 1] == "audit"
+    # deptry needs installed runtime metadata to distinguish transitive
+    # imports (DEP003) from missing packages (DEP001).
+    assert "--only-group" not in audit_tokens
+    assert "--no-default-groups" in audit_tokens
+    assert audit_tokens[audit_tokens.index("--group") + 1] == "audit"
     assert audit_tokens[-2:] == ["deptry", "."]
 
     for version in ("3.11", "3.12", "3.13", "3.14", "3.14t"):

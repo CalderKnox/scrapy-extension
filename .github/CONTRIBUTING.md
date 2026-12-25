@@ -134,6 +134,12 @@ uv run poe test-py311    # one version
 
 ### Lint, types, and format
 
+**Use `uv run poe full` before submitting a dependency change.** It runs
+`poe check` plus `poe audit`. The audit runs deptry in an isolated, locked
+environment with the project's runtime dependencies. Installing only the
+`audit` group hides transitive imports and can produce false missing-package
+reports. This checks imports, not known vulnerabilities.
+
 ```bash
 uv run poe check         # read-only Ruff format/lint, strict Pyrefly, and Bandit checks
 uv run poe full          # the same checks plus deptry dependency hygiene
@@ -144,8 +150,8 @@ uv run bandit -r src -c pyproject.toml # security scan first-party code
 uv run poe audit         # deptry: missing/unused/transitive dependency hygiene
 ```
 
-`poe full` runs `poe check` plus `poe audit`; `poe format` and `poe lint` are
-compatibility aliases for the read-only checks. They never rewrite the worktree.
+`poe format` and `poe lint` are read-only aliases. Use the `-fix` tasks only
+when you intend to rewrite files.
 
 ### Coverage
 

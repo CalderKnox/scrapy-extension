@@ -1443,6 +1443,9 @@ before allowing a new worker to consume the backlog.
   - Kafka `pop()` re-subscribed the consumer on every call (even for the
     same queue); now caches the subscription, mirroring RocketMQ's pattern.
 - **Serialization, discovery, and test tooling.**
+  - **`poe audit` and `poe full` no longer report transitive imports as
+    missing.** The isolated dependency check now includes the locked runtime
+    packages alongside deptry. No dependency rules or exceptions changed.
   - **Queue round-trip tests now compare raw header values.** They exercise the
     production decoder with repeated values, embedded commas, empty values and
     non-UTF-8 bytes. The wire format is unchanged.

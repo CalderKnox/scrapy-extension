@@ -321,9 +321,9 @@ tasks.lint-check = "ruff check"
 tasks.lint-fix = "ruff check --fix --unsafe-fixes"
 tasks.type-check = "pyrefly check src"
 tasks.security-check = "bandit -r src -c pyproject.toml"
-# Dependency hygiene is a separate task because it is slower and currently not
-# part of the default `poe check` aggregate.
-tasks.audit = { shell = "uv run --isolated --locked --only-group audit deptry ." }
+# Include runtime metadata so deptry recognizes transitive imports. Omit the
+# default dev/test groups without excluding the project itself.
+tasks.audit = { shell = "uv run --isolated --locked --no-default-groups --group audit deptry ." }
 
 # Keep the existing entry points, but make them safe read-only aliases.
 tasks.format = ["format-check"]
