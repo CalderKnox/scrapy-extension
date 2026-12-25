@@ -42,6 +42,35 @@ def test_initial_drain_spends_the_caller_budget(
 
 
 @pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+def test_release_during_initial_publication_gets_the_final_probe(
+    strategy_cls, method
+) -> None:
+    now = 0.0
+    manager = MagicMock()
+    backend = manager.get_queue_backend()
+    strategy = strategy_cls(manager, clock=lambda: now)
+    strategy.push("q", b"first", delay=1.0)
+    strategy.push("q", b"second", delay=2.0)
+    now = 1.0
+
+    poll = getattr(backend, method)
+    poll.return_value = None if method == "pop" else (None, None)
+
+    def publish(queue: str, item: bytes, priority: float) -> None:
+        nonlocal now
+        if item == b"first":
+            # Another consumer takes the first item as publication finishes.
+            now = 2.0
+        else:
+            poll.return_value = item if method == "pop" else (item, "receipt")
+
+    backend.push.side_effect = publish
+    result = getattr(strategy, method)("q", timeout=1.0)
+    assert result == (b"second" if method == "pop" else (b"second", "receipt"))
+    poll.assert_called_once_with("q", 0.0)
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
 @pytest.mark.parametrize(
     ("timeout", "oversleep", "second_wait"),
     [(3.0, 0.0, 2.0), (1.0, 0.0, 0.0), (1.25, 0.5, 0.0)],

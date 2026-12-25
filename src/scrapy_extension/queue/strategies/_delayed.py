@@ -64,9 +64,10 @@ class _DelayedQueueStrategy(QueueStrategy):
         while True:
             self._drain_ready(queue_name)
             release_at = self._next_release_at()
+            due_by_deadline = release_at is not None and release_at <= deadline
             before = self._clock_now()
             if before >= deadline:
-                return poll(queue_name, 0.0)
+                break
             wake_at = deadline if release_at is None else min(deadline, release_at)
             data, token = poll(queue_name, max(0.0, wake_at - before))
             # A token-only tombstone is a delivery, not a reason to poll again.
@@ -76,9 +77,12 @@ class _DelayedQueueStrategy(QueueStrategy):
             if after <= before:
                 return None, None
             if after >= deadline:
-                # An empty live queue says nothing about items still held locally.
-                # A release within the budget gets one last probe, never a new wait.
-                if release_at is not None and release_at <= deadline:
-                    self._drain_ready(queue_name)
-                    return poll(queue_name, 0.0)
-                return None, None
+                if not due_by_deadline:
+                    return None, None
+                break
+
+        # A release can fall during either a slow publication or a live wait.
+        # Catch up once before the final probe, without starting another wait.
+        if due_by_deadline:
+            self._drain_ready(queue_name)
+        return poll(queue_name, 0.0)
