@@ -33,6 +33,7 @@ from scrapy_extension.backends._optional import (
     _optional_dependency_install_hint,
 )
 from scrapy_extension.backends._redaction import _redact
+from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -1293,7 +1294,9 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Args:
             queue_name: Name of the queue.
-            timeout: Seconds to wait (0 = non-blocking).
+            timeout: Seconds for polling. Zero makes one non-blocking probe.
+                Setup and previous probes reduce the next wait (at most 50 ms).
+                The deadline cannot cancel a synchronous Redis command.
 
         Returns:
             The popped item (including empty bytes), or None if the last probe
@@ -1306,10 +1309,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 not a finite, non-negative number.
         """
         _validate_key_name(queue_name, "queue_name")
-        normalized_timeout = _normalize_pop_timeout(timeout)
-        deadline = (
-            time.monotonic() + normalized_timeout if normalized_timeout > 0 else None
-        )
+        budget = _PopBudget(_normalize_pop_timeout(timeout), time.monotonic)
         with self._lease_generation("pop from a queue") as generation:
             namespace = generation.snapshot.namespace
             queue_key = self._queue_key(queue_name, namespace=namespace)
@@ -1323,17 +1323,11 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     operation="pop",
                 ) from e
 
-            if normalized_timeout == 0:
-                return self._atomic_pop_once(
-                    queue_name, queue_key, payload_key, pop_script
-                )
-
-            assert deadline is not None
             while True:
                 item = self._atomic_pop_once(
                     queue_name, queue_key, payload_key, pop_script
                 )
-                if item is not None:
+                if item is not None or budget.timeout == 0.0:
                     return item
                 if generation.retired.is_set():
                     raise QueueError(
@@ -1341,7 +1335,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         queue_name=queue_name,
                         operation="pop",
                     )
-                remaining = deadline - time.monotonic()
+                remaining = budget.remaining()
                 if remaining <= 0:
                     return None
                 if generation.retired.wait(min(_BLOCKING_POP_POLL_INTERVAL, remaining)):

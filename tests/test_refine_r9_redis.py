@@ -703,6 +703,56 @@ def test_redis_blocking_pop_slices_waits_to_remaining_budget(mocker: Any) -> Non
     assert script.call_count == 4
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize(
+    ("timeout", "expected_wait"), [(1e-12, 1e-12), (0.01, 0.01), (1e308, 0.05)]
+)
+def test_redis_pop_preserves_unspent_time_and_final_delivery(
+    mocker: Any, method: str, timeout: float, expected_wait: float
+) -> None:
+    backend, client = _connected_backend(mocker)
+    generation = backend._generation
+    assert generation is not None
+    clock = mocker.patch("scrapy_extension.backends.redis.time")
+    clock.monotonic.return_value = 1_000_000.0
+    script = client.register_script.return_value
+    script.side_effect = [[0, None], [1, b""]]
+
+    def oversleep(_seconds: float) -> bool:
+        clock.monotonic.return_value += 1.0
+        return False
+
+    wait = mocker.patch.object(generation.retired, "wait", side_effect=oversleep)
+    result = getattr(backend, method)("jobs", timeout=timeout)
+
+    wait.assert_called_once_with(expected_wait)
+    assert script.call_count == 2
+    assert result == (b"" if method == "pop" else (b"", None))
+    assert generation.active_leases == 0
+
+
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize("timeout", [0.0, 0.1])
+def test_redis_pop_does_not_wait_at_zero_or_the_represented_deadline(
+    mocker: Any, method: str, timeout: float
+) -> None:
+    backend, client = _connected_backend(mocker)
+    generation = backend._generation
+    assert generation is not None
+    clock = mocker.patch("scrapy_extension.backends.redis.time")
+    clock.monotonic.side_effect = [100.0, 100.1]
+    script = client.register_script.return_value
+    script.return_value = [0, False]
+    wait = mocker.patch.object(generation.retired, "wait", return_value=False)
+
+    result = getattr(backend, method)("jobs", timeout=timeout)
+
+    assert result == (None if method == "pop" else (None, None))
+    assert clock.monotonic.call_count == (0 if timeout == 0 else 2)
+    script.assert_called_once()
+    wait.assert_not_called()
+
+
 def test_redis_blocking_pop_wakes_with_redacted_queue_error_on_disconnect(
     mocker: Any,
 ) -> None:
