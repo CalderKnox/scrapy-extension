@@ -23,8 +23,9 @@ successfully can still miss the existing backlog if its queue names changed.
 **Latest [fixes and delivery safeguards](#fixed):** shutdown stops accepting new
 pipeline work as soon as close is queued, and a worker catching up on delayed
 requests waits for each slot's release tick. [Release verification](#changed) now
-also rejects mismatched artifact roots and incomplete policy evidence. The runtime
-fixes require no rewrite of stored requests; the packaging safeguard requires no
+also rejects mismatched artifact roots and incomplete policy evidence, while the
+shared digest verifier rejects malformed checksum manifests. The runtime fixes
+require no rewrite of stored requests; the packaging safeguard requires no
 change to application configuration.
 
 ### Breaking
