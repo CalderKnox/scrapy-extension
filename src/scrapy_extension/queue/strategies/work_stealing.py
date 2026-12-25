@@ -40,6 +40,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING
 
+from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.queue.strategies._names import (
     CURRENT_FANOUT_NAME_GENERATION,
@@ -48,7 +49,6 @@ from scrapy_extension.queue.strategies._names import (
 )
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
-    _PopBudget,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_queue_timeout,

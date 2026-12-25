@@ -24,10 +24,10 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
-    _PopBudget,
     _PreparedQueuePush,
     _safe_type_name,
     normalize_queue_timeout,
