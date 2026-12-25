@@ -445,20 +445,22 @@ class RabbitMQBackend(Backend, QueueBackend):
         if current is None:
             yield None
             return
-        unavailable = False
         try:
             with self._generation_gate.lease(
                 operation, queue_name=queue_name
             ) as record:
-                yield record
+                # A reconnect can finish after the health check but before
+                # admission. Never use the replacement's legacy tag or channel.
+                if record is current:
+                    yield record
+                    return
         except GenerationUnavailable:
-            unavailable = True
-        if unavailable:
-            raise QueueError(
-                "RabbitMQ connection changed while waiting for a message",
-                queue_name=queue_name,
-                operation=operation,
-            )
+            pass
+        raise QueueError(
+            "RabbitMQ connection changed while waiting for a message",
+            queue_name=queue_name,
+            operation=operation,
+        )
 
     @staticmethod
     def _generation_is_current(

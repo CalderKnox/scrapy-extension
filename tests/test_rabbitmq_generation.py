@@ -754,6 +754,50 @@ def test_queue_policy_is_frozen_until_explicit_reconnect(mocker) -> None:
     assert second_properties.delivery_mode == 1
 
 
+@pytest.mark.parametrize("operation", ["ack", "nack", "clear_queue", "pop"])
+def test_reconnect_between_health_check_and_lease_cannot_redirect_operation(
+    mocker, operation: str
+) -> None:
+    backend = _backend()
+    old_connection, old_channel = _handles("old")
+    new_connection, new_channel = _handles("new")
+    backend._activate_channel(old_connection, old_channel)
+    new_channel.basic_get.return_value = (MagicMock(delivery_tag=7), None, b"new")
+    settling = operation in ("ack", "nack")
+    if settling:
+        old_channel.basic_get.return_value = (MagicMock(delivery_tag=7), None, b"old")
+        assert backend.pop("jobs") == b"old"
+
+    gate = backend._generation_gate
+    lease = gate.lease
+
+    def reconnect_before_lease(*args, **kwargs):
+        # Run the replacement at the admission boundary, not inside a leased RPC.
+        if backend._channel is old_channel:
+            backend._activate_channel(new_connection, new_channel)
+            if settling:
+                assert backend.pop("jobs") == b"new"
+        return lease(*args, **kwargs)
+
+    mocker.patch.object(gate, "lease", side_effect=reconnect_before_lease)
+    with pytest.raises(QueueError, match="connection changed") as caught:
+        getattr(backend, operation)("jobs")
+
+    assert caught.value.operation == operation
+    assert gate.current.active_leases == 0
+    old_channel.close.assert_called_once_with()
+    new_channel.basic_ack.assert_not_called()
+    new_channel.basic_nack.assert_not_called()
+    new_channel.queue_purge.assert_not_called()
+    if settling:
+        assert backend._pending_deliveries == {"jobs": 1}
+        backend.ack("jobs")
+        new_channel.basic_ack.assert_called_once_with(delivery_tag=7)
+    else:
+        new_channel.queue_declare.assert_not_called()
+        new_channel.basic_get.assert_not_called()
+
+
 def test_timeout_pop_does_not_cross_connection_generation() -> None:
     backend = _backend()
     connection_a, channel_a = _handles("a")
