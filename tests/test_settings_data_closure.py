@@ -619,7 +619,6 @@ def test_mongodb_indexes_and_public_operations_keep_domains_and_cleanup(mocker) 
     }
     sets.insert_one.return_value = None
     sets.delete_one.return_value.deleted_count = 1
-    sets.find_one.return_value = {"item_hash": "x"}
     sets.count_documents.return_value = 1
     storage.replace_one.return_value = None
     storage.find_one.side_effect = [{"key": "k", "data": b"v"}, None]
@@ -628,9 +627,12 @@ def test_mongodb_indexes_and_public_operations_keep_domains_and_cleanup(mocker) 
     backend.push("jobs", b"x")
     assert backend.pop("jobs") == b"x"
     assert backend.add("s", b"x") is True
-    assert backend.remove("s", b"x") is True
+    sets.find_one.return_value = sets.insert_one.call_args.args[0]
     assert backend.contains("s", b"x") is True
     assert backend.set_len("s") == 1
+    assert backend.remove("s", b"x") is True
+    sets.find_one.return_value = None
+    assert backend.contains("s", b"x") is False
     backend.store("k", b"v")
     assert backend.retrieve("k") == b"v"
     assert backend.delete("k") is True

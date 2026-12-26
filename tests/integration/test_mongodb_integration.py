@@ -35,6 +35,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 
@@ -330,23 +331,37 @@ def test_pop_does_not_decode_unrelated_fields_after_delete(
         mongo_backend.clear_queue(queue)
 
 
-@pytest.mark.parametrize("operation", ["queue_len", "pop", "clear_queue"])
-def test_queue_names_stay_distinct_under_case_insensitive_collation(
-    mongo_backend, unique_prefix, operation
-):
-    """Collection defaults must not let one consumer take another queue's work."""
+@contextmanager
+def _collated_collection(mongo_backend, setting):
+    """Give just one capability a disposable case-insensitive collection."""
     from pymongo.collation import Collation
 
     from scrapy_extension.backends.mongodb import MongoDBBackend
 
     settings = _mongo_settings()
-    settings.queue_collection = f"inttest_queues_{uuid.uuid4().hex}"
+    name = f"inttest_{setting}_{uuid.uuid4().hex}"
+    setattr(settings, setting, name)
     backend = MongoDBBackend(settings)
     collection = mongo_backend._db.create_collection(
-        settings.queue_collection, collation=Collation(locale="en", strength=2)
+        name, collation=Collation(locale="en", strength=2)
     )
     try:
         backend.connect()
+        yield backend, collection
+    finally:
+        backend.disconnect()
+        collection.drop()
+
+
+@pytest.mark.parametrize("operation", ["queue_len", "pop", "clear_queue"])
+def test_queue_names_stay_distinct_under_case_insensitive_collation(
+    mongo_backend, unique_prefix, operation
+):
+    """Collection defaults must not let one consumer take another queue's work."""
+    with _collated_collection(mongo_backend, "queue_collection") as (
+        backend,
+        collection,
+    ):
         queue = f"{unique_prefix}:jobs"
         other = f"{unique_prefix}:Jobs"
         backend.push(other, b"other", priority=10)
@@ -360,9 +375,6 @@ def test_queue_names_stay_distinct_under_case_insensitive_collation(
             backend.clear_queue(queue)
             assert backend.queue_len(queue) == 0
         assert backend.pop(other) == b"other"
-    finally:
-        backend.disconnect()
-        collection.drop()
 
 
 def test_active_filter_accepts_all_finite_bson_numeric_types(
@@ -410,6 +422,44 @@ def test_active_filter_accepts_all_finite_bson_numeric_types(
         assert mongo_backend.queue_len(queue) == 0
     finally:
         mongo_backend.clear_queue(queue)
+
+
+@pytest.mark.parametrize("operation", ["contains", "remove", "set_len", "clear_set"])
+def test_set_operations_ignore_case_variants(mongo_backend, unique_prefix, operation):
+    with _collated_collection(mongo_backend, "set_collection") as (backend, collection):
+        name = f"{unique_prefix}:seen"
+        other = f"{unique_prefix}:Seen"
+        assert backend.add(other, b"other")
+        assert backend.add(name, b"mine")
+        assert collection.count_documents({"set_name": name}) == 2
+        if operation == "set_len":
+            assert backend.set_len(name) == 1
+        elif operation == "clear_set":
+            backend.clear_set(name)
+            assert not backend.contains(name, b"mine")
+        else:
+            assert getattr(backend, operation)(name, b"other") is False
+        assert backend.contains(other, b"other")
+
+
+@pytest.mark.parametrize("field", ["set_name", "item_hash"])
+def test_set_membership_requires_scalar_fields(mongo_backend, unique_prefix, field):
+    from scrapy_extension.backends.base import _hash_item
+
+    name = f"{unique_prefix}:set"
+    collection = mongo_backend._set_collection
+    document = {"set_name": name, "item_hash": _hash_item(b"other")}
+    document[field] = [document[field]]
+    identity = collection.insert_one(document).inserted_id
+    try:
+        assert not mongo_backend.contains(name, b"other")
+        assert not mongo_backend.remove(name, b"other")
+        assert mongo_backend.set_len(name) == 0
+        assert collection.count_documents({"_id": identity}) == 1
+        mongo_backend.clear_set(name)
+        assert collection.count_documents({"_id": identity}) == int(field == "set_name")
+    finally:
+        collection.delete_one({"_id": identity})
 
 
 def test_set_add_duplicate_contract(mongo_backend, unique_prefix):

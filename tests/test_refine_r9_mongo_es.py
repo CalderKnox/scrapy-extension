@@ -21,6 +21,7 @@ from hypothesis import strategies as st
 
 from scrapy_extension.backends import elasticsearch as es_module
 from scrapy_extension.backends import mongodb as mongo_module
+from scrapy_extension.backends.base import _hash_item
 from scrapy_extension.backends.elasticsearch import (
     ElasticSearchBackend,
     _api_error_has_type,
@@ -523,11 +524,21 @@ def test_mongodb_contains_rejects_malformed_find_one_replies(
         assert hostile_hash.calls == []
 
 
+@pytest.mark.parametrize(("name", "item"), [("Seen", b"item"), ("seen", b"other")])
+def test_mongodb_contains_rejects_mismatched_member(mocker, name, item):
+    backend, _client, _queue, sets, _storage = _mongo_backend(mocker)
+    sets.find_one.return_value = {"set_name": name, "item_hash": _hash_item(item)}
+    with pytest.raises(
+        BackendConnectionError, match="MongoDB set membership check failed"
+    ):
+        backend.contains("seen", b"item")
+
+
 def test_mongodb_contains_accepts_present_document_and_absent_none(
     mocker: Any,
 ) -> None:
     backend, _client, _queue, sets, _storage = _mongo_backend(mocker)
-    sets.find_one.return_value = {"set_name": "seen", "item_hash": "abc123"}
+    sets.find_one.return_value = {"set_name": "seen", "item_hash": _hash_item(b"item")}
     assert backend.contains("seen", b"item") is True
     sets.find_one.return_value = None
     assert backend.contains("seen", b"item") is False

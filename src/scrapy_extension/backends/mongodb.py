@@ -156,9 +156,9 @@ _MONGODB_QUEUE_POP_ERROR = "MongoDB queue pop failed."
 _MONGODB_QUEUE_LENGTH_ERROR = "MongoDB queue length read failed."
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
-_QUEUE_COUNT_LIMIT = 100000
-# Queue names are exact identifiers even on locale-aware collections.
-_QUEUE_COLLATION = Collation(locale="simple")
+_COUNT_LIMIT = 100000
+# Logical identifiers are exact even on locale-aware collections.
+_IDENTIFIER_COLLATION = Collation(locale="simple")
 _MISSING = object()
 _MALFORMED = object()
 
@@ -267,9 +267,43 @@ def _scalar_type(bson_type: str) -> dict[str, Any]:
     return {"$type": bson_type, "$not": {"$type": "array"}}
 
 
+def _exact_string(value: str) -> dict[str, Any]:
+    """Pair with simple collation so neither arrays nor spelling variants match."""
+    return {"$eq": value, **_scalar_type("string")}
+
+
+def _set_member_filter(set_name: str, item_hash: str) -> dict[str, Any]:
+    return {"set_name": _exact_string(set_name), "item_hash": _exact_string(item_hash)}
+
+
+def _has_set_member(
+    collection: Collection[dict[str, Any]], set_name: str, item_hash: str
+) -> bool:
+    """Only a matching scalar identity is evidence of membership."""
+    result = collection.find_one(
+        _set_member_filter(set_name, item_hash),
+        {"_id": 0, "set_name": 1, "item_hash": 1},
+        collation=_IDENTIFIER_COLLATION,
+    )
+    if result is None:
+        return False
+    name = _mapping_get(result, "set_name")
+    digest = _mapping_get(result, "item_hash")
+    if (
+        type(name) is not str
+        or name != set_name
+        or type(digest) is not str
+        or digest != item_hash
+    ):
+        raise BackendConnectionError(
+            _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
+        )
+    return True
+
+
 def _queue_owner_filter(queue_name: str) -> dict[str, Any]:
     """An array containing a queue name is not owned by that queue."""
-    return {"queue_name": {"$eq": queue_name, **_scalar_type("string")}}
+    return {"queue_name": _exact_string(queue_name)}
 
 
 def _active_queue_filter(queue_name: str) -> dict[str, Any]:
@@ -1559,7 +1593,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = generation.queue_collection.find_one_and_delete(
                     _active_queue_filter(queue_name),
                     sort=[("priority", ASCENDING), ("created_at", ASCENDING)],
-                    collation=_QUEUE_COLLATION,
+                    collation=_IDENTIFIER_COLLATION,
                     projection={
                         "_id": 0,
                         "queue_name": 1,
@@ -1625,8 +1659,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             with self._lease_generation("read queue length") as generation:
                 result = generation.queue_collection.count_documents(
                     _active_queue_filter(queue_name),
-                    limit=_QUEUE_COUNT_LIMIT,
-                    collation=_QUEUE_COLLATION,
+                    limit=_COUNT_LIMIT,
+                    collation=_IDENTIFIER_COLLATION,
                 )
                 if type(result) is not int or result < 0:
                     raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len")
@@ -1655,7 +1689,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("clear queue") as generation:
                 generation.queue_collection.delete_many(
-                    _queue_owner_filter(queue_name), collation=_QUEUE_COLLATION
+                    _queue_owner_filter(queue_name), collation=_IDENTIFIER_COLLATION
                 )
         except PyMongoError as e:
             msg = f"Failed to clear queue {queue_name}: {e}"
@@ -1727,10 +1761,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("remove from set") as generation:
                 result = generation.set_collection.delete_one(
-                    {
-                        "set_name": set_name,
-                        "item_hash": _hash_item(item),
-                    }
+                    _set_member_filter(set_name, _hash_item(item)),
+                    collation=_IDENTIFIER_COLLATION,
                 )
                 deleted = _deleted_one_result(result)
         except PyMongoError as e:
@@ -1765,29 +1797,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(set_name, "set_name")
         try:
             with self._lease_generation("check set membership") as generation:
-                result = generation.set_collection.find_one(
-                    {
-                        "set_name": set_name,
-                        "item_hash": _hash_item(item),
-                    }
+                return _has_set_member(
+                    generation.set_collection, set_name, _hash_item(item)
                 )
-        except PyMongoError as e:
+        except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
-                f"MongoDB set contains failed for {set_name!r}: {e}",
-                backend_type="mongodb",
+                _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
             ) from e
-        if result is None:
-            return False
-        if not _is_mapping_like(result):
-            raise BackendConnectionError(
-                _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
-            )
-        item_hash = _mapping_get(result, "item_hash", _MISSING)
-        if type(item_hash) is not str or not item_hash:
-            raise BackendConnectionError(
-                _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"
-            )
-        return True
 
     @set_operation_error_boundary(
         _MONGODB_SET_LENGTH_ERROR,
@@ -1795,23 +1811,21 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         validator=_validate_set_name_argument,
     )
     def set_len(self, set_name: str) -> int:
-        """Get set size.
+        """Count scalar string fingerprints for this exact set name.
 
-        Uses count_documents with limit to avoid O(n) full collection scans.
-        The limit (100000) provides an upper bound; for sets exceeding this
-        threshold, the returned value indicates "at least N" rather than exact count.
-
-        Args:
-            set_name: Name of the set.
-
-        Returns:
-            Number of items in the set (capped at 100000).
+        At 100,000 matches the result is a lower bound. The cap does not
+        bound the number of documents examined.
         """
         _validate_key_name(set_name, "set_name")
         try:
             with self._lease_generation("read set length") as generation:
                 result = generation.set_collection.count_documents(
-                    {"set_name": set_name}, limit=_QUEUE_COUNT_LIMIT
+                    {
+                        "set_name": _exact_string(set_name),
+                        "item_hash": _scalar_type("string"),
+                    },
+                    limit=_COUNT_LIMIT,
+                    collation=_IDENTIFIER_COLLATION,
                 )
                 if type(result) is not int or result < 0:
                     raise BackendConnectionError(
@@ -1843,7 +1857,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(set_name, "set_name")
         try:
             with self._lease_generation("clear set") as generation:
-                generation.set_collection.delete_many({"set_name": set_name})
+                generation.set_collection.delete_many(
+                    {"set_name": _exact_string(set_name)},
+                    collation=_IDENTIFIER_COLLATION,
+                )
         except PyMongoError as e:
             # R-rclears-mongo: wrap operational PyMongoError (parity with add
             # R-dupe-1 #38 + redis clear_set #71) so BackendDupeFilter's

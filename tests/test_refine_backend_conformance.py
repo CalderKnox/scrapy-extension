@@ -35,6 +35,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     SetBackend,
     StorageBackend,
+    _hash_item,
 )
 from scrapy_extension.backends.connectors import (
     QUEUE_CAPABLE_BACKENDS,
@@ -1275,7 +1276,8 @@ def test_set_operation_return_contracts(mocker: Any, backend_name: str) -> None:
                 SimpleNamespace(deleted_count=1),
                 SimpleNamespace(deleted_count=0),
             ]
-            collection.find_one.side_effect = [{"item_hash": "h"}, None]
+            member = {"set_name": "seen", "item_hash": _hash_item(b"item")}
+            collection.find_one.side_effect = [member, None]
             collection.count_documents.return_value = 3
             assert backend.add("seen", b"item") is True
             assert backend.add("seen", b"item") is False

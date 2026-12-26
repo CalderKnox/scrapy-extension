@@ -1259,10 +1259,7 @@ def test_mongodb_backend_set_operations(mocker):
     mock_collection.insert_one.assert_called_once()
 
     # Test contains (item exists)
-    mock_collection.find_one.return_value = {
-        "set_name": "test_set",
-        "item_hash": "abc123",
-    }
+    mock_collection.find_one.return_value = mock_collection.insert_one.call_args.args[0]
     result = backend.contains("test_set", b"test_item")
     assert result is True
 
@@ -1337,7 +1334,16 @@ def test_mongodb_backend_set_len(mocker):
     result = backend.set_len("test_set")
     assert result == 3
     mock_collection.count_documents.assert_called_once_with(
-        {"set_name": "test_set"}, limit=100000
+        {
+            "set_name": {
+                "$eq": "test_set",
+                "$type": "string",
+                "$not": {"$type": "array"},
+            },
+            "item_hash": {"$type": "string", "$not": {"$type": "array"}},
+        },
+        limit=100000,
+        collation=Collation(locale="simple"),
     )
 
 
@@ -1379,7 +1385,16 @@ def test_mongodb_backend_clear_set(mocker):
     backend._set_collection = mock_collection
 
     backend.clear_set("test_set")
-    mock_collection.delete_many.assert_called_once_with({"set_name": "test_set"})
+    mock_collection.delete_many.assert_called_once_with(
+        {
+            "set_name": {
+                "$eq": "test_set",
+                "$type": "string",
+                "$not": {"$type": "array"},
+            }
+        },
+        collation=Collation(locale="simple"),
+    )
 
 
 def test_mongodb_backend_storage_operations(mocker):
