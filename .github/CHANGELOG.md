@@ -26,6 +26,10 @@ successfully can still miss the existing backlog if its queue names changed.
   setup and lock waits now count against timed work-stealing, throttled and SQS
   pops. Priority scans and delayed publication also reduce the remaining wait.
   Keep driver timeouts in place: a pop deadline cannot interrupt a backend call.
+- **[Redis queue recovery](../docs/05-runbooks/runbook.md#diagnose-redis-pops):**
+  a stale entry no longer hides the next available payload. A cleanup-limit
+  error means members remain. A lost reply means a delivery may already have
+  been consumed. Check which happened before polling again.
 - **[RabbitMQ deliveries](../docs/05-runbooks/runbook.md#clear-a-rabbitmq-queue):**
   keep a token for each overlapping delivery. Settle outstanding work before
   clearing. Never retry a tokenless acknowledgement on a replacement channel.
@@ -227,11 +231,11 @@ before allowing a new worker to consume the backlog.
   credential, TLS, mode, or namespace values. Candidates remain private
   through their health check, and disconnect fences both in-progress and
   already queued connection intents. Every bundled queue, set, storage, and
-  health operation leases one client and namespace snapshot; timed pop is
-  interrupted by teardown, while other admitted operations drain before the
-  data client and all Sentinel discovery clients close. A new operation after
-  completed teardown retains lazy reconnect, but an old loop cannot cross that
-  boundary. Direct Redis pop now rejects booleans, negative, non-finite,
+  health operation leases one client and namespace snapshot. Teardown stops
+  timed polling but preserves payloads received from in-flight commands.
+  Admitted commands drain before the data client and all Sentinel discovery
+  clients close. After teardown, only a new operation can reconnect lazily.
+  Direct Redis pop now rejects booleans, negative, non-finite,
   non-numeric, and overflowing timeout values before lazy connection. A failed
   SCAN/DELETE storage clear is explicitly reported as possibly partial. The raw
   `client` property remains a point-in-time compatibility escape hatch and is
@@ -671,8 +675,9 @@ before allowing a new worker to consume the backlog.
   - ElasticSearch CLOUD mode fail-fast: `ElasticSearchSettings` now rejects
     `mode=CLOUD` without `cloud_id` at construction (was a connect-time error).
 - **Queue, storage, serialization, and observability features.**
-  - Redis pop/push atomicity via Lua scripts (`ZPOPMAX+HGET+HDEL`,
-    `INCR+ZADD+HSET`). FIFO ordering within same priority via counter prefix.
+  - Redis uses atomic Lua scripts for push (`INCR`, `ZADD`, `HSET`) and
+    pop (`ZPOPMIN`, `HGET`, `HDEL`). Negated scores put higher priorities
+    first; a counter prefix preserves FIFO order within a priority.
   - Namespaced hash-tagged queue item/payload/counter keys
     (`{<namespace>:queue:<name>}:*`) for Redis Cluster slot affinity.
   - Cross-mode settings validation: Redis SENTINEL mode validates `sentinels`
@@ -1104,6 +1109,15 @@ before allowing a new worker to consume the backlog.
   - A catch-up scan after a full rotation still releases overdue requests
     without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
+  - **Redis distinguishes stale entries from an empty queue.** One atomic
+    probe examines up to 16 members and returns the first live payload,
+    including empty bytes. If all 16 lack payloads and more members remain,
+    `QueueError` reports the cleanup limit. Extra response fields or a
+    payload attached to an empty status now stop polling with `QueueError`.
+  - **Redis timed pops stop on disconnect without discarding deliveries.**
+    `pop()` and `pop_with_ack()` recheck the leased client after setup and
+    waits, even if the wakeup fails. A positive fractional timeout no longer
+    rounds away on an unchanged clock. Each wait is capped at 50 ms.
   - **RabbitMQ operations no longer switch channels during admission.** A
     reconnect between the health check and the operation now raises
     `QueueError` rather than redirecting a receive, purge or settlement.

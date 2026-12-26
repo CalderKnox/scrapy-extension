@@ -205,6 +205,7 @@ or cancel an SDK call already in progress.
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
+| Redis polling | [Separate waiting for work from waiting for Redis](#diagnose-redis-pops). A short poll cannot cancel a socket operation. |
 | RabbitMQ polling | [Check channel contention and the first get](#diagnose-rabbitmq-polls). Even `timeout=0` can wait behind a purge. |
 | SQS receives and redelivery | [Distinguish receive waits from visibility leases](#diagnose-sqs-receives). A busy queue lookup or purge can exhaust a pop budget before a receive is sent. |
 | Long Pulsar or RocketMQ receives | The `pop()` timeout. These backends split long finite condition waits to avoid platform `OverflowError`. |
@@ -227,6 +228,32 @@ traceback once the drain completes. If the drain deadline expires while a
 signal is pending, the signal still wins and carries a static note that the
 deadline expired; ordinary exceptions propagate unchanged instead of being
 misreported as a backend timeout.
+
+### Diagnose Redis pops
+
+**Check the result before issuing another pop.** A confirmed `None` allows
+another probe. A lost reply does not tell you whether Redis removed an item.
+
+| Direct backend result | What to do |
+|---|---|
+| Bytes, including `b""` | Process the item. It is already off the queue, even if the deadline passed or shutdown began during the command. There is no acknowledgement token. |
+| `None` (or `(None, None)`) | No item was available at the last probe. Continue normal polling. Check the namespace if another worker sees a backlog. |
+| `QueueError` reports the orphan cleanup limit | The script removed 16 stale entries and stopped before inspecting the next member. Check the queue keys as described below. Do not mark the queue drained. |
+| `QueueError` reports disconnect while waiting | Let [teardown finish](#redis-reconnect-and-shutdown-boundary). Start a new operation only if the worker should still be running. |
+| Lost or malformed response | Stop automatic retries. Reconcile request identities with application state. A second pop cannot recover a lost payload and may consume another item. |
+
+**If cleanup hits the limit**, pause writers and consumers and take a backup.
+Compare the sorted-set members with the corresponding fields in the payload
+hash. Check for an incomplete restore or migration: the [three queue keys](../06-guides/user-guides/migration-guide.md#redis-physical-key-layout)
+belong together. Recover missing work from a consistent backup or the source
+of record before resuming. Do not clear the queue to remove the error.
+
+**If polling is slow**, check `SCRAPY_REDIS_SOCKET_CONNECT_TIMEOUT` and
+`SCRAPY_REDIS_SOCKET_TIMEOUT` separately. `timeout=0` still makes one
+synchronous Lua probe. A positive timeout includes lazy setup and earlier
+probes. If they use 80 ms of a 100 ms budget, the next wait gets at most
+20 ms. Each wait is capped at 50 ms and followed by a probe unless the
+client is retiring. The deadline does not cancel an in-flight command.
 
 ### Diagnose RabbitMQ polls
 
@@ -696,18 +723,16 @@ never flushes the Redis database.
 
 ### Redis reconnect and shutdown boundary
 
-A Redis backend publishes one fully health-checked client generation. Repeated
-`connect()` calls are no-ops while that generation remains published; they do
-not recheck health. After `ping()` fails, or before applying changed
-connection-used endpoint, credential, TLS, mode, or namespace settings, run an
-explicit `disconnect()` / `connect()` sequence. Bundled operations admitted
-before teardown keep the old client and namespace until they finish. New
-admission cannot splice into that generation, and a timed queue pop wakes with
-`QueueError` rather than polling a replacement. Once teardown completes, a
-brand-new operation may use the established lazy reconnect behavior. Admitted
-operations hold exact-identity lease tokens released with bounded retries, so
-an interruption cannot strand teardown or leak leases into a replacement
-generation.
+**Call `disconnect()` and then `connect()` after a failed `ping()` or to
+apply endpoint, credential, TLS, mode or namespace changes.** Repeated
+`connect()` calls on a published client neither replace it nor check health.
+
+Every operation keeps its original client and namespace until it finishes.
+Disconnect stops new admission and wakes [timed polls](#diagnose-redis-pops).
+A waiting poll raises `QueueError`; if an in-flight command returns a payload,
+the backend passes it to the caller. Only a new operation after teardown can
+connect lazily to a replacement. Each operation releases its own lease with
+bounded cleanup retries.
 
 Budget shutdown for the longest admitted Redis RPC and for a complete
 `clear_storage()` SCAN/DELETE sequence. Quiesce writers before a maintenance

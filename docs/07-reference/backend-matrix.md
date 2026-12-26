@@ -2,7 +2,7 @@
 
 - **Status:** active
 - **Owner:** scrapy-extension maintainers
-- **Last reviewed:** 2026-12-25
+- **Last reviewed:** 2026-12-26
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
 ## At a glance
@@ -25,7 +25,7 @@
 
 | Backend key | Class | Optional extra | Queue | Set / dedup | Storage | Modes | Delivery semantics |
 | --- | --- | --- |:---:|:---:|:---:| --- | --- |
-| `redis` | `RedisBackend` | `redis` | ✓ | ✓ | ✓ | `standalone`, `master_slave` (deprecated), `sentinel`, `cluster` | Atomic pop; priority supported |
+| `redis` | `RedisBackend` | `redis` | ✓ | ✓ | ✓ | `standalone`, `master_slave` (deprecated), `sentinel`, `cluster` | Atomic pop; priority supported; [bounded stale-entry cleanup](../05-runbooks/runbook.md#diagnose-redis-pops) |
 | `mongodb` | `MongoDBBackend` | `mongodb` | ✓ | ✓ | ✓ | `standalone`, `replica_set`, `sharded_cluster`, `atlas` | Atomic pop; priority supported |
 | `elasticsearch` | `ElasticSearchBackend` | `elasticsearch` | ✓ | ✓ | ✓ | `standalone`, `cloud` | Atomic pop; priority supported |
 | `kafka` | `KafkaBackend` | `kafka` | ✓ | — | — | `standalone`, `cluster`, `confluent` | Deferred ack; priority is partition-based |

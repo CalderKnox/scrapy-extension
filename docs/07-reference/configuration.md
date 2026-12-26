@@ -124,6 +124,11 @@ Each backend settings field is also a flat Scrapy setting and environment variab
 
 #### Redis (`SCRAPY_REDIS_`)
 
+**Set socket timeouts independently of the [pop timeout](../05-runbooks/runbook.md#diagnose-redis-pops).**
+The caller's `timeout` limits waiting for new work. It cannot interrupt a
+connection attempt or an outstanding Redis command. Neither retry setting
+below enables replay of a pop after a lost reply.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SCRAPY_REDIS_MODE` | `standalone` | `standalone`, `sentinel`, `cluster`, or deprecated primary-only `master_slave` alias (`replicas` empty, `read_from_replicas` false). |

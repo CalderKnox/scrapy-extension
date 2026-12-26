@@ -500,16 +500,25 @@ mutated `RedisSettings` and called `connect()` again must use the same sequence
 before expecting a changed connection-used endpoint, credential, TLS policy,
 mode, or namespace to take effect.
 
-Every bundled backend operation is pinned to its issuing generation. A timed
-`pop()` that overlaps teardown now raises `QueueError` instead of continuing to
-poll through a replacement client. Other already admitted operations drain;
-this keeps a multi-step `clear_storage()` on one client but means shutdown can
-wait for its SCAN/DELETE sequence or another active Redis command. Size socket
-timeouts and maintenance windows accordingly, and stop new work before a large
-clear. SCAN is not a transactional keyspace snapshot: concurrent external
-writers can be missed, and a failure after accepted deletes is reported as
-possibly partial. Quiesce writers and rerun a failed maintenance clear after
-repairing Redis connectivity.
+**Check how direct callers handle `QueueError`.** The polling changes do not
+change the namespaced key layout or payload format.
+
+- A timed `pop()` or `pop_with_ack()` that detects teardown stops with
+  `QueueError` rather than polling again. Keep a payload returned by an
+  in-flight command, even during shutdown: Redis has already removed it.
+- A [cleanup-limit error](../../05-runbooks/runbook.md#diagnose-redis-pops)
+  means the script removed 16 entries without payloads and more members
+  remain. Do not treat it as an empty queue. Check that the queue's sorted
+  set and payload hash were migrated together. If you restrict Redis commands
+  by role, allow `ZCARD` on the items key for consumers as well as for depth
+  checks. The pop script uses it to check for remaining work at the limit.
+
+**Allow admitted commands to drain.** A multi-step `clear_storage()` stays
+on one client, so shutdown can wait for its SCAN/DELETE sequence or another
+active command. Size socket timeouts and maintenance windows accordingly.
+SCAN is not a transactional snapshot. Quiesce writers before a clear; if it
+fails after some deletes, repair connectivity and rerun it with writers
+still stopped.
 
 A new operation started after teardown completes retains lazy connection
 compatibility. An operation that overlapped teardown is fenced and cannot

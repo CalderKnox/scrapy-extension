@@ -136,6 +136,24 @@ The scheduler raises `ConfigurationError` for a backend with
 unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` opts out. No bundled backend can
 hit this gate — it is a defensive backstop for third-party implementations.
 
+### Redis direct callers
+
+**Test `item is None`, not `if not item`.** `b""` is a delivery. Redis has
+already consumed it, and `pop_with_ack()` always returns `None` for the token.
+
+- **One probe** checks up to 16 sorted-set members in priority order and
+  removes at most one live payload. Missing payloads are skipped. If all 16
+  are missing and more members remain, the call raises `QueueError` rather
+  than returning an empty result.
+- **One call** makes one probe at `timeout=0`. A positive timeout allows
+  another probe after a confirmed empty result. It does not authorize a
+  retry after a transport failure or malformed response.
+- **Disconnect** stops further timed polling on the old client. An in-flight
+  probe that returns a payload still delivers it to the caller.
+
+See [Redis pop diagnostics](../05-runbooks/runbook.md#diagnose-redis-pops)
+for timeout settings and recovery steps.
+
 ### RabbitMQ direct callers
 
 **Use `pop_with_ack()` for overlapping deliveries.** Pass the returned token

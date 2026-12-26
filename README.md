@@ -659,6 +659,13 @@ backend or a smaller native timeout when a tighter heartbeat budget is needed.
 
 ### Redis (standalone, sentinel, cluster; deprecated master_slave alias)
 
+**Use a unique namespace and treat a returned payload as consumed.** Redis
+removes the item during `pop()`; there is no later acknowledgement. If the
+reply is lost, reconcile the work before popping again. A cleanup-limit
+error is different: the script discarded 16 entries with missing payloads
+and left the rest of the queue untouched.
+[Diagnose Redis pops](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-redis-pops).
+
 ```python
 SCRAPY_BACKEND_TYPE = "redis"
 SCRAPY_REDIS_HOST = "localhost"
@@ -671,7 +678,7 @@ Redis physical keys are now isolated as `<namespace>:set:*`,
 deliberately no fallback to the legacy unnamespaced layout because that could
 read or delete another application's keys in a shared database. Persistent
 deployments must drain or explicitly migrate the old keys before upgrading;
-see the [migration guide](https://github.com/azwpayne/scrapy-extension/blob/main/docs/06-guides/user-guides/migration-guide.md#redis-physical-key-layout).
+see the [migration guide](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/06-guides/user-guides/migration-guide.md#redis-physical-key-layout).
 
 Redis topology settings are deliberately explicit:
 
@@ -705,28 +712,20 @@ numeric IPv4 lookalikes include `127.1`, `0177.0.0.1`, `2130706433`,
 or DNS name. Non-selected topology nodes and non-default mode controls fail
 rather than being ignored.
 
-Redis connections are immutable generations. While a generation is published,
-`connect()` is an idempotent no-op; it is not a health probe. Every bundled
-queue, set, storage, and health operation stays on one client and one namespace
-snapshot through completion. To recover after a failed `ping()`, or to apply a
-changed connection-used endpoint, credential, TLS, mode, or namespace setting,
-call `disconnect()` and then `connect()`. During disconnect, new admission is
-rejected, a timed queue pop wakes with `QueueError`, and other admitted
-operations drain before the retired data and Sentinel discovery clients close.
-After teardown completes, a brand-new operation retains the established lazy
-reconnect behavior; an already admitted loop can never make that transition.
-Each admitted operation holds an exact-identity generation lease token released
-with bounded retries, so a control-flow interruption cannot strand teardown or
-leak lease bookkeeping into a replacement generation.
-In particular, a storage clear cannot scan with one client and delete through
-a replacement. A Redis-layer clear failure may follow accepted deletes and is
-reported as possibly partial.
+**Reconnect explicitly after a failed `ping()` or a configuration change.**
+Call `disconnect()` and then `connect()`. Calling `connect()` alone on an
+active client does not check health or apply new settings. Each operation
+uses one client and namespace snapshot.
 
-The concrete backend's `client` property remains a lazy, point-in-time SDK
-escape hatch for compatibility. Do not retain that raw object across
-disconnect or use it to compose lifecycle-sensitive multi-command operations;
-the generation lease protects the bundled backend methods, not external SDK
-calls made after the property returns.
+- During disconnect, new operations are rejected. A waiting timed pop raises
+  `QueueError` instead of polling again. Keep any payload an in-flight command
+  returns, including `b""`.
+- Admitted operations drain before their clients close. A storage clear cannot
+  scan through one client and delete through a replacement. If it fails, some
+  deletes may already have succeeded.
+- After teardown, a **new** operation can connect lazily. The raw `client`
+  property has no lease after it returns; do not retain it across reconnects.
+  See [Redis reconnect and shutdown](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#redis-reconnect-and-shutdown-boundary).
 
 Bundled Redis data commands are not automatically replayed after an
 outcome-ambiguous connection, write, or response failure. Redis may have
