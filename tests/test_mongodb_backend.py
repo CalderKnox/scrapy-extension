@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import PropertyMock
 
 import pytest
+from pymongo.collation import Collation
 
 from scrapy_extension.backends.mongodb import MongoDBBackend, _active_queue_filter
 from scrapy_extension.exceptions import (
@@ -1174,7 +1175,9 @@ def test_mongodb_backend_queue_len(mocker):
     result = backend.queue_len("test_queue")
     assert result == 5
     mock_collection.count_documents.assert_called_once_with(
-        _active_queue_filter("test_queue"), limit=100000
+        _active_queue_filter("test_queue"),
+        limit=100000,
+        collation=Collation(locale="simple"),
     )
 
 
@@ -1215,7 +1218,8 @@ def test_mongodb_backend_clear_queue(mocker):
                 "$type": "string",
                 "$not": {"$type": "array"},
             }
-        }
+        },
+        collation=Collation(locale="simple"),
     )
 
 

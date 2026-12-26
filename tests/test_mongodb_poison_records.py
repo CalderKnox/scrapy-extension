@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from bson.binary import Binary
 from bson.errors import BSONError
+from pymongo.collation import Collation
 
 from scrapy_extension.backends.mongodb import (
     MongoDBBackend,
@@ -54,7 +55,9 @@ class _AtomicQueueCollection:
         *,
         sort: list[tuple[str, int]],
         projection: dict[str, int],
+        collation: Collation,
     ) -> dict[str, Any] | None:
+        assert collation == Collation(locale="simple")
         assert query == _active_queue_filter(_QUEUE)
         assert sort == [("priority", 1), ("created_at", 1)]
         assert projection == {
@@ -80,7 +83,10 @@ class _AtomicQueueCollection:
             self.documents.remove(winner)
             return winner
 
-    def count_documents(self, query: dict[str, Any], *, limit: int) -> int:
+    def count_documents(
+        self, query: dict[str, Any], *, limit: int, collation: Collation
+    ) -> int:
+        assert collation == Collation(locale="simple")
         assert query == _active_queue_filter(_QUEUE)
         with self._lock:
             self.count_calls += 1
@@ -92,7 +98,8 @@ class _AtomicQueueCollection:
                 ),
             )
 
-    def delete_many(self, query: dict[str, Any]) -> None:
+    def delete_many(self, query: dict[str, Any], *, collation: Collation) -> None:
+        assert collation == Collation(locale="simple")
         assert query == {"queue_name": _active_queue_filter(_QUEUE)["queue_name"]}
         with self._lock:
             self.clear_calls += 1

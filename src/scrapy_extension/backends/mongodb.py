@@ -48,6 +48,7 @@ from scrapy_extension.core.types import validate_key_name as _validate_key_name
 # 'bson'``.
 try:
     from pymongo import ASCENDING, MongoClient, ReadPreference
+    from pymongo.collation import Collation
     from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
     from pymongo.read_concern import ReadConcern
     from pymongo.write_concern import WriteConcern
@@ -156,6 +157,8 @@ _MONGODB_QUEUE_LENGTH_ERROR = "MongoDB queue length read failed."
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
 _QUEUE_COUNT_LIMIT = 100000
+# Queue names are exact identifiers even on locale-aware collections.
+_QUEUE_COLLATION = Collation(locale="simple")
 _MISSING = object()
 _MALFORMED = object()
 
@@ -1551,6 +1554,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = generation.queue_collection.find_one_and_delete(
                     _active_queue_filter(queue_name),
                     sort=[("priority", ASCENDING), ("created_at", ASCENDING)],
+                    collation=_QUEUE_COLLATION,
                     projection={
                         "_id": 0,
                         "queue_name": 1,
@@ -1616,7 +1620,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("read queue length") as generation:
                 result = generation.queue_collection.count_documents(
-                    _active_queue_filter(queue_name), limit=_QUEUE_COUNT_LIMIT
+                    _active_queue_filter(queue_name),
+                    limit=_QUEUE_COUNT_LIMIT,
+                    collation=_QUEUE_COLLATION,
                 )
                 if type(result) is not int or result < 0:
                     raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len")
@@ -1644,7 +1650,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(queue_name, "queue_name")
         try:
             with self._lease_generation("clear queue") as generation:
-                generation.queue_collection.delete_many(_queue_owner_filter(queue_name))
+                generation.queue_collection.delete_many(
+                    _queue_owner_filter(queue_name), collation=_QUEUE_COLLATION
+                )
         except PyMongoError as e:
             msg = f"Failed to clear queue {queue_name}: {e}"
             raise QueueError(msg, queue_name=queue_name, operation="clear_queue") from e

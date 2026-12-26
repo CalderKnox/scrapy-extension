@@ -330,6 +330,41 @@ def test_pop_does_not_decode_unrelated_fields_after_delete(
         mongo_backend.clear_queue(queue)
 
 
+@pytest.mark.parametrize("operation", ["queue_len", "pop", "clear_queue"])
+def test_queue_names_stay_distinct_under_case_insensitive_collation(
+    mongo_backend, unique_prefix, operation
+):
+    """Collection defaults must not let one consumer take another queue's work."""
+    from pymongo.collation import Collation
+
+    from scrapy_extension.backends.mongodb import MongoDBBackend
+
+    settings = _mongo_settings()
+    settings.queue_collection = f"inttest_queues_{uuid.uuid4().hex}"
+    backend = MongoDBBackend(settings)
+    collection = mongo_backend._db.create_collection(
+        settings.queue_collection, collation=Collation(locale="en", strength=2)
+    )
+    try:
+        backend.connect()
+        queue = f"{unique_prefix}:jobs"
+        other = f"{unique_prefix}:Jobs"
+        backend.push(other, b"other", priority=10)
+        backend.push(queue, b"mine")
+        assert collection.count_documents({"queue_name": queue}) == 2
+        if operation == "queue_len":
+            assert backend.queue_len(queue) == 1
+        elif operation == "pop":
+            assert backend.pop(queue) == b"mine"
+        else:
+            backend.clear_queue(queue)
+            assert backend.queue_len(queue) == 0
+        assert backend.pop(other) == b"other"
+    finally:
+        backend.disconnect()
+        collection.drop()
+
+
 def test_active_filter_accepts_all_finite_bson_numeric_types(
     mongo_backend, unique_prefix
 ):
