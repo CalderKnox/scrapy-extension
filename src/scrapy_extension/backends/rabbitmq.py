@@ -54,6 +54,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     _DurablePushRequired,
     _QueuePushReceipt,
+    _validate_binary_payload,
     _validate_priority,
 )
 from scrapy_extension.exceptions import (
@@ -142,8 +143,8 @@ def _validate_queue_push_arguments(
 ) -> None:
     """Validate queue push inputs before the push lock or driver I/O."""
     _validate_key_name(queue_name, "queue_name")
-    del item
     _validate_priority(priority)
+    _validate_binary_payload(item, "item")
 
 
 def _validate_pop_arguments(
@@ -1469,8 +1470,9 @@ class RabbitMQBackend(Backend, QueueBackend):
             priority: Priority value (higher = more urgent, max 255).
 
         Raises:
+            TypeError: If item is not bytes.
+            ValueError: If the queue name or priority is invalid.
             QueueError: If the push operation fails.
-            ValueError: If queue_name contains invalid characters.
         """
         self._push_with_durability(queue_name, item, priority)
 

@@ -65,6 +65,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     SetBackend,
     StorageBackend,
+    _validate_binary_payload,
     _validate_priority,
     _validate_ttl,
 )
@@ -616,8 +617,8 @@ def _validate_queue_push_arguments(
 ) -> None:
     """Validate queue push inputs before the queue error boundary and I/O."""
     _validate_elasticsearch_name(queue_name, "queue_name")
-    del item
     _validate_priority(priority)
+    _validate_binary_payload(item, "item")
 
 
 def _validate_pop_arguments(
@@ -1611,8 +1612,9 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             priority: Priority value (higher = more urgent).
 
         Raises:
+            TypeError: If item is not bytes.
+            ValueError: If the queue name or priority is invalid.
             QueueError: If the push operation fails.
-            ValueError: If queue_name contains invalid characters.
         """
         _validate_elasticsearch_name(queue_name, "queue_name")
         document_id = uuid.uuid4().hex

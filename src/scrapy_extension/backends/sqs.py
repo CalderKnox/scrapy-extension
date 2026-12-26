@@ -61,6 +61,7 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     QueueBackend,
+    _validate_unprioritized_push,
 )
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -1067,7 +1068,7 @@ class SqsBackend(Backend, QueueBackend):
         "push",
         "Failed to push SQS message.",
         safe_messages=_SQS_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_unprioritized_push,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Send ``item`` to the SQS queue (priority ignored).
@@ -1078,7 +1079,8 @@ class SqsBackend(Backend, QueueBackend):
             priority: Ignored — SQS has no native priority.
 
         Raises:
-            QueueError: If the send fails.
+            TypeError: If item is not bytes.
+            QueueError: If the payload size is invalid or the send fails.
             ValueError: If queue_name contains invalid characters.
         """
         del priority

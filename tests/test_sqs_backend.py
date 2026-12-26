@@ -1139,6 +1139,16 @@ class TestSqsPushPop:
             character.isalnum() or character in "-_" for character in physical_name
         )
 
+    def test_invalid_push_cannot_resolve_or_create_a_queue(self, mocker) -> None:
+        backend, client = _connected(mocker)
+
+        with pytest.raises(TypeError, match="^item must be bytes$"):
+            backend.push("jobs", "text")  # type: ignore[arg-type]
+
+        client.get_queue_url.assert_not_called()
+        client.create_queue.assert_not_called()
+        client.send_message.assert_not_called()
+
     def test_push_enforces_base64_adjusted_raw_payload_limit(self, mocker) -> None:
         b, client = _connected(mocker)
         largest_raw_payload = b"x" * 786_432

@@ -47,6 +47,7 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     QueueBackend,
+    _validate_unprioritized_push,
 )
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -1083,7 +1084,7 @@ class RocketMQBackend(Backend, QueueBackend):
         "push",
         "Failed to push RocketMQ message.",
         safe_messages=_ROCKETMQ_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_unprioritized_push,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Push item to queue.
@@ -1094,6 +1095,7 @@ class RocketMQBackend(Backend, QueueBackend):
           priority: Priority value (higher = more urgent).
 
         Raises:
+          TypeError: If item is not bytes.
           QueueError: If push fails.
         """
         _validate_key_name(queue_name, "queue_name")

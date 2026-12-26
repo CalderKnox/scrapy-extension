@@ -664,6 +664,24 @@ def test_store_rejects_invalid_ttl(backend_name: str, ttl: object) -> None:
 
 
 @queue_backends
+@pytest.mark.parametrize(
+    "item",
+    ["secret-marker", 1, False, None, bytearray(b"item"), memoryview(b"item")],
+    ids=["text", "integer", "bool", "none", "bytearray", "memoryview"],
+)
+def test_push_rejects_nonbytes_before_backend_work(
+    mocker: Any, backend_name: str, item: object
+) -> None:
+    backend = _make_backend(backend_name)
+    lease = mocker.patch.object(backend, "_lease_generation")
+
+    with pytest.raises(TypeError, match="^item must be bytes$"):
+        backend.push("valid-queue", item=item)
+
+    lease.assert_not_called()
+
+
+@queue_backends
 @pytest.mark.parametrize("timeout", _BAD_TIMEOUTS)
 def test_pop_rejects_invalid_timeout(backend_name: str, timeout: object) -> None:
     backend = _make_backend(backend_name)

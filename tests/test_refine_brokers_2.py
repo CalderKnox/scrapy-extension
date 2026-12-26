@@ -92,6 +92,18 @@ def test_rabbitmq_durable_push_priority_error_is_redacted(mocker) -> None:
     channel.basic_publish.assert_not_called()
 
 
+def test_rabbitmq_durable_push_rejects_text_before_declaration() -> None:
+    marker = "rabbitmq-invalid-item-marker"
+    backend, channel = _rabbit_backend(marker)
+
+    with pytest.raises(QueueError) as exc_info:
+        backend._push_with_durability("jobs", marker)  # type: ignore[arg-type]
+
+    _assert_redacted(exc_info.value, marker)
+    channel.queue_declare.assert_not_called()
+    channel.basic_publish.assert_not_called()
+
+
 def test_rabbitmq_durable_push_preserves_policy_rejection(mocker) -> None:
     backend = RabbitMQBackend(RabbitMQSettings())
     channel = MagicMock(is_open=True)

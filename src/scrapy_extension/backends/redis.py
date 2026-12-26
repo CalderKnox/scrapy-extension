@@ -33,7 +33,6 @@ from scrapy_extension.backends._optional import (
     _optional_dependency_install_hint,
 )
 from scrapy_extension.backends._redaction import _redact
-from scrapy_extension.backends._untrusted import safe_issubclass as _safe_issubclass
 from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -65,6 +64,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     SetBackend,
     StorageBackend,
+    _validate_binary_payload,
     _validate_priority,
     _validate_ttl,
 )
@@ -244,13 +244,6 @@ def _validate_queue_name_argument(
 ) -> None:
     """Validate one public Redis queue name before I/O can begin."""
     _validate_key_name(queue_name, "queue_name")
-
-
-def _validate_binary_payload(value: object, name: str) -> None:
-    """Reject values Redis would encode but this API cannot promise to restore."""
-    value_type = type(value)
-    if not _safe_issubclass(value_type, bytes):
-        raise TypeError(f"{name} must be bytes")
 
 
 def _validate_queue_push_arguments(

@@ -58,6 +58,7 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     QueueBackend,
+    _validate_unprioritized_push,
 )
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -1491,7 +1492,7 @@ class PulsarBackend(Backend, QueueBackend):
         "push",
         "Failed to push Pulsar message.",
         safe_messages=_PULSAR_SAFE_QUEUE_MESSAGES,
-        validator=_validate_queue_name_argument,
+        validator=_validate_unprioritized_push,
     )
     def push(self, queue_name: str, item: bytes, priority: float = 0.0) -> None:
         """Publish ``item`` to the topic for ``queue_name`` (priority ignored).
@@ -1502,6 +1503,7 @@ class PulsarBackend(Backend, QueueBackend):
             priority: Ignored — Pulsar has no native priority queue.
 
         Raises:
+            TypeError: If item is not bytes.
             QueueError: If the publish fails.
             ValueError: If queue_name contains invalid characters.
         """

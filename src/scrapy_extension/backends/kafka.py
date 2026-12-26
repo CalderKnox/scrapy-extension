@@ -66,6 +66,7 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     QueueBackend,
+    _validate_binary_payload,
     _validate_priority,
 )
 from scrapy_extension.backends.physical_naming import kafka_physical_topic_name
@@ -152,10 +153,10 @@ def _validate_push_arguments(
     item: bytes,
     priority: float = 0.0,
 ) -> None:
-    """Reject invalid priorities before any Kafka client or topic I/O."""
+    """Validate pushes before any Kafka client or topic I/O."""
     _validate_logical_queue_name(queue_name)
-    del item
     _validate_priority(priority)
+    _validate_binary_payload(item, "item")
 
 
 def _validate_pop_arguments(
@@ -1852,6 +1853,8 @@ class KafkaBackend(Backend, QueueBackend):
             priority: Priority value (higher = more urgent, max 255).
 
         Raises:
+            TypeError: If item is not bytes.
+            ValueError: If the queue name or priority is invalid.
             QueueError: If the push operation fails.
         """
         try:

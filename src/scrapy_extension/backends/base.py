@@ -32,7 +32,9 @@ from scrapy_extension.backends._json_codec import (
     JSONSerializer,
     Serializer,
 )
+from scrapy_extension.backends._untrusted import safe_issubclass as _safe_issubclass
 from scrapy_extension.core.types import BackendType
+from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions.base import (
     _AUTH_SCHEME,
     _AUTH_SCHEME_CREDENTIAL,
@@ -73,6 +75,21 @@ def _safe_diagnostic_value(value: object) -> str:
     if has_userinfo:
         return "<redacted>"
     return repr(value)
+
+
+def _validate_binary_payload(value: object, name: str) -> None:
+    """Require actual bytes without dispatching to an instance's __class__."""
+    if not _safe_issubclass(type(value), bytes):
+        raise TypeError(f"{name} must be bytes")
+
+
+def _validate_unprioritized_push(
+    _backend: object, queue_name: str, item: bytes, priority: float = 0.0
+) -> None:
+    """Check name and payload for brokers that do not schedule by priority."""
+    del priority
+    _validate_key_name(queue_name, "queue_name")
+    _validate_binary_payload(item, "item")
 
 
 def _validate_storage_buffer(data: object) -> None:
@@ -331,6 +348,7 @@ class QueueBackend(ABC):
             priority: Priority of the item (higher = more urgent).
 
         Raises:
+            TypeError: If item is not bytes.
             QueueError: If the push operation fails.
         """
 
