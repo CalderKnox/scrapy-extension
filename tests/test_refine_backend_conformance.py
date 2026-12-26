@@ -9,6 +9,7 @@ redaction, queue/set/storage return and error shapes, TTL semantics).
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import importlib
 import math
@@ -77,6 +78,7 @@ from scrapy_extension.settings import (
     RocketMQSettings,
     SqsSettings,
 )
+from tests._binary_payload import HookedBytes
 from tests._package_frames import is_package_frame
 
 _BACKENDS: dict[str, tuple[type[Any], type[Any]]] = {
@@ -681,24 +683,13 @@ def test_push_rejects_nonbytes_before_backend_work(
     lease.assert_not_called()
 
 
-class _MisleadingBytes(bytes):
-    def __len__(self) -> int:
-        return 1
-
-    def __bytes__(self) -> bytes:
-        return b"alias"
-
-    def __buffer__(self, flags: int) -> memoryview:
-        return memoryview(b"alias")
-
-
 def test_redis_uses_the_same_binary_value_across_commands(mocker: Any) -> None:
     connected = _connect_with_mocks(mocker, "redis")
     backend, client = connected.backend, connected.client
     client.sadd.return_value = client.srem.return_value = 1
     client.sismember.return_value = True
     client.set.return_value = client.setex.return_value = True
-    payload = _MisleadingBytes(b"\x00member\xff")
+    payload = HookedBytes(b"\x00member\xff")
     try:
         backend.push("jobs", item=payload)
         assert backend.add("seen", payload)
@@ -717,6 +708,48 @@ def test_redis_uses_the_same_binary_value_across_commands(mocker: Any) -> None:
         ):
             assert type(sent) is bytes
             assert sent == b"\x00member\xff"
+    finally:
+        _disconnect_quietly(backend)
+
+
+@pytest.mark.parametrize("backend_name", sorted(_DEFERRED_ACK_BACKENDS))
+def test_broker_receives_underlying_bytes(mocker: Any, backend_name: str) -> None:
+    connected = _connect_with_mocks(mocker, backend_name)
+    backend, client = connected.backend, connected.client
+    payload = HookedBytes(b"\x00message\xff")
+    try:
+        if backend_name == "kafka":
+            connected.handles["admin"].create_topics.return_value.topic_errors = [
+                (backend._topic_name("jobs"), 0)
+            ]
+        backend.push("jobs", item=payload)
+
+        if backend_name == "kafka":
+            sent = client.send.call_args.kwargs["value"]
+        elif backend_name == "rabbitmq":
+            publish = connected.handles["channel"].basic_publish
+            sent = publish.call_args.kwargs["body"]
+            # The connection manager also publishes through the receipt path
+            # without calling the public push method.
+            receipt = backend._push_with_durability(
+                "jobs", payload, require_durable=True
+            )
+            assert receipt.worker_crash_durable is True
+            assert publish.call_count == 2
+            confirmed = publish.call_args.kwargs["body"]
+            assert type(confirmed) is bytes
+            assert confirmed == b"\x00message\xff"
+        elif backend_name == "pulsar":
+            sent = client.create_producer.return_value.send.call_args.args[0]
+        elif backend_name == "rocketmq":
+            sent = client.send.call_args.args[0].body
+        elif backend_name == "sqs":
+            body = client.send_message.call_args.kwargs["MessageBody"]
+            sent = base64.b64decode(body, validate=True)
+        else:
+            pytest.fail(f"Missing broker assertion for {backend_name}")
+        assert type(sent) is bytes
+        assert sent == b"\x00message\xff"
     finally:
         _disconnect_quietly(backend)
 

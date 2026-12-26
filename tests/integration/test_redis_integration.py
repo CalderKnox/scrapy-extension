@@ -306,15 +306,10 @@ def test_same_logical_name_coexists_across_domains(redis_backend, unique_prefix)
 def test_binary_subclass_round_trip_across_domains(redis_backend, unique_prefix):
     """Driver framing and membership must use the bytes, not subclass hooks."""
 
-    class Payload(bytes):
-        def __len__(self):
-            raise AssertionError("driver measured a subclass")
-
-        def __buffer__(self, flags):
-            return memoryview(b"alias")
+    from tests._binary_payload import HookedBytes
 
     value = b"\x00raw\xff"
-    payload = Payload(value)
+    payload = HookedBytes(value)
     key = f"{unique_prefix}:binary"
     try:
         redis_backend.push(key, payload)

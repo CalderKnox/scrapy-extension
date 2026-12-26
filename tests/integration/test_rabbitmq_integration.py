@@ -160,6 +160,23 @@ def test_push_pop_round_trip_with_ack(rabbitmq_backend, unique_prefix):
     assert rabbitmq_backend.queue_len(queue) == 0
 
 
+def test_binary_subclass_reaches_the_consumer_unchanged(
+    rabbitmq_backend, unique_prefix
+):
+    """Publish the original body, not a subclass's length or alternate export."""
+
+    from tests._binary_payload import HookedBytes
+
+    queue = f"{unique_prefix}:binary"
+    rabbitmq_backend.push(queue, HookedBytes(b"\x00raw\xff"))
+    body, token = rabbitmq_backend.pop_with_ack(queue, timeout=5.0)
+    assert token is not None
+    try:
+        assert body == b"\x00raw\xff"
+    finally:
+        rabbitmq_backend.ack(queue, token=token)
+
+
 def test_priority_ordering(rabbitmq_backend, unique_prefix):
     """Higher priority is delivered first (x-max-priority queue)."""
     queue = f"{unique_prefix}:prio"

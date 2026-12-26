@@ -54,6 +54,7 @@ except ImportError as e:
     ) from e
 
 from scrapy_extension.backends._redaction import _diagnostic_repr, _redact
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -1509,6 +1510,7 @@ class PulsarBackend(Backend, QueueBackend):
         """
         del priority
         topic = self._topic_name(queue_name)
+        item = _raw_bytes(item)
         try:
             # Hold the exact generation through producer lookup and send. A
             # disconnect may retire admission, but it cannot close this producer

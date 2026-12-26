@@ -48,6 +48,7 @@ from scrapy_extension.backends._generation import (
 )
 from scrapy_extension.backends._json_codec import secret_value
 from scrapy_extension.backends._redaction import _diagnostic_repr, _redact
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -1494,6 +1495,7 @@ class RabbitMQBackend(Backend, QueueBackend):
         connection snapshot are therefore always classified as volatile.
         """
         _validate_key_name(queue_name, "queue_name")
+        item = _raw_bytes(item)
         with self._lease_generation("push", queue_name) as generation:
             if generation is None:
                 raise QueueError(

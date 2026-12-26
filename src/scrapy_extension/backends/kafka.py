@@ -62,6 +62,7 @@ from scrapy_extension.backends._redaction import (
     _diagnostic_repr,
     _RedactedStr,
 )
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
 from scrapy_extension.backends.base import (
     Backend,
     BackendType,
@@ -1857,6 +1858,7 @@ class KafkaBackend(Backend, QueueBackend):
             ValueError: If the queue name or priority is invalid.
             QueueError: If the push operation fails.
         """
+        item = _raw_bytes(item)
         try:
             with self._lease_generation("push", queue_name=queue_name) as generation:
                 if generation is None:
