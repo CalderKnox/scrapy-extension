@@ -269,6 +269,11 @@ before allowing a new worker to consume the backlog.
   request after a timeout when enabled. This Retry policy does not retry
   authentication failures, although Sentinel may continue to another
   configured endpoint; manager-level connection attempts remain separate.
+- **Redis storage writes now enforce the binary payload contract before I/O.**
+  Direct `store()` calls reject text, bytearray, memoryview, and other non-`bytes`
+  values with `TypeError("data must be bytes")`; Redis no longer gets an
+  opportunity to encode a value that the byte-oriented `retrieve()` contract
+  would silently reinterpret. Existing keys and TTLs require no migration.
 - **Storage TTL inputs and results are uniform across all five backends.** Direct
   `StorageBackend.store` calls accept only `None` or a positive integer number
   of seconds; zero, negatives, floats, and booleans now raise `ValueError`.
