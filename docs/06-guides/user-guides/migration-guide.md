@@ -23,6 +23,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Scalar grammar, secret mutation, pipeline failure policy, Cuckoo/filter APIs, queue strategy contracts, Pulsar/RocketMQ/Kafka/SQS/DynamoDB behavior | No persisted-state or wire migration for the listed changes; update configuration and deploy with coherent settings | [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Secret Setting Mutation](#secret-setting-mutation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Configuration Changes](#configuration-changes) |
 | Mode-scoped topology inputs (Kafka, MongoDB, RabbitMQ, Elasticsearch) | No persisted-state migration; remove or move settings ignored by the selected mode | [Mode-Scoped Topology Settings](#mode-scoped-topology-settings) |
 | Redis key layout, connection lifecycle, TLS, or endpoint grammar | Yes for physical key layout (drain or type-preserving copy); connection and policy changes need explicit disconnect/reconnect | [Preflight](#preflight), [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar) |
+| Queue and pipeline byte limits | No wire change. Check direct constructor arguments and drain larger requests before lowering the queue limit. | [Per-item byte limits](#per-item-byte-limits) |
 | Custom queue identity stamps | No rewrite for valid pairs or omitted stamps. Repair malformed requests before consumption. | [Queue identity stamps](#queue-identity-stamps) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
@@ -35,7 +36,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Area | Sections |
 |---|---|
 | Configuration and validation | [Preflight](#preflight), [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Mode-Scoped Topology Settings](#mode-scoped-topology-settings), [Secret Setting Mutation](#secret-setting-mutation), [Configuration Changes](#configuration-changes), [Validation and Rollback](#validation-and-rollback) |
-| Direct backend calls | [Payload checks](#direct-backend-payloads), [Queue payloads](#direct-queue-payloads), [Set members](#set-members), [Storage payloads](#storage-payloads) |
+| Component and backend calls | [Per-item byte limits](#per-item-byte-limits), [Direct backend payloads](#direct-backend-payloads), [Queue payloads](#direct-queue-payloads), [Set members](#set-members), [Storage payloads](#storage-payloads) |
 | Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Brokers and transport | [Pulsar Polling and Teardown Semantics](#pulsar-polling-and-teardown-semantics), [Pulsar TLS Hostname Validation](#pulsar-tls-hostname-validation), [RocketMQ Authenticated TLS](#rocketmq-authenticated-tls), [Remote Plaintext Opt-in](#remote-plaintext-opt-in), [Standalone SQS/DynamoDB Remote HTTP Opt-in](#standalone-sqsdynamodb-remote-http-opt-in), [SQS Private boto3 Sessions](#sqs-private-boto3-sessions) |
 | Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
@@ -706,6 +707,30 @@ manager. `BackendSpiderMixin` close waits that fail validation surface the
 failure instead of releasing the manager under an active construction, and a
 failed queue/scheduler construction restores its consumer-queue claim so a retry
 may use a different literal name.
+
+## Per-item byte limits
+
+**Keep valid limits and existing records.** The wire format is unchanged.
+Both limits still default to 1 MiB (`1048576` bytes). Review the paths you use:
+
+- **Direct Python calls:** pass a positive built-in `int` for `max_item_bytes`
+  on `BackendQueue` and `BackendPipeline`, or `queue_max_item_bytes` on
+  `BackendScheduler`. For example, replace `max_item_bytes="1048576"` with
+  `max_item_bytes=1_048_576`. Strings, booleans, floats, integer subclasses and
+  nonpositive integers now raise `ValueError` before setup.
+- **Scrapy settings:** `SCRAPY_QUEUE_MAX_ITEM_BYTES` and
+  `SCRAPY_PIPELINE_MAX_ITEM_BYTES` still accept canonical decimal text. The
+  pipeline limit applies to each serialized item independently of the queue.
+- **Custom serializers and strategies:** return plain `bytes`. The queue and
+  pipeline measure the underlying data, not a subclass's reported length or
+  custom buffer export. Serialize the intended content explicitly.
+
+**Changing the queue limit?** Check the complete serialized request, not just
+its body. Before lowering the limit, stop larger submissions and drain larger
+requests with the old limit. Before raising it, update every consumer first.
+A worker can acknowledge an oversized delivery before checking which spider
+owns it. See [the runbook](../../05-runbooks/runbook.md#the-per-item-byte-cap)
+for failure handling and counters.
 
 ## Direct backend payloads
 

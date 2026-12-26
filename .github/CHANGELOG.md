@@ -24,6 +24,9 @@ successfully can still miss the existing backlog if its queue names changed.
 
 **What changes without a data migration:**
 
+- **[Per-item byte limits](../docs/06-guides/user-guides/migration-guide.md#per-item-byte-limits):**
+  drain larger requests before lowering the queue limit. A consumer can
+  acknowledge an oversized delivery before it knows which spider owns it.
 - **[Strategy snapshots](../docs/06-guides/user-guides/migration-guide.md#strategy-snapshots):**
   keep working checkpoints. For Elasticsearch, check the **whole manifest key**
   against the 256-byte limit, not just the queue name. Smaller chunks won't
@@ -60,6 +63,12 @@ before allowing a new worker to consume the backlog.
 
 #### Platform and configuration
 
+- **Direct constructors require a positive built-in `int` for byte limits.**
+  Pass `max_item_bytes` to `BackendQueue` or `BackendPipeline` and
+  `queue_max_item_bytes` to `BackendScheduler`. Invalid values now raise
+  `ValueError` before setup. Previously, `NaN` could disable the check and
+  zero could cause every nonempty delivery to be discarded. Scrapy settings
+  still accept canonical decimal text.
 - **Mode-scoped topology settings now fail closed.** Kafka
   `cluster_brokers` requires `mode='cluster'` and
   `confluent_bootstrap_servers` requires `mode='confluent'`; MongoDB
@@ -1122,6 +1131,11 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Queue and pipeline limits apply to the exact bytes used.** A custom
+  `bytes` or `bytearray` subclass can no longer hide an oversized payload by
+  reporting a shorter length. If monitoring interrupts an atomic pop, the queue
+  now retries publication with the same immutable bytes it decoded, even if
+  the strategy's original buffer has changed. See [size checks and counters](../docs/05-runbooks/runbook.md#the-per-item-byte-cap).
 - **Strategy checkpoints use the same validation on commit and recovery.**
   - Elasticsearch manifest keys of 257–512 bytes now fail before storage I/O,
     not after writing chunks that cannot be published. Snapshot and direct

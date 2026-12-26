@@ -1396,11 +1396,36 @@ broker-native tooling rather than `queue/depth`.
 
 ## The per-item byte cap
 
-`SCRAPY_QUEUE_MAX_ITEM_BYTES=<bytes>` (default `1048576` — 1 MiB, matches
-the Memcached 1 MB ceiling). Requests exceeding this are rejected with
-`SerializationError` at push time, preventing silent drops by capped storage
-backends. The setting is threaded by `BackendScheduler.from_settings` →
-`BackendQueue(max_item_bytes=…)`.
+**Drain larger requests before lowering the queue limit.** A consumer checks
+size before it can read the spider identity. On a shared queue, even a request
+for another spider can be removed or acknowledged as invalid. If you raise the
+limit, update all consumers before allowing producers to send larger requests.
+
+Both limits default to `1048576` bytes (1 MiB). An exact fit passes the size
+check. Exceeding a limit raises `SerializationError` at the component boundary:
+
+| Where | What counts | What happens next |
+|---|---|---|
+| Queue push | `SCRAPY_QUEUE_MAX_ITEM_BYTES` covers the full JSON request, including metadata and the base64 body. | Nothing is published. An invalid retry or redirect can still consume the original delivery. |
+| Queue pop | The same limit applies to the bytes returned by the queue strategy. | No JSON decoding. An atomic pop has already removed the request; with a token, the queue attempts one terminal acknowledgement. |
+| Pipeline | `SCRAPY_PIPELINE_MAX_ITEM_BYTES` covers one serialized item, not the whole batch. | The item never reaches storage or the batch buffer. Retrying a storage connection won't help. |
+
+### Interpret the counters
+
+- `scheduler/queue/oversize_dropped` counts size rejections on both push and
+  pop. It does **not** confirm acknowledgement.
+- `scheduler/queue/poison_dropped` counts oversized or otherwise malformed
+  deliveries only after atomic removal or successful acknowledgement. If
+  acknowledgement fails, the broker may redeliver the request.
+- `pipeline/oversize_rejected` and the legacy `pipeline/oversize_dropped` count
+  the same rejections. Don't add them together.
+
+### Check backend limits separately
+
+Passing the component check does not guarantee a backend will accept the data.
+SQS allows at most 786,432 raw bytes before the backend's base64 encoding.
+Check [RocketMQ's configured message size](#rocketmq-push-time-caps) and leave
+room for keys and other attributes in each DynamoDB item.
 
 ## RocketMQ push-time caps
 

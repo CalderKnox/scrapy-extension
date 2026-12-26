@@ -53,7 +53,8 @@ Component and strategy settings parsed by the factories use the same strict nume
 | `SCRAPY_SERIALIZER` | `json` | Wire serializer; currently JSON only. |
 | `SCRAPY_RETRY_ATTEMPTS` / `SCRAPY_RETRY_DELAY` | `3` / `1.0` | Connection-establishment retry policy. |
 | `SCRAPY_REACTOR_IO_TIMEOUT` | `5.0` | Maximum reactor-facing wait budget, bounded to 60s. |
-| `SCRAPY_QUEUE_MAX_ITEM_BYTES` / `SCRAPY_PIPELINE_MAX_ITEM_BYTES` | `1048576` | Serialized request/item limits. |
+| `SCRAPY_QUEUE_MAX_ITEM_BYTES` | `1048576` (1 MiB) | Positive integer. Maximum bytes per serialized request on push and pop. [Check the backlog before lowering it](../05-runbooks/runbook.md#the-per-item-byte-cap). |
+| `SCRAPY_PIPELINE_MAX_ITEM_BYTES` | `1048576` (1 MiB) | Positive integer. Maximum bytes per serialized item before storage or batching. Independent of the queue limit. |
 | `SCRAPY_DEDUP_STRATEGY` | `set` | `set`, `memory`, `bloom`, or `cuckoo`; local filters are per-process. |
 | `SCRAPY_QUEUE_STRATEGY` | `passthrough` | Queue scheduling strategy; see [Queue semantics](../../README.md#queue-semantics--scrapy_queue_strategy). |
 | `SCRAPY_STORAGE_STRATEGY` | `passthrough` | `passthrough` or `batched`. |

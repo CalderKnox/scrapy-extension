@@ -166,22 +166,19 @@ class Settings(RedactedBaseSettings):
         default=1_048_576,
         gt=0,
         description=(
-            "Maximum serialized bytes allowed for a single queued request. "
-            "Requests exceeding this are rejected with SerializationError at push "
-            "time (preventing silent drops by capped storage backends). Default "
-            "1 MiB matches the Memcached 1 MB ceiling. Round-14 R14-C: this field "
-            "is now read by ``BackendScheduler.from_settings`` (round-9 D2 left "
-            "it orphaned — the constructor default was the only path)."
+            "Maximum serialized bytes per request on push and pop (default 1 MiB). "
+            "Oversized requests raise SerializationError before publication or "
+            "decoding. Drain larger requests before lowering this limit: consumers "
+            "can acknowledge oversized deliveries without decoding them."
         ),
     )
     pipeline_max_item_bytes: int = Field(
         default=1_048_576,
         gt=0,
         description=(
-            "Maximum serialized bytes allowed for a single stored item. "
-            "Items exceeding this are rejected with SerializationError at store "
-            "time (preventing silent drops by capped storage backends like "
-            "Memcached 1 MB, DynamoDB 400 KB)."
+            "Maximum serialized bytes per item (default 1 MiB). Oversized items "
+            "raise SerializationError before storage or batching. The storage "
+            "backend may impose a smaller limit."
         ),
     )
     storage_strategy: Literal["passthrough", "batched"] = Field(
