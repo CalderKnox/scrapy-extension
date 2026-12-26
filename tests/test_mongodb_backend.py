@@ -2360,7 +2360,12 @@ def test_mongodb_store_preserves_empty_bytes_and_bson_binary(mocker):
     backend, collection = _storage_backend(mocker)
     for data in (b"", Binary(b"payload", subtype=128)):
         backend.store("key", data=data)
-        assert collection.replace_one.call_args.args[1]["data"] is data
+        sent = collection.replace_one.call_args.args[1]["data"]
+        if type(data) is Binary:
+            assert sent is not data
+            assert sent == Binary(b"payload", subtype=128)
+        else:
+            assert sent is data
 
 
 class TestMongoDBExpiredReapDiagnostics:

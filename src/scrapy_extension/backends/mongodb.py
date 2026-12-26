@@ -175,10 +175,20 @@ def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
 
 
 def _bson_payload(value: bytes) -> bytes:
-    """Keep explicit BSON subtypes, not encoder hooks on ordinary bytes subclasses."""
-    if type(value) is bytes or _safe_issubclass(type(value), Binary):
+    """Keep the native BSON subtype without passing subclass hooks to the encoder."""
+    if type(value) is bytes:
         return value
-    return _raw_bytes(value)
+    if not _safe_issubclass(type(value), Binary):
+        return _raw_bytes(value)
+
+    # Even a native Binary can carry a shadowed BSON type marker. Rebuild it
+    # from the base subtype and bytes, bypassing subclass buffer exports.
+    data = value if type(value) is Binary else _raw_bytes(value)
+    try:
+        subtype = int.__int__(Binary.subtype.__get__(value))
+        return Binary(data, subtype=subtype)
+    except Exception as error:
+        raise BSONError("Invalid BSON binary payload.") from error
 
 
 def _coerce_bytes_like(value: object) -> bytes | None:
@@ -1562,13 +1572,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             QueueError: If the push operation fails.
         """
         _validate_key_name(queue_name, "queue_name")
-        doc = {
-            "queue_name": queue_name,
-            "item": _bson_payload(item),
-            "priority": -priority,  # Ascending sort returns higher priorities first.
-            "created_at": datetime.now(tz=UTC),
-        }
         try:
+            doc = {
+                "queue_name": queue_name,
+                "item": _bson_payload(item),
+                "priority": -priority,  # Ascending sort returns higher priorities first.
+                "created_at": datetime.now(tz=UTC),
+            }
             with self._lease_generation("push") as generation:
                 generation.queue_collection.insert_one(doc)
         except (PyMongoError, BSONError, OverflowError) as e:
@@ -1910,12 +1920,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """
         _validate_key_name(key, "key")
         _validate_ttl(ttl)
-        doc: dict[str, Any] = {
-            "key": key,
-            "data": _bson_payload(data),
-        }
-
         try:
+            doc: dict[str, Any] = {"key": key, "data": _bson_payload(data)}
             if ttl is not None:
                 doc["expireAt"] = datetime.now(tz=UTC) + timedelta(seconds=ttl)
             with self._lease_generation("store") as generation:

@@ -714,6 +714,7 @@ def test_redis_uses_the_same_binary_value_across_commands(mocker: Any) -> None:
 
 
 def test_mongo_only_preserves_real_bson_binary_values(mocker: Any) -> None:
+    from bson import BSON
     from bson.binary import Binary
 
     class PretendBinary(HookedBytes):
@@ -721,20 +722,49 @@ def test_mongo_only_preserves_real_bson_binary_values(mocker: Any) -> None:
         def __class__(self):
             return Binary
 
+    class CustomBinary(Binary):
+        @property
+        def _type_marker(self):
+            raise AssertionError("BSON inspected a subclass marker")
+
+        @property
+        def subtype(self):
+            return 0
+
+        def __bytes__(self):
+            return b"alias"
+
+        def __buffer__(self, flags):
+            return memoryview(b"alias")
+
+    class Subtype(int):
+        def __int__(self):
+            return 0
+
+    value = b"\x00document\xff"
+    altered = Binary(value, subtype=128)
+    altered._type_marker = 0  # Even an exact Binary has mutable encoder metadata.
     connected = _connect_with_mocks(mocker, "mongodb")
     backend = connected.backend
-    payload = PretendBinary(b"\x00document\xff")
+    queue = connected.handles["queue_collection"]
+    storage = connected.handles["storage_collection"]
     try:
-        backend.push("jobs", item=payload)
-        backend.store("key", data=payload)
-        queue = connected.handles["queue_collection"]
-        storage = connected.handles["storage_collection"]
-        for sent in (
-            queue.insert_one.call_args.args[0]["item"],
-            storage.replace_one.call_args.args[1]["data"],
+        for payload, expected in (
+            (PretendBinary(value), value),
+            (CustomBinary(value, subtype=128), Binary(value, subtype=128)),
+            (Binary(value, subtype=Subtype(128)), Binary(value, subtype=128)),
+            (altered, Binary(value, subtype=128)),
         ):
-            assert type(sent) is bytes
-            assert sent == b"\x00document\xff"
+            backend.push("jobs", item=payload)
+            backend.store("key", data=payload)
+            for sent in (
+                queue.insert_one.call_args.args[0]["item"],
+                storage.replace_one.call_args.args[1]["data"],
+            ):
+                assert type(sent) is type(expected)
+                assert BSON.encode({"data": sent}).decode()["data"] == expected
+                if type(sent) is Binary:
+                    assert type(sent.subtype) is int
     finally:
         _disconnect_quietly(backend)
 

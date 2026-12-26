@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from bson.binary import Binary
 from bson.errors import InvalidBSON
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -411,6 +412,34 @@ def test_mongodb_boundaries_validate_inputs_before_backend_work(mocker: Any) -> 
     set_collection.insert_one.assert_not_called()
     storage_collection.replace_one.assert_not_called()
     storage_collection.delete_many.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "error_type"), [("push", QueueError), ("store", StorageError)]
+)
+@pytest.mark.parametrize(
+    "invalid_subtype", [False, True], ids=["missing", "out-of-range"]
+)
+def test_invalid_binary_fails_before_writing(
+    mocker: Any, method: str, error_type: type[Exception], invalid_subtype: bool
+) -> None:
+    class OutOfRange(int):
+        def __ge__(self, other):
+            return False  # Bypass the constructor's subtype >= 256 check.
+
+    backend, queue, _sets, storage = _backend(mocker)
+    if invalid_subtype:
+        payload = Binary(_MARKER.encode(), subtype=OutOfRange(256))
+    else:
+        payload = bytes.__new__(Binary, _MARKER.encode())  # Bypasses Binary.__new__.
+
+    with pytest.raises(error_type) as caught:
+        getattr(backend, method)(_MARKER, payload)
+
+    assert caught.value.operation == method
+    _assert_terminal_error_is_redacted(caught.value, _MARKER)
+    queue.insert_one.assert_not_called()
+    storage.replace_one.assert_not_called()
 
 
 def test_mongodb_storage_boundary_accepts_public_keyword_data(mocker: Any) -> None:

@@ -281,7 +281,12 @@ def test_push_preserves_binary_item_and_subtype(mocker: Any, item: bytes) -> Non
     backend.push(_QUEUE, item=item)
 
     collection.insert_one.assert_called_once()
-    assert collection.insert_one.call_args.args[0]["item"] is item
+    sent = collection.insert_one.call_args.args[0]["item"]
+    if type(item) is Binary:
+        assert sent is not item
+        assert sent == Binary(b"payload", subtype=128)
+    else:
+        assert sent is item
 
 
 @pytest.mark.parametrize(
