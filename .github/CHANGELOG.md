@@ -1382,6 +1382,10 @@ before allowing a new worker to consume the backlog.
     already allocated (previously leaked one pool per retry under network
     instability).
 - **Configuration bounds, validation, and connection diagnostics.**
+  - **Elasticsearch checks set members before connecting.** `contains()` and
+    `remove()` now reject text, numbers, and `None` with `TypeError` even
+    when disconnected, just like `add()`. Existing document IDs are unchanged;
+    no reindexing is needed.
   - **MongoDB URI database paths share the direct database character grammar.**
     Percent-encoded whitespace such as `%20` or Unicode `%C2%A0` is rejected by
     the URI validator just like the dedicated `database` field, through one

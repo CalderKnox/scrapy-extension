@@ -197,6 +197,12 @@ argument does not select a delivery.
 | `set_len` | `(set_name: str) -> int` | Number of items in the set. |
 | `clear_set` | `(set_name: str) -> None` | Remove all items from the set. |
 
+**Elasticsearch checks the member before opening a connection.** `add()`,
+`contains()`, and `remove()` use the same document ID: the set name, a colon,
+and the SHA-256 hex digest of the member bytes. Passing text, a number, or
+`None` raises `TypeError` even when disconnected. Fix the argument rather
+than retrying the connection.
+
 **MongoDB distinguishes an existing member from a rejected insert.** A
 successful insert returns `True` without a lookup. On a unique-key conflict,
 `add()` reads the primary once and returns `False` only for the exact scalar
