@@ -392,10 +392,13 @@ def _validate_store_arguments(
     data: bytes,
     ttl: int | None = None,
 ) -> None:
-    """Validate storage write arguments before a terminal error boundary."""
+    """Reject values that would replace readable storage with nonbinary BSON."""
+    data_type = type(data)
     del data
     _validate_key_name(key, "key")
     _validate_ttl(ttl)
+    if not _safe_issubclass(data_type, bytes):
+        raise TypeError("data must be bytes")
 
 
 def _validate_storage_prefix_argument(
@@ -1898,9 +1901,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         Raises:
             BackendConnectionError: If not connected.
             ValueError: If key contains invalid characters.
-            StorageError: On PyMongoError (was previously unwrapped, leaking
-                ``pymongo.errors.PyMongoError`` to callers expecting
-                ``except BackendError``).
+            TypeError: If data is not bytes.
+            StorageError: If the value cannot be encoded or written.
         """
         _validate_key_name(key, "key")
         _validate_ttl(ttl)

@@ -2316,6 +2316,23 @@ def _storage_backend(mocker):
     return backend, mock_collection
 
 
+@pytest.mark.parametrize("data", [None, "text", 0, [b"value"], {"raw": b"value"}])
+def test_mongodb_store_rejects_nonbinary_values_before_replacement(mocker, data):
+    backend, collection = _storage_backend(mocker)
+    with pytest.raises(TypeError, match="^data must be bytes$"):
+        backend.store("key", data=data)
+    collection.replace_one.assert_not_called()
+
+
+def test_mongodb_store_preserves_empty_bytes_and_bson_binary(mocker):
+    from bson.binary import Binary
+
+    backend, collection = _storage_backend(mocker)
+    for data in (b"", Binary(b"payload", subtype=128)):
+        backend.store("key", data=data)
+        assert collection.replace_one.call_args.args[1]["data"] is data
+
+
 class TestMongoDBExpiredReapDiagnostics:
     @pytest.mark.parametrize(
         "diagnostic_error",
