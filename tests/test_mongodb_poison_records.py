@@ -49,10 +49,21 @@ class _AtomicQueueCollection:
         self._lock = Lock()
 
     def find_one_and_delete(
-        self, query: dict[str, Any], *, sort: list[tuple[str, int]]
+        self,
+        query: dict[str, Any],
+        *,
+        sort: list[tuple[str, int]],
+        projection: dict[str, int],
     ) -> dict[str, Any] | None:
         assert query == _active_queue_filter(_QUEUE)
         assert sort == [("priority", 1), ("created_at", 1)]
+        assert projection == {
+            "_id": 0,
+            "queue_name": 1,
+            "item": 1,
+            "priority": 1,
+            "created_at": 1,
+        }
         with self._lock:
             self.pop_calls += 1
             candidates = [
@@ -352,6 +363,8 @@ def test_pop_query_is_strict_and_accepts_bson_binary_result(mocker: Any) -> None
     query = collection.find_one_and_delete.call_args.args[0]
     assert query["queue_name"]["$eq"] == _QUEUE
     assert query["priority"].keys() >= {"$gte", "$lte"}
+    assert query["created_at"]["$gte"] == datetime.min
+    assert query["created_at"]["$lte"] == datetime.max
     for field, bson_type in (
         ("queue_name", "string"),
         ("item", "binData"),

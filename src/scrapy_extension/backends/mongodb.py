@@ -275,7 +275,13 @@ def _active_queue_filter(queue_name: str) -> dict[str, Any]:
             "$gte": _MONGODB_MIN_FINITE_PRIORITY,
             "$lte": _MONGODB_MAX_FINITE_PRIORITY,
         },
-        "created_at": _scalar_type("date"),
+        # BSON dates span more than Python's datetime. A decode failure in
+        # find_one_and_delete would occur *after* the document was removed.
+        "created_at": {
+            **_scalar_type("date"),
+            "$gte": datetime.min,
+            "$lte": datetime.max,
+        },
     }
 
 
@@ -1539,14 +1545,19 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """
         _validate_key_name(queue_name, "queue_name")
         try:
-            # The strict predicate is evaluated by MongoDB before its atomic delete.
-            # Consequently poison documents are never selected or removed, valid
-            # records behind them remain live, and concurrent callers still have one
-            # server-side linearization point without client-side CAS retries.
+            # Select and delete in one command. Only decode the validated fields:
+            # even an unrelated legacy timestamp can exceed Python's date range.
             with self._lease_generation("pop") as generation:
                 result = generation.queue_collection.find_one_and_delete(
                     _active_queue_filter(queue_name),
                     sort=[("priority", ASCENDING), ("created_at", ASCENDING)],
+                    projection={
+                        "_id": 0,
+                        "queue_name": 1,
+                        "item": 1,
+                        "priority": 1,
+                        "created_at": 1,
+                    },
                 )
                 if result is None:
                     return None

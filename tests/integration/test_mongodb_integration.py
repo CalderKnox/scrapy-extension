@@ -281,6 +281,55 @@ def test_array_elements_cannot_qualify_a_document_for_delivery(
         mongo_backend.clear_queue(queue)
 
 
+@pytest.mark.parametrize(("boundary", "step"), [(datetime.min, -1), (datetime.max, 1)])
+def test_queue_dates_must_fit_python_datetime(
+    mongo_backend, unique_prefix, boundary, step
+):
+    """Keep both decodable endpoints and quarantine one millisecond beyond each."""
+    from bson.datetime_ms import DatetimeMS
+
+    queue = f"{unique_prefix}:date"
+    collection = mongo_backend._queue_collection
+    outside = DatetimeMS(int(DatetimeMS(boundary)) + step)
+    try:
+        poison = collection.insert_one(
+            {"queue_name": queue, "item": b"bad", "priority": -1, "created_at": outside}
+        )
+        collection.insert_one(
+            {"queue_name": queue, "item": b"ok", "priority": 0, "created_at": boundary}
+        )
+        assert mongo_backend.queue_len(queue) == 1
+        assert mongo_backend.pop(queue) == b"ok"
+        assert mongo_backend.pop(queue) is None
+        assert collection.count_documents({"_id": poison.inserted_id}) == 1
+    finally:
+        mongo_backend.clear_queue(queue)
+
+
+def test_pop_does_not_decode_unrelated_fields_after_delete(
+    mongo_backend, unique_prefix
+):
+    """An unrepresentable date outside the queue schema must not cost a delivery."""
+    from bson.datetime_ms import DatetimeMS
+
+    queue = f"{unique_prefix}:projection"
+    collection = mongo_backend._queue_collection
+    try:
+        collection.insert_one(
+            {
+                "queue_name": queue,
+                "item": b"payload",
+                "priority": 0,
+                "created_at": datetime.now(tz=UTC),
+                "metadata": {"expires": DatetimeMS(2**62)},
+            }
+        )
+        assert mongo_backend.pop_with_ack(queue) == (b"payload", None)
+        assert collection.count_documents({"queue_name": queue}) == 0
+    finally:
+        mongo_backend.clear_queue(queue)
+
+
 def test_active_filter_accepts_all_finite_bson_numeric_types(
     mongo_backend, unique_prefix
 ):
