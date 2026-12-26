@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from redis.connection import Encoder
 from redis.exceptions import RedisError
 
 from scrapy_extension.backends.redis import _POP_LUA, _PUSH_LUA, RedisBackend
@@ -505,13 +504,9 @@ def test_redis_clear_storage_classifies_scan_key_encoding_failure(
     mocker: Any,
 ) -> None:
     backend, client = _connected_backend(mocker)
-    client.scan_iter.return_value = iter(["\ud800"])
-    encoder = Encoder("utf-8", "strict", False)
-
-    def encode_key(key: object) -> bytes:
-        return encoder.encode(key)
-
-    client.delete.side_effect = encode_key
+    key = f"scrapy-extension:storage:{_MARKER}"
+    client.scan_iter.return_value = iter([key])
+    client.delete.side_effect = UnicodeEncodeError("ascii", key, 0, 1, _MARKER)
 
     with pytest.raises(StorageError) as exc_info:
         backend.clear_storage()
@@ -523,7 +518,7 @@ def test_redis_clear_storage_classifies_scan_key_encoding_failure(
     )
     assert error.operation == "clear_storage"
     assert error.key is None
-    assert client.delete.call_count == 1
+    client.delete.assert_called_once_with(key)
 
 
 @pytest.mark.parametrize(

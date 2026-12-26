@@ -2124,14 +2124,19 @@ class TestRedisBackendStorageOperations:
         """Test clear_storage with prefix uses scan_iter."""
         from scrapy_extension.backends.redis import RedisBackend
 
-        mock_redis.scan_iter.return_value = iter(["key1", "key2"])
+        keys = [
+            "scrapy-extension:storage:test_prefix",
+            "scrapy-extension:storage:test_prefix:2",
+        ]
+        mock_redis.scan_iter.return_value = iter(keys)
+        mock_redis.delete.return_value = 1
         mocker.patch("scrapy_extension.backends.redis.Redis", return_value=mock_redis)
         backend = RedisBackend(redis_settings)
         backend.clear_storage(prefix="test_prefix")
         mock_redis.scan_iter.assert_called_once_with(
             match="scrapy-extension:storage:test_prefix*"
         )
-        assert mock_redis.delete.call_count == 2
+        assert mock_redis.delete.call_args_list == [mocker.call(key) for key in keys]
 
     def test_clear_storage_no_prefix(self, redis_settings, mock_redis, mocker):
         """Test clear_storage without prefix scans only owned storage keys."""
@@ -2144,41 +2149,26 @@ class TestRedisBackendStorageOperations:
         mock_redis.scan_iter.assert_called_once_with(match="scrapy-extension:storage:*")
         mock_redis.flushdb.assert_not_called()
 
-    def test_clear_storage_cluster_with_prefix(self):
-        """Test clear_storage with cluster and prefix.
-
-        Note: isinstance check with mocked RedisCluster doesn't work with mocks.
-        This test verifies the non-cluster branch behavior with prefix via the
-        regular Redis client path. Cluster-specific behavior is covered by
-        integration tests with real Redis Cluster.
-        """
-        # Cluster mode with prefix uses scan_iter - tested via code inspection
-        # The isinstance check is the limiting factor for direct mocking
+    @pytest.mark.parametrize("prefix", [None, "prefix:"])
+    def test_clear_storage_cluster_rejects_another_namespace(self, mocker, prefix):
         from scrapy_extension.backends.redis import RedisBackend
+        from scrapy_extension.exceptions import StorageError
         from scrapy_extension.settings import RedisMode, RedisSettings
 
         settings = RedisSettings(
             mode=RedisMode.CLUSTER, cluster_startup_nodes=["node1:7000"]
         )
+        client = mocker.patch(
+            "scrapy_extension.backends.redis.RedisCluster"
+        ).return_value
+        client.ping.return_value = True
+        client.scan_iter.return_value = iter([b"foreign:storage:prefix:item"])
         backend = RedisBackend(settings)
-        # Verify settings are correctly stored for cluster mode
         assert backend.config.mode == RedisMode.CLUSTER
 
-    def test_clear_storage_cluster_no_prefix(self):
-        """Test clear_storage with cluster without prefix.
-
-        The executable cluster scan contract is covered by the coverage-gap test;
-        this keeps the mode construction path pinned independently.
-        """
-        from scrapy_extension.backends.redis import RedisBackend
-        from scrapy_extension.settings import RedisMode, RedisSettings
-
-        settings = RedisSettings(
-            mode=RedisMode.CLUSTER, cluster_startup_nodes=["node1:7000"]
-        )
-        backend = RedisBackend(settings)
-        # Verify settings are correctly stored for cluster mode
-        assert backend.config.mode == RedisMode.CLUSTER
+        with pytest.raises(StorageError, match="partially complete"):
+            backend.clear_storage(prefix)
+        client.delete.assert_not_called()
 
     def test_clear_storage_error(self, redis_settings, mock_redis, mocker):
         """R-rclears: clear_storage raises StorageError on RedisError (not swallow).
@@ -2592,19 +2582,16 @@ class TestRedisBackendCoverageGaps:
         )
 
         mock_cluster = mocker.MagicMock()
-        mock_cluster.scan_iter.return_value = iter([b"prefix:key1", b"prefix:key2"])
+        keys = [
+            b"scrapy-extension:storage:prefix:key1",
+            b"scrapy-extension:storage:prefix:key2",
+        ]
+        mock_cluster.scan_iter.return_value = iter(keys)
+        mock_cluster.delete.return_value = 1
         mock_cluster.ping.return_value = True
 
         mocker.patch(
             "scrapy_extension.backends.redis.RedisCluster", return_value=mock_cluster
-        )
-        # Patch isinstance so it returns True for the mock_cluster instance
-        original_isinstance = isinstance
-        mocker.patch(
-            "scrapy_extension.backends.redis.isinstance",
-            side_effect=lambda obj, cls: (
-                True if obj is mock_cluster else original_isinstance(obj, cls)
-            ),
         )
         backend = RedisBackend(settings)
         backend.connect()
@@ -2613,7 +2600,7 @@ class TestRedisBackendCoverageGaps:
         mock_cluster.scan_iter.assert_called_once_with(
             match="scrapy-extension:storage:prefix*"
         )
-        assert mock_cluster.delete.call_count == 2
+        assert mock_cluster.delete.call_args_list == [mocker.call(key) for key in keys]
 
     def test_clear_storage_cluster_no_prefix(self, mocker):
         """Cluster cleanup scans only the owned storage domain, never FLUSHALL."""
@@ -2630,14 +2617,6 @@ class TestRedisBackendCoverageGaps:
 
         mocker.patch(
             "scrapy_extension.backends.redis.RedisCluster", return_value=mock_cluster
-        )
-        # Patch isinstance so it returns True for the mock_cluster instance
-        original_isinstance = isinstance
-        mocker.patch(
-            "scrapy_extension.backends.redis.isinstance",
-            side_effect=lambda obj, cls: (
-                True if obj is mock_cluster else original_isinstance(obj, cls)
-            ),
         )
         backend = RedisBackend(settings)
         backend.connect()

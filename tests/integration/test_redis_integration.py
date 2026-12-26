@@ -351,6 +351,21 @@ def test_blocking_pop_waits_for_delayed_atomic_push(redis_backend, unique_prefix
     assert producer_errors == []
 
 
+def test_clear_storage_checks_logical_key_before_deleting(redis_backend, unique_prefix):
+    """A real SCAN glob can match keys that store() would never create."""
+    from scrapy_extension.exceptions import StorageError
+
+    malformed = redis_backend._storage_key(f"{unique_prefix}:invalid\n")
+    client = redis_backend.client
+    try:
+        client.set(malformed, b"keep")
+        with pytest.raises(StorageError, match="partially complete"):
+            redis_backend.clear_storage(prefix=unique_prefix)
+        assert client.get(malformed) == b"keep"
+    finally:
+        client.delete(malformed)
+
+
 def test_clear_storage_preserves_foreign_and_other_domain_keys(
     redis_backend, unique_prefix
 ):

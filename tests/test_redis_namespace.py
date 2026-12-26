@@ -212,6 +212,44 @@ def test_clear_storage_prefix_is_scoped_to_storage_domain(mocker) -> None:
     client.delete.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("prefix", "unexpected"),
+    [
+        (None, b"crawler-b:storage:items:foreign"),
+        (None, "crawler-a:set:items:foreign"),
+        (None, b"{crawler-a:queue:jobs}:items"),
+        (None, "crawler-a:storage:"),
+        ("items:", "crawler-a:storage:items-other:foreign"),
+        ("items:", b"crawler-a:storage:Items:foreign"),
+        ("items:", b"crawler-a:storage:items:foreign\xff"),
+        ("items:", "crawler-a:storage:items:foreign\n"),
+        ("items:", "crawler-a:storage:items:foreign\ud800"),
+    ],
+)
+def test_clear_storage_stops_before_an_unowned_scan_result(
+    mocker, prefix: str | None, unexpected: str | bytes
+) -> None:
+    from scrapy_extension.exceptions import StorageError
+
+    backend, client = _connected_backend(mocker, namespace="crawler-a")
+    backend.config.namespace = "crawler-b"  # The live client's scope must not change.
+    first = b"crawler-a:storage:items:first"
+    client.scan_iter.return_value = iter(
+        [first, unexpected, "crawler-a:storage:items:last"]
+    )
+    client.delete.return_value = 1
+
+    with pytest.raises(StorageError, match="partially complete") as caught:
+        backend.clear_storage(prefix)
+
+    client.delete.assert_called_once_with(first)
+    assert caught.value.operation == "clear_storage"
+    assert caught.value.key is None
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "foreign" not in str(caught.value)
+
+
 def test_clear_storage_rejects_empty_prefix_instead_of_widening_scope(mocker) -> None:
     """An accidental empty prefix must not broaden into all owned storage."""
     backend, client = _connected_backend(mocker, namespace="crawler-a")

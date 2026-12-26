@@ -1971,9 +1971,9 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         This always scans only the configured namespace's storage domain. It never
         uses ``FLUSHDB``/``FLUSHALL``, because a Redis database may be shared with
         queues, deduplication sets, or unrelated applications. In cluster mode,
-        redis-py's cluster ``scan_iter`` scans all nodes. SCAN is not a
-        transactional snapshot; concurrent external writers can be missed, and a
-        failure after one or more deletes is reported as possibly partial.
+        redis-py's cluster ``scan_iter`` scans all nodes. An unexpected key stops
+        the clear before that key is deleted. SCAN is not a transactional snapshot;
+        concurrent writers can be missed and earlier deletes are not rolled back.
 
         Args:
             prefix: If provided, only clear logical storage keys starting with this
@@ -1987,20 +1987,21 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """
         if prefix is not None:
             _validate_key_name(prefix, "prefix")
-        logical_prefix = prefix or ""
         with self._lease_generation("clear storage") as generation:
-            pattern = f"{self._storage_key(logical_prefix, namespace=generation.snapshot.namespace)}*"
+            domain = self._storage_key("", namespace=generation.snapshot.namespace)
+            expected = domain + (prefix or "")
             try:
-                for physical_key in generation.client.scan_iter(match=pattern):
-                    if (
-                        type(physical_key) is not str
-                        and type(physical_key) is not bytes
-                    ):
-                        raise StorageError(
-                            "Redis storage clear failed and may be partially complete.",
-                            operation="clear_storage",
-                            key=None,
-                        )
+                for physical_key in generation.client.scan_iter(match=f"{expected}*"):
+                    # MATCH narrows the scan; it cannot establish ownership. Only
+                    # delete keys that store() could write in this exact scope.
+                    key = (
+                        physical_key.decode("ascii")
+                        if type(physical_key) is bytes
+                        else physical_key
+                    )
+                    if type(key) is not str or not key.startswith(expected):
+                        raise ValueError("Unexpected Redis storage scan result.")
+                    _validate_key_name(key[len(domain) :], "key")
                     generation.client.delete(physical_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
