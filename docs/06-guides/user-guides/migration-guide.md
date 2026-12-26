@@ -26,6 +26,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Custom queue identity stamps | No rewrite for valid pairs or omitted stamps. Repair malformed requests before consumption. | [Queue identity stamps](#queue-identity-stamps) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
+| Direct `store()` calls | No rewrite for binary values. Check callers that relied on implicit conversion. | [Storage payloads](#storage-payloads) |
 | Storage TTL, DynamoDB revisions, batched close, or clear behavior | No rewrite for normal rows; legacy revisionless/TTL data needs a stopped-writer maintenance pass | [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Mixed collections, ambiguous legacy keys, or rollback | Stop all writers; verify and roll back with old workers only | [Validation and Rollback](#validation-and-rollback), [Preflight](#preflight) |
 
@@ -34,7 +35,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Area | Sections |
 |---|---|
 | Configuration and validation | [Preflight](#preflight), [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Mode-Scoped Topology Settings](#mode-scoped-topology-settings), [Secret Setting Mutation](#secret-setting-mutation), [Configuration Changes](#configuration-changes), [Validation and Rollback](#validation-and-rollback) |
-| Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
+| Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [Storage payloads](#storage-payloads), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Brokers and transport | [Pulsar Polling and Teardown Semantics](#pulsar-polling-and-teardown-semantics), [Pulsar TLS Hostname Validation](#pulsar-tls-hostname-validation), [RocketMQ Authenticated TLS](#rocketmq-authenticated-tls), [Remote Plaintext Opt-in](#remote-plaintext-opt-in), [Standalone SQS/DynamoDB Remote HTTP Opt-in](#standalone-sqsdynamodb-remote-http-opt-in), [SQS Private boto3 Sessions](#sqs-private-boto3-sessions) |
 | Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
 | Lifecycle and settlement | [DupeFilter Lifecycle Admission](#dupefilter-lifecycle-admission), [Pipeline and Spider Lifecycle Cleanup](#pipeline-and-spider-lifecycle-cleanup), [Scheduler Settlement and Provider Deferreds](#scheduler-settlement-and-provider-deferreds), [Connection Manager Retirement](#connection-manager-retirement) |
@@ -997,6 +998,22 @@ errors so Scrapy's remaining `spider_closed` handlers run. The mixin has no
 lossy abort method; use `BackendQueue.close(lossy=True)` or
 `BackendScheduler.abort(reason)` only when those lower-level objects are owned
 by the caller.
+
+## Storage payloads
+
+**Pass `bytes` to `store()` for portability.** If callers already do this,
+keep the existing keys, values, and TTLs. Otherwise, encode text explicitly
+(for example, `store(key, text.encode("utf-8"))`) or use the serializer that
+matches your reader.
+
+Direct Memcached and DynamoDB calls still accept `bytearray` and `memoryview`.
+Both copy the buffer contents and ignore custom `__bytes__` methods. Other
+input types now raise `TypeError` before either backend can replace a value.
+
+**Check only entries written by affected callers.** Memcached may have stored
+an object's text representation. DynamoDB may contain a nonbinary `value`
+that raises `StorageError` on retrieval. The upgrade cannot recover the
+original data; rebuild affected entries from the source of truth.
 
 ## TTL Contract
 

@@ -221,6 +221,12 @@ malformed members with that scalar name, but leaves array-valued names alone.
 | `clear_storage` | `(prefix: str \| None = None) -> None` | Delete stored keys, optionally by prefix where supported. [Scope varies by backend](#storage-clearing). |
 | `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. No bundled backend currently implements it; only a third-party storage backend that provides bounded listing can support snapshot GC. |
 
+**Pass `bytes` to `store()` when targeting the shared interface.** Direct
+`MemcachedBackend` and `DynamoDBBackend` calls also accept `bytearray` and
+`memoryview`. They take an immutable copy of those buffers before writing.
+Other input types raise `TypeError` before I/O. On a hit, `retrieve()` returns
+`bytes` regardless of the input buffer type.
+
 Storage failures raise `StorageError` — never a silent sentinel; see the error
 hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
 mutations that may have committed before a transport or response failure raise
