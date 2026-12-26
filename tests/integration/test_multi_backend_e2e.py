@@ -39,10 +39,12 @@ unlocks every integration test in this directory.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import uuid
 from types import MethodType
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -163,6 +165,7 @@ def _build_settings(prefix: str) -> Settings:
             "SCRAPY_STORAGE_BACKEND_TYPE": "elasticsearch",
             "SCRAPY_STORAGE_BACKEND_SETTINGS": es_cfg,
             "SCRAPY_PIPELINE_KEY_PREFIX": f"{prefix}:items",
+            "SCRAPY_PIPELINE_MAX_ITEM_BYTES": "256",
             # Components.
             "SCHEDULER": "scrapy_extension.schedule.scheduler.BackendScheduler",
             "DUPEFILTER_CLASS": "scrapy_extension.dupefilter.dupefilter.BackendDupeFilter",
@@ -215,15 +218,16 @@ def test_three_backends_coexist_one_request_flow(unique_prefix):
        (the two backends are NOT the same process-local mock).
     3. ``BackendScheduler.next_request`` drains the Redis queue and returns
        the original Request (FIFO within priority preserved).
-    4. ``BackendPipeline.process_item`` stores the item in ElasticSearch and
-       the stored key is retrievable (real ES index round-trip).
+    4. ``BackendPipeline.process_item`` persists the item in Elasticsearch.
+       An oversized second item cannot overwrite it.
 
-    The three backends are live; failure here means the multi-backend wiring
-    is broken, not that a mock was set up wrong.
+    The three backends are live. Only the destination key is pinned so we can
+    read back and remove the pipeline's own write.
     """
     from scrapy import Spider
     from scrapy.http import Request
 
+    from scrapy_extension.exceptions import SerializationError
     from scrapy_extension.pipeline.pipeline import BackendPipeline
     from scrapy_extension.schedule.scheduler import BackendScheduler
 
@@ -244,7 +248,7 @@ def test_three_backends_coexist_one_request_flow(unique_prefix):
 
     scheduler.open(spider)
     es_backend = None
-    sentinel_key = f"{unique_prefix}:items:sentinel"
+    item_key = f"{unique_prefix}:items:roundtrip"
     pipeline_opened = False
     try:
         pipeline.open_spider(spider)
@@ -277,34 +281,25 @@ def test_three_backends_coexist_one_request_flow(unique_prefix):
                 popped_urls.append(req.url)
             assert popped_urls == urls  # same order, no loss, no dup
 
-            # 4. Pipeline stored an item in ES — verify with a direct store/retrieve
-            # round-trip on the same storage backend the pipeline uses. The pipeline
-            # generates a uuid-suffixed key per item (not enumerable via any public
-            # API), so we pin the storage contract by writing a sentinel under a
-            # known key with the pipeline's backend + TTL scheme and reading it back.
-            # This proves the ES backend the pipeline resolved is live and accepts
-            # the exact store→retrieve round-trip process_item relies on.
-            item = {"url": urls[0], "name": "multi-backend e2e", "i": 0}
-            pipeline.process_item(item, spider)  # must not raise (best-effort store)
-
+            # 4. A best-effort store can return the item even if it was not
+            # persisted. Verify the actual write, not a separate backend probe.
             es_backend = pipeline.connection_manager.get_storage_backend()
-            sentinel_payload = b'{"sentinel":"multi-backend e2e"}'
-            es_backend.store(sentinel_key, sentinel_payload, ttl=300)
+            item = {"url": popped_urls[0], "name": "multi-backend e2e", "i": 0}
+            assert pipeline.max_item_bytes == 256
+            with patch.object(pipeline, "_generate_item_key", return_value=item_key):
+                assert pipeline.process_item(item, spider) is item
+                with pytest.raises(SerializationError):
+                    pipeline.process_item({"name": "x" * 257}, spider)
 
-            # ElasticSearch is near-real-time: a just-indexed doc is invisible to
-            # get/search until the next refresh (default 1s interval). Mirror
-            # ``tests/integration/test_elasticsearch_integration.py``'s refresh
-            # fixture: reach the underlying client's index-refresh API directly,
-            # using the backend's configured storage-index name
-            # (``config.storage_index``).
             es_backend.client.indices.refresh(index=es_backend.config.storage_index)
-
-            assert es_backend.exists(sentinel_key) is True
-            assert es_backend.retrieve(sentinel_key) == sentinel_payload
+            assert es_backend.exists(item_key) is True
+            stored = es_backend.retrieve(item_key)
+            assert isinstance(stored, bytes)
+            assert json.loads(stored) == item
         finally:
             if es_backend is not None:
                 with contextlib.suppress(Exception):
-                    es_backend.delete(sentinel_key)
+                    es_backend.delete(item_key)
     finally:
         try:
             if pipeline_opened:
