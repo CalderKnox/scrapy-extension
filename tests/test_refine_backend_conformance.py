@@ -1377,6 +1377,7 @@ def test_set_operation_return_contracts(mocker: Any, backend_name: str) -> None:
             client.srem.side_effect = [1, 0]
             client.sismember.side_effect = [True, False]
             client.scard.return_value = 3
+            client.delete.return_value = 0
             assert backend.add("seen", b"item") is True
             assert backend.add("seen", b"item") is False
             assert backend.remove("seen", b"item") is True

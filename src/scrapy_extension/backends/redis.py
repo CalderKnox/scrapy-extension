@@ -328,6 +328,14 @@ def _validate_storage_prefix_argument(
         _validate_key_name(prefix, "prefix")
 
 
+def _delete_keys(client: Redis | RedisCluster, *keys: str | bytes) -> int:
+    """Require a possible DEL count; missing or expired keys contribute zero."""
+    count = client.delete(*keys)
+    if type(count) is not int or not 0 <= count <= len(keys):
+        raise ValueError("Invalid Redis deletion count.")
+    return count
+
+
 def _new_no_replay_retry() -> Retry:
     """Return a fresh SDK policy that cleans up failures without replaying."""
     return Retry(backoff=NoBackoff(), retries=0)
@@ -1537,7 +1545,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             payload_key = self._payload_key(queue_name, namespace=namespace)
             counter_key = self._counter_key(queue_name, namespace=namespace)
             try:
-                generation.client.delete(queue_key, payload_key, counter_key)
+                _delete_keys(generation.client, queue_key, payload_key, counter_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise QueueError(
                     "Redis queue clear failed.",
@@ -1722,7 +1730,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         with self._lease_generation("clear a set") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
-                generation.client.delete(set_key)
+                _delete_keys(generation.client, set_key)
             except _REDIS_OPERATION_ERRORS as e:
                 # A swallowed clear hides a failed dedup reset and stale fingerprints.
                 raise BackendConnectionError(
@@ -1862,16 +1870,11 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key, namespace=generation.snapshot.namespace
             )
             try:
-                reply = generation.client.delete(storage_key)
+                return _delete_keys(generation.client, storage_key) == 1
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
                     "Redis storage delete failed.", operation="delete", key=key
                 ) from e
-            if type(reply) is not int or (reply != 0 and reply != 1):
-                raise StorageError(
-                    "Redis storage delete failed.", operation="delete", key=key
-                )
-            return reply == 1
 
     @storage_operation_error_boundary(
         "exists",
@@ -2002,7 +2005,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     if type(key) is not str or not key.startswith(expected):
                         raise ValueError("Unexpected Redis storage scan result.")
                     _validate_key_name(key[len(domain) :], "key")
-                    generation.client.delete(physical_key)
+                    _delete_keys(generation.client, physical_key)
             except _REDIS_OPERATION_ERRORS as e:
                 raise StorageError(
                     "Redis storage clear failed and may be partially complete.",

@@ -384,6 +384,59 @@ def test_redis_delete_and_exists_reject_malformed_replies(
         assert hostile.calls == []
 
 
+@pytest.mark.parametrize(
+    ("method", "error_type", "message", "key_count"),
+    [
+        ("clear_queue", QueueError, "Redis queue clear failed.", 3),
+        ("clear_set", BackendConnectionError, "Redis set clear failed.", 1),
+        (
+            "clear_storage",
+            StorageError,
+            "Redis storage clear failed and may be partially complete.",
+            1,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "malformed", [None, False, True, 1.0, -1, "1", _HOSTILE, "excess"]
+)
+def test_redis_clear_stops_on_impossible_delete_count(
+    mocker: Any,
+    method: str,
+    error_type: type[Exception],
+    message: str,
+    key_count: int,
+    malformed: object,
+) -> None:
+    backend, client = _connected_backend(mocker)
+    client.scan_iter.return_value = iter(
+        [f"scrapy-extension:storage:{_MARKER}:{i}" for i in range(2)]
+    )
+    reply, hostile = _resolve_reply(
+        key_count + 1 if malformed == "excess" else malformed
+    )
+    _set_reply(client, "delete", reply)
+
+    with pytest.raises(error_type) as caught:
+        getattr(backend, method)(_MARKER)
+
+    client.delete.assert_called_once()
+    assert len(client.delete.call_args.args) == key_count
+    _assert_redacted_error(caught.value, message=message)
+    if hostile is not None:
+        assert hostile.calls == []
+
+
+@pytest.mark.parametrize("count", range(4))
+def test_redis_clear_queue_accepts_any_subset_of_its_three_keys(
+    mocker: Any, count: int
+) -> None:
+    backend, client = _connected_backend(mocker)
+    client.delete.return_value = count
+    assert backend.clear_queue("jobs") is None
+    client.delete.assert_called_once()
+
+
 def test_redis_delete_and_exists_preserve_integer_replies(mocker: Any) -> None:
     backend, client = _connected_backend(mocker)
     client.delete.side_effect = [1, 0]

@@ -833,6 +833,7 @@ def test_clear_storage_stays_on_issuing_generation(mocker) -> None:
         yield b"tenant:storage:victim"
 
     first.scan_iter.side_effect = blocked_scan
+    first.delete.return_value = 1
     constructor = mocker.patch(
         "scrapy_extension.backends.redis.Redis", side_effect=[first, second]
     )

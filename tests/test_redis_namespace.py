@@ -14,6 +14,7 @@ def _connected_backend(mocker, *, namespace: str = "scrapy-extension"):
     client.ping.return_value = True
     client.set.return_value = True
     client.setex.return_value = True
+    client.delete.return_value = 1
     mocker.patch("scrapy_extension.backends.redis.Redis", return_value=client)
     backend = RedisBackend(RedisSettings(namespace=namespace))
     backend.connect()
@@ -190,6 +191,7 @@ def test_clear_storage_without_prefix_deletes_only_owned_storage_keys(mocker) ->
         [b"crawler-a:storage:item-1", b"crawler-a:storage:item-2"]
     )
 
+    client.delete.side_effect = [0, 1]  # The first key expired between SCAN and DEL.
     backend.clear_storage()
 
     client.scan_iter.assert_called_once_with(match="crawler-a:storage:*")
