@@ -26,7 +26,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Custom queue identity stamps | No rewrite for valid pairs or omitted stamps. Repair malformed requests before consumption. | [Queue identity stamps](#queue-identity-stamps) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
-| Direct `push()` or `store()` calls | No rewrite for binary values. Check producers that relied on implicit conversion. | [Direct queue payloads](#direct-queue-payloads), [Storage payloads](#storage-payloads) |
+| Direct queue, set or storage calls | No rewrite for built-in `bytes`. Check custom conversions and mutable Elasticsearch set inputs. | [Direct backend payloads](#direct-backend-payloads) |
 | Storage TTL, DynamoDB revisions, batched close, or clear behavior | No rewrite for normal rows; legacy revisionless/TTL data needs a stopped-writer maintenance pass | [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Mixed collections, ambiguous legacy keys, or rollback | Stop all writers; verify and roll back with old workers only | [Validation and Rollback](#validation-and-rollback), [Preflight](#preflight) |
 
@@ -35,9 +35,10 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Area | Sections |
 |---|---|
 | Configuration and validation | [Preflight](#preflight), [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Mode-Scoped Topology Settings](#mode-scoped-topology-settings), [Secret Setting Mutation](#secret-setting-mutation), [Configuration Changes](#configuration-changes), [Validation and Rollback](#validation-and-rollback) |
-| Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [Storage payloads](#storage-payloads), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
+| Direct backend calls | [Payload checks](#direct-backend-payloads), [Queue payloads](#direct-queue-payloads), [Set members](#set-members), [Storage payloads](#storage-payloads) |
+| Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Brokers and transport | [Pulsar Polling and Teardown Semantics](#pulsar-polling-and-teardown-semantics), [Pulsar TLS Hostname Validation](#pulsar-tls-hostname-validation), [RocketMQ Authenticated TLS](#rocketmq-authenticated-tls), [Remote Plaintext Opt-in](#remote-plaintext-opt-in), [Standalone SQS/DynamoDB Remote HTTP Opt-in](#standalone-sqsdynamodb-remote-http-opt-in), [SQS Private boto3 Sessions](#sqs-private-boto3-sessions) |
-| Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Direct queue payloads](#direct-queue-payloads), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
+| Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
 | Lifecycle and settlement | [DupeFilter Lifecycle Admission](#dupefilter-lifecycle-admission), [Pipeline and Spider Lifecycle Cleanup](#pipeline-and-spider-lifecycle-cleanup), [Scheduler Settlement and Provider Deferreds](#scheduler-settlement-and-provider-deferreds), [Connection Manager Retirement](#connection-manager-retirement) |
 
 ## Preflight
@@ -706,11 +707,22 @@ failure instead of releasing the manager under an active construction, and a
 failed queue/scheduler construction restores its consumer-queue claim so a retry
 may use a different literal name.
 
-## Direct queue payloads
+## Direct backend payloads
 
-**Update producers that pass anything other than `bytes` to `push()`.** If
-producers already send serialized bytes, keep the existing queues and backlog.
-This input check changes neither message encoding nor queue names.
+**Keep records written from built-in `bytes`.** These input checks do not
+change queue names, member ID formats or stored value formats. Review only
+callers that relied on implicit conversion, custom buffer exports or mutation
+during a write.
+
+On Python 3.12 and later, a `bytes` or `bytearray` subclass can export different
+contents through `__buffer__`. Elasticsearch, Memcached and DynamoDB now use
+the underlying bytes instead. If the exported value was intentional, serialize
+it explicitly to plain `bytes` before the call. Compare earlier writes with
+the source of truth before deciding what to repair.
+
+### Direct queue payloads
+
+**Serialize before `push()`.** Match the producer's encoding to the consumer:
 
 - For text, use the encoding the consumer expects, for example
   `backend.push("jobs", text.encode("utf-8"))`.
@@ -725,6 +737,31 @@ reports a size violation, check the serialized bytes: SQS accepts 1–786,432
 raw bytes before base64 encoding; RocketMQ uses the `max_message_size` captured
 when the connection opened. Both measure the bytes they send, even if a `bytes`
 subclass reports a different length.
+
+### Set members
+
+**Use the same serialized bytes for `add()`, `contains()` and `remove()`.**
+MongoDB requires built-in `bytes`. If a disconnected client raises
+`TypeError("item must be bytes")`, fix the argument before reconnecting.
+
+Elasticsearch now hashes and encodes one snapshot. If a writer previously
+changed a buffer during `add()` or supplied a custom exporter, check that the
+decoded `item` matches the intended member and that its SHA-256 hex digest
+matches `item_hash` and the suffix of the document ID. With writers stopped
+and a backup in hand, rebuild only incorrect members from the original source.
+
+### Storage payloads
+
+**Pass `bytes` to `store()` for portability.** Encode text explicitly (for
+example, `store(key, text.encode("utf-8"))`) or use the serializer that matches
+your reader. Direct Memcached and DynamoDB writes still accept `bytearray`
+and `memoryview`, including slices. Other nonbinary inputs raise `TypeError`
+before either backend can replace a value.
+
+**Check only entries written by affected callers.** Memcached may have stored
+an object's text representation. DynamoDB may contain a nonbinary `value`
+that raises `StorageError` on retrieval. The upgrade cannot recover the
+original data; rebuild affected entries from the source of truth.
 
 ## Queued-Request Wire Format
 
@@ -1018,22 +1055,6 @@ errors so Scrapy's remaining `spider_closed` handlers run. The mixin has no
 lossy abort method; use `BackendQueue.close(lossy=True)` or
 `BackendScheduler.abort(reason)` only when those lower-level objects are owned
 by the caller.
-
-## Storage payloads
-
-**Pass `bytes` to `store()` for portability.** If callers already do this,
-keep the existing keys, values, and TTLs. Otherwise, encode text explicitly
-(for example, `store(key, text.encode("utf-8"))`) or use the serializer that
-matches your reader.
-
-Direct Memcached and DynamoDB calls still accept `bytearray` and `memoryview`.
-Both copy the buffer contents and ignore custom `__bytes__` methods. Other
-input types now raise `TypeError` before either backend can replace a value.
-
-**Check only entries written by affected callers.** Memcached may have stored
-an object's text representation. DynamoDB may contain a nonbinary `value`
-that raises `StorageError` on retrieval. The upgrade cannot recover the
-original data; rebuild affected entries from the source of truth.
 
 ## TTL Contract
 

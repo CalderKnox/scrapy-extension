@@ -18,7 +18,7 @@ successfully can still miss the existing backlog if its queue names changed.
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
 | MongoDB operators | Use consistent case for set names and storage keys. Check unique indexes before relying on two spellings. | [Diagnose write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) |
-| Direct backend callers | Pass serialized `bytes` to `push()` and `store()`. These input checks require no backlog or binary record rewrite. | [Queue payloads](../docs/06-guides/user-guides/migration-guide.md#direct-queue-payloads) · [Storage payloads](../docs/06-guides/user-guides/migration-guide.md#storage-payloads) |
+| Direct backend callers | Use built-in `bytes` for queue items, set members and stored values. Review custom buffer exporters before rollout. | [Which payloads need attention?](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
@@ -280,8 +280,9 @@ before allowing a new worker to consume the backlog.
 - **Memcached and DynamoDB reject nonbinary writes before I/O.** `store()`
   raises `TypeError` instead of letting Memcached stringify a value or
   DynamoDB persist an attribute that `retrieve()` cannot read. Both still
-  accept `bytes`, `bytearray`, and `memoryview`. Writes use the buffer contents
-  even when a subclass overrides `__bytes__`.
+  accept `bytes`, `bytearray`, and `memoryview`. A subclass can no longer
+  substitute different bytes through `__bytes__` or `__buffer__`. Explicit
+  views still store only the selected bytes.
 - **Storage TTL inputs and results are uniform across all five backends.** Direct
   `StorageBackend.store` calls accept only `None` or a positive integer number
   of seconds; zero, negatives, floats, and booleans now raise `ValueError`.
@@ -1388,10 +1389,10 @@ before allowing a new worker to consume the backlog.
     already allocated (previously leaked one pool per retry under network
     instability).
 - **Configuration bounds, validation, and connection diagnostics.**
-  - **Elasticsearch checks set members before connecting.** `contains()` and
-    `remove()` now reject text, numbers, and `None` with `TypeError` even
-    when disconnected, just like `add()`. Existing document IDs are unchanged;
-    no reindexing is needed.
+  - **MongoDB and Elasticsearch distinguish invalid members from outages.**
+    `contains()` and `remove()` now reject text, numbers and `None` with
+    `TypeError` even when disconnected, just like `add()`. Fix the caller
+    rather than retrying the connection. Valid member IDs are unchanged.
   - **MongoDB URI database paths share the direct database character grammar.**
     Percent-encoded whitespace such as `%20` or Unicode `%C2%A0` is rejected by
     the URI validator just like the dedicated `database` field, through one
@@ -1453,6 +1454,11 @@ before allowing a new worker to consume the backlog.
     logging, and serialization can expose the underlying SDK credential by
     design; this is a documentation correction with no runtime behavior change.
 - **Broker and datastore correctness.**
+  - **Elasticsearch uses one snapshot for a set member's ID and body.**
+    A change to the source buffer between hashing and encoding can no longer
+    put the wrong body under a member ID. Queue, set and storage operations
+    also ignore subclass buffer overrides. [Check affected writers](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads)
+    rather than reindexing all documents.
   - **MongoDB no longer treats every insert conflict as a duplicate.**
     `add()` confirms the exact set name and fingerprint on the primary before
     returning `False`. An unconfirmed conflict raises `BackendConnectionError`

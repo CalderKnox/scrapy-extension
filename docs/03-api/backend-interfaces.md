@@ -93,7 +93,9 @@ A valid type does not guarantee a valid size:
 - **RocketMQ:** stay within the `max_message_size` in effect when the connection opened.
 
 Both limits apply to the actual bytes, not the length reported by a subclass.
-A size violation raises `QueueError` before sending. See
+A size violation raises `QueueError` before sending. Elasticsearch, SQS and
+RocketMQ also encode or send the underlying bytes of a `bytes` subclass, not
+a replacement supplied by a conversion hook. See
 [direct queue payloads](../06-guides/user-guides/migration-guide.md#direct-queue-payloads)
 for conversion examples.
 
@@ -209,11 +211,16 @@ argument does not select a delivery.
 | `set_len` | `(set_name: str) -> int` | Number of items in the set. |
 | `clear_set` | `(set_name: str) -> None` | Remove all items from the set. |
 
-**Elasticsearch checks the member before opening a connection.** `add()`,
-`contains()`, and `remove()` use the same document ID: the set name, a colon,
-and the SHA-256 hex digest of the member bytes. Passing text, a number, or
-`None` raises `TypeError` even when disconnected. Fix the argument rather
-than retrying the connection.
+**Use built-in `bytes` for portable set membership.** All three bundled set
+backends reject text, numbers and `None` with `TypeError` before checking the
+connection. Fix the argument rather than retrying the connection. MongoDB
+requires the exact `bytes` type, not a subclass, `bytearray` or `memoryview`.
+
+**Elasticsearch hashes and stores the same bytes.** `add()` takes one snapshot
+of the member for both the stored body and the SHA-256 digest. `contains()` and
+`remove()` derive the same document ID: the set name, a colon and the hex
+digest. Direct set operations still accept C-contiguous buffers. A noncontiguous
+view raises `BufferError` before I/O.
 
 **MongoDB distinguishes an existing member from a rejected insert.** A
 successful insert returns `True` without a lookup. On a unique-key conflict,
@@ -239,11 +246,19 @@ malformed members with that scalar name, but leaves array-valued names alone.
 | `clear_storage` | `(prefix: str \| None = None) -> None` | Delete stored keys, optionally by prefix where supported. [Scope varies by backend](#storage-clearing). |
 | `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. No bundled backend currently implements it; only a third-party storage backend that provides bounded listing can support snapshot GC. |
 
-**Pass `bytes` to `store()` when targeting the shared interface.** Direct
-`MemcachedBackend` and `DynamoDBBackend` calls also accept `bytearray` and
-`memoryview`. They take an immutable copy of those buffers before writing.
-Other input types raise `TypeError` before I/O. On a hit, `retrieve()` returns
-`bytes` regardless of the input buffer type.
+**Pass `bytes` to `store()` when targeting the shared interface.** On a hit,
+`retrieve()` returns `bytes`. Direct callers have these additional options:
+
+- **Memcached and DynamoDB** also accept `bytearray` and `memoryview`, including
+  strided views. They copy only the selected bytes. Other types raise `TypeError`
+  before I/O.
+- **Elasticsearch** accepts C-contiguous buffers for direct storage writes, as
+  it does for set members. This does not relax the `push()` contract.
+
+These three backends read the underlying contents of `bytes` and `bytearray`
+subclasses, ignoring custom `__bytes__` and `__buffer__` methods. See
+[Direct backend payloads](../06-guides/user-guides/migration-guide.md#direct-backend-payloads)
+if your application relied on those conversions.
 
 Storage failures raise `StorageError` — never a silent sentinel; see the error
 hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
