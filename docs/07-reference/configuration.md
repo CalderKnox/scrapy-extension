@@ -174,7 +174,7 @@ below enables replay of a pop after a lost reply.
 | `SCRAPY_MONGO_STORAGE_COLLECTION` | `storage` | Storage collection; must be distinct from queue/set collections. |
 | `SCRAPY_MONGO_REPLICA_SET_NAME` | unset | Replica set name; required in `replica_set` mode unless present in URI. |
 | `SCRAPY_MONGO_REPLICA_SET_MEMBERS` | `[]` | Replica set member endpoints; strict seed grammar rejects legacy numeric IPv4 lookalikes. |
-| `SCRAPY_MONGO_READ_PREFERENCE` | `primary` | `primary`, `secondary`, `nearest`, `primaryPreferred`, or `secondaryPreferred`. |
+| `SCRAPY_MONGO_READ_PREFERENCE` | `primary` | `primary`, `secondary`, `nearest`, `primaryPreferred`, or `secondaryPreferred`. Ownership checks and [set conflict confirmation](../05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) always read the primary. |
 | `SCRAPY_MONGO_MONGOS_ROUTERS` | `[]` | Mongos router endpoints for sharded mode; strict seed grammar rejects legacy numeric IPv4 lookalikes. |
 | `SCRAPY_MONGO_MIN_POOL_SIZE` | `1` | Minimum connection pool size. |
 | `SCRAPY_MONGO_MAX_POOL_SIZE` | `10` | Maximum connection pool size (must cover minimum). |

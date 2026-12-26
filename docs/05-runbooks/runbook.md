@@ -876,11 +876,36 @@ The supported `pymemcache>=4,<5` range currently resolves to the unmaintained
 4.0.0 release. Treat this as a supply-chain caveat when approving Memcached;
 prefer a maintained storage backend when that dependency posture is unacceptable.
 
+## Diagnose MongoDB write conflicts
+
+**Check ownership before clearing or retrying.** A read for `items:abc` can
+return `None` while a write to that key fails. For example, `items:ABC` is a
+different key to the backend, but a case-insensitive unique index can prevent
+both spellings from coexisting. An array containing the key can also occupy
+its index entry. Neither record is a safe replacement target.
+
+| Symptom | What to check |
+|---|---|
+| `add()` returns `False` | The primary confirmed the exact set name and fingerprint. This is a duplicate, not a write failure. |
+| `MongoDB set add failed.` or rising `errors/dedup` | Check primary availability, BSON size and unique indexes. A member removed before confirmation also leaves the conflict unresolved. The duplicate filter allows the request through. |
+| `store()` raises `StorageError` | Check the key index, other unique constraints, write acknowledgement and TTL range. A conflict alone does not authorize replacing a different key. |
+| Reads fail or miss a physical record | Check case and field types. Missing or null `expireAt` means permanent. An invalid date raises `StorageError`; an expired date means absent. |
+
+Inspect the collection default and the indexes on `(set_name, item_hash)`
+and `key`. The backend uses `simple` collation for lookups but does not
+replace indexes. Check query plans if a custom collation slows reads. Before
+repairing records, pause writers, back up the collection and inspect field
+types without exporting request fingerprints or stored payloads. Preserve the
+capability-domain marker. See the [migration guide](../06-guides/user-guides/migration-guide.md#mongodb-rollout).
+
 ## Safe clearing
 
 - Redis clear operations scan only `<namespace>:storage:*`; they never issue
   `FLUSHDB` or `FLUSHALL`.
-- MongoDB, ElasticSearch, and DynamoDB honor a validated logical prefix.
+- MongoDB prefix clears match a literal, case-sensitive prefix on scalar
+  keys only. `clear_storage(None)` also deletes malformed records, including
+  array keys. It preserves the capability-domain marker.
+- ElasticSearch and DynamoDB honor a validated logical prefix.
 - Memcached cannot enumerate or prefix-delete keys. Any non-`None` prefix raises
   `NotImplementedError`; `clear_storage(None)` also raises unless
   `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True`. Enabling it issues server-wide

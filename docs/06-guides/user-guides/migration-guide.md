@@ -1190,8 +1190,31 @@ is skipped per poll — scheduler pending and idle detection deliberately stay
 conservative. Monitor load via pop-rate and broker-native tooling, and catch
 `NotImplementedError` wherever `queue_len()` is called directly.
 
-**MongoDB queues: keep valid documents; check names and producers.** No
-rewrite is needed for existing scalar queue records that meet the
+### MongoDB rollout
+
+**Keep valid scalar records. Check key spelling and unique indexes before
+restarting writers.** If the collections use simple collation and callers
+already use consistent names and binary payloads, these identity checks
+require no data rewrite.
+
+**Sets and storage:** check both the application and the database.
+
+1. Compare the exact `set_name` and `key` strings used by all workers with
+   the stored spellings. Check for arrays in either field or in `item_hash`.
+   A scalar lookup no longer matches an array element.
+2. Inspect the unique indexes on `(set_name, item_hash)` and `key`, including
+   any additional constraints. Index creation still inherits the collection
+   default. A case-insensitive index can reject a second spelling even though
+   a read cannot see the first. If both spellings must coexist, use separate
+   destination collections with simple collation and migrate the affected
+   records under a write pause after taking a backup. Leave the ownership
+   markers in place. Adding a second index does not remove the first constraint.
+3. Allow for one primary lookup per duplicate insert, even with a secondary
+   read preference. [Investigate unconfirmed conflicts](../../05-runbooks/runbook.md#diagnose-mongodb-write-conflicts)
+   rather than counting them as duplicates. Direct `store()` callers must
+   supply bytes; nonbinary values now raise `TypeError` before replacement.
+
+**Queues:** keep existing records that meet the
 [delivery criteria](../../05-runbooks/runbook.md#diagnose-mongodb-pops).
 
 - Compare queue names byte for byte across producers, consumers and existing
@@ -1238,6 +1261,8 @@ opening writers. Do not run
 reserved capability-domain marker and would also remove queue and set
 documents. Keep the marker in each new collection; deleting it removes the
 cross-component/process ownership fence until the next successful connection.
+
+### Broker delivery tokens and reconnects
 
 **RabbitMQ: check direct callers, not stored messages.** No data migration
 is needed. If you use the backend directly:

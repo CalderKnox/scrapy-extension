@@ -798,10 +798,18 @@ explicitly trusted network and never weakens credential transport requirements.
 
 ### MongoDB (standalone, replica_set, sharded_cluster, atlas)
 
-**Match queue names exactly and keep the three collections separate.**
-`jobs` and `Jobs` are distinct even on a case-insensitive collection. A pop
-removes one eligible item without waiting for new work. If `queue_len()` is
-zero but documents remain, [inspect the backlog before clearing](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-mongodb-pops).
+**Match names and keys exactly. Keep the three collections separate.**
+MongoDB operations distinguish `jobs` from `Jobs` even on a case-insensitive
+collection. A unique index can still block the second spelling. If writes
+fail, [check the indexes before clearing data](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts).
+
+- **Queues:** a pop removes one eligible item without waiting for new work.
+  If `queue_len()` is zero but documents remain, [inspect the backlog before clearing](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-mongodb-pops).
+- **Sets:** after an insert conflict, `add()` returns `False` only if the
+  primary confirms the exact set name and fingerprint. Otherwise the
+  duplicate filter allows the request through, so a repeat fetch is possible.
+- **Storage:** pass bytes to `store()`. A nonbinary value raises `TypeError`
+  before it can overwrite a readable value.
 
 ```python
 SCRAPY_BACKEND_TYPE = "mongodb"

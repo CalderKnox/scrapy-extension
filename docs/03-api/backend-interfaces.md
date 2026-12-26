@@ -197,9 +197,17 @@ argument does not select a delivery.
 | `set_len` | `(set_name: str) -> int` | Number of items in the set. |
 | `clear_set` | `(set_name: str) -> None` | Remove all items from the set. |
 
-MongoDB set-add encoding failures from the BSON layer (including
-`DocumentTooLarge`) surface as `BackendConnectionError`, which
-`BackendDupeFilter` treats as a bounded degradation rather than a crawl crash.
+**MongoDB distinguishes an existing member from a rejected insert.** A
+successful insert returns `True` without a lookup. On a unique-key conflict,
+`add()` reads the primary once and returns `False` only for the exact scalar
+`set_name` and `item_hash`. An unconfirmed conflict or BSON encoding failure
+(including `DocumentTooLarge`) raises `BackendConnectionError`.
+`BackendDupeFilter` then allows the request through rather than dropping it.
+
+`contains()` and `remove()` use the same case-sensitive identity. `set_len()`
+counts scalar string hashes under that exact name, stopping at 100,000
+matches. At the cap, the result is a lower bound. `clear_set()` removes even
+malformed members with that scalar name, but leaves array-valued names alone.
 
 ## `StorageBackend` — key/value operations
 
@@ -218,6 +226,14 @@ hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
 mutations that may have committed before a transport or response failure raise
 the corresponding `*OutcomeIndeterminateError`; callers must reconcile by
 stable domain identity rather than blindly retrying.
+
+**MongoDB keys are case-sensitive scalar strings.** `store()` requires bytes
+(including `b""`) and rejects nonbinary values with `TypeError` before writing.
+An [index conflict](../05-runbooks/runbook.md#diagnose-mongodb-write-conflicts)
+raises `StorageError` rather than overwriting another key. `retrieve()`,
+`exists()` and `ttl()` check the same expiry field. Missing or null `expireAt`
+means permanent; an invalid date raises `StorageError`. Cleanup of an expired
+value matches both the exact key and the observed date.
 
 ### Storage clearing
 

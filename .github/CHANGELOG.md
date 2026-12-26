@@ -17,6 +17,7 @@ successfully can still miss the existing backlog if its queue names changed.
 |---|---|---|
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
+| MongoDB operators | Use consistent case for set names and storage keys. Check unique indexes before relying on two spellings. | [Diagnose write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
@@ -1427,6 +1428,17 @@ before allowing a new worker to consume the backlog.
     logging, and serialization can expose the underlying SDK credential by
     design; this is a documentation correction with no runtime behavior change.
 - **Broker and datastore correctness.**
+  - **MongoDB no longer treats every insert conflict as a duplicate.**
+    `add()` confirms the exact set name and fingerprint on the primary before
+    returning `False`. An unconfirmed conflict raises `BackendConnectionError`
+    so the duplicate filter allows the request through.
+  - **MongoDB set and storage operations respect exact scalar identifiers.**
+    A different spelling or an array containing the name no longer qualifies
+    for lookup, removal or replacement. Unique indexes still apply and are not
+    rebuilt. Direct `store()` calls reject nonbinary data before replacement.
+  - **MongoDB storage reads check one expiration timestamp.** Cleanup matches
+    the exact key and the date checked. Unrelated BSON dates no longer break
+    reads; an undecodable `expireAt` raises a redacted `StorageError`.
   - **RabbitMQ backend revalidation matches settings and validates priority
     strictly.** Direct snapshot validation rejects nonzero byte-based
     `prefetch_size` and `STANDALONE` + `cluster_nodes` through the same shared

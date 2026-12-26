@@ -9,10 +9,10 @@ mocks cannot verify:
   documents remain durable without starving deliverable records.
 - Priority and creation order — pop sorts by ascending negated priority,
   then ascending creation time. Equal timestamps have no further tiebreak.
-- ``add`` returns False on duplicate via the unique ``(set_name, item_hash)``
-  index created in ``connect()``. A mock can't exercise a real ``DuplicateKeyError``.
-- R32/R33 — retrieve/exists None/False means absent, not errored.
-- R1-P0-4 / R5 — ttl() semantics (None for missing/no-TTL, int with TTL).
+- Set membership requires exact scalar identities. Only a confirmed duplicate
+  returns False; a conflict on a different unique key is a failure.
+- Storage reads, replacements and clears respect scalar keys. Only required
+  fields are decoded, and an unreadable expiry is an error, not a miss.
 
 Running
 -------
@@ -26,7 +26,7 @@ Skipped by default. Point at a MongoDB you don't mind a few throwaway
 Optional ``SCRAPY_TEST_MONGODB_DB`` overrides the database (default
 ``scrapy_extension``). Each test uses a UUID-prefixed logical-name namespace
 so concurrent runs and leftover data can't interfere. The collation tests also
-create and drop their own UUID-named queue collections.
+create and drop their own UUID-named queue, set and storage collections.
 """
 
 from __future__ import annotations
@@ -591,12 +591,7 @@ def test_storage_reads_only_decode_required_dates(
 
 
 def test_ttl_contract(mongo_backend, unique_prefix):
-    """R1-P0-4 / R5: ttl() returns a positive int with TTL, None without / missing.
-
-    MongoDB stores ``expireAt``; a TTL index (``expireAfterSeconds=0``,
-    line 324-326) auto-deletes expired docs. ``ttl()`` computes remaining
-    seconds manually — None when there's no ``expireAt`` or the doc is absent.
-    """
+    """Return positive seconds for a live TTL and None for a permanent value."""
     with_ttl = f"{unique_prefix}:ttl"
     no_ttl = f"{unique_prefix}:persistent"
 
