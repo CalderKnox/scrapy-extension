@@ -490,12 +490,14 @@ ordering among equal priorities.
 `clear_storage()` scans only the configured namespace's storage domain. Do not
 use `FLUSHDB` to clean up migration leftovers on a shared database.
 
-Direct Redis `store()` callers must supply `bytes`. Redis clients can accept text,
-bytearray, and other byte-like values, but allowing those values would make the
-backend silently choose an encoding or representation for a byte-oriented
-storage API. Current versions reject every non-`bytes` value with
-`TypeError("data must be bytes")` before `SET` or `SETEX` runs. This is an
-input contract change only: existing Redis keys, values, and TTLs require no
+Direct Redis queue, set, and storage callers must supply `bytes` for payload and
+member arguments. Redis clients can accept text, integers, bytearray, and other
+byte-like values, but allowing those values would make the backend silently
+choose an encoding or representation for byte-oriented interfaces. Current
+versions reject nonbinary queue/set arguments with
+`TypeError("item must be bytes")` and nonbinary storage values with
+`TypeError("data must be bytes")` before Redis I/O runs. This is an input
+contract change only: existing Redis keys, members, values, and TTLs require no
 migration.
 
 ## Redis Connection Generations
