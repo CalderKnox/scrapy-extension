@@ -254,7 +254,9 @@ def test_copy_buffer_rejects_hostile_view_attributes_without_hooks(
             return None
 
     monkeypatch.setattr(snapshot_module, "memoryview", _FakeMemoryView, raising=False)
-    copied, error = snapshot_module.SnapshotRepository._copy_buffer(b"abcd", 8)
+    copied, error = snapshot_module.SnapshotRepository._copy_buffer(
+        memoryview(b"abcd"), 8
+    )
 
     assert copied is None
     assert error == snapshot_module._BUFFER_CONVERSION_FAILED
@@ -284,7 +286,9 @@ def test_copy_buffer_rejects_lying_bytes_subclass_conversion_result(
             return None
 
     monkeypatch.setattr(snapshot_module, "memoryview", _FakeMemoryView, raising=False)
-    copied, error = snapshot_module.SnapshotRepository._copy_buffer(b"abcd", 8)
+    copied, error = snapshot_module.SnapshotRepository._copy_buffer(
+        memoryview(b"abcd"), 8
+    )
 
     assert copied is None
     assert error == snapshot_module._BUFFER_CONVERSION_FAILED
@@ -309,7 +313,9 @@ def test_copy_buffer_rejects_non_bytes_conversion_result(
             return None
 
     monkeypatch.setattr(snapshot_module, "memoryview", _FakeMemoryView, raising=False)
-    copied, error = snapshot_module.SnapshotRepository._copy_buffer(b"abcd", 8)
+    copied, error = snapshot_module.SnapshotRepository._copy_buffer(
+        memoryview(b"abcd"), 8
+    )
 
     assert copied is None
     assert error == snapshot_module._BUFFER_CONVERSION_FAILED
@@ -356,7 +362,7 @@ def test_copy_buffer_clears_view_when_release_interrupts(
 
     monkeypatch.setattr(snapshot_module, "memoryview", _FakeMemoryView, raising=False)
     with pytest.raises(_ReleaseInterrupt, match="release interrupted") as exc_info:
-        snapshot_module.SnapshotRepository._copy_buffer(marker, 8)
+        snapshot_module.SnapshotRepository._copy_buffer(memoryview(marker), 8)
 
     traceback = exc_info.value.__traceback__
     inspected = 0

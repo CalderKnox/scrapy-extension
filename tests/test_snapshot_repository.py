@@ -1043,6 +1043,22 @@ class _LengthLiarBytes(bytes):
         return 10**9
 
 
+class _ExportingBytes(bytes):
+    exported = False
+
+    def __buffer__(self, flags: int) -> memoryview:
+        self.exported = True
+        return memoryview(b"x")
+
+
+class _ExportingBytearray(bytearray):
+    exported = False
+
+    def __buffer__(self, flags: int) -> memoryview:
+        self.exported = True
+        return memoryview(b"x")
+
+
 class _OversizedReturnBytes(bytes):
     conversion_attempted = False
 
@@ -1112,6 +1128,74 @@ def test_length_liar_uses_buffer_nbytes_for_commit_and_read() -> None:
 
     assert repository.read(_KEY).state == b"bounded"
     assert all(type(value) is bytes for value in values.values())
+
+
+@pytest.mark.parametrize("payload", [b"", b"abcdefgh"])
+def test_snapshot_uses_underlying_bytes_for_commit_and_readback(payload: bytes) -> None:
+    storage, values = _storage()
+    repository = SnapshotRepository(storage, max_bytes=8, chunk_bytes=4)
+    state = _ExportingBytes(payload)
+
+    def store(key: str, value: bytes) -> None:
+        assert type(value) is bytes
+        values[key] = _ExportingBytes(value)
+        raise RuntimeError("response lost after write")
+
+    storage.store.side_effect = store
+    repository.commit(_KEY, state)
+
+    assert storage.retrieve.call_args_list == [call(key) for key in values]
+    restored = repository.read(_KEY).state
+    assert type(restored) is bytes
+    assert restored == payload
+    assert not state.exported
+    assert all(not value.exported for value in values.values())
+
+
+def test_snapshot_bounds_underlying_bytes_before_publication() -> None:
+    storage, _ = _storage()
+    repository = SnapshotRepository(storage, max_bytes=8, chunk_bytes=4)
+    state = _ExportingBytes(_SECRET_MARKER.encode())
+
+    with pytest.raises(SnapshotRepositoryError, match="size limit") as exc_info:
+        repository.commit(_KEY, state)
+
+    _assert_static_repository_error(exc_info.value)
+    assert not state.exported
+    storage.store.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("size", "message"), [(32, "mutable"), (65 * 1024, "size limit")]
+)
+def test_snapshot_rejects_bytearray_without_exporting(size: int, message: str) -> None:
+    value = _ExportingBytearray(_SECRET_MARKER.encode().ljust(size))
+    storage = MagicMock()
+    storage.retrieve.return_value = value
+    repository = SnapshotRepository(storage, max_bytes=64, chunk_bytes=4)
+
+    with pytest.raises(SnapshotRepositoryError, match=message) as exc_info:
+        repository.read(_KEY)
+
+    _assert_static_repository_error(exc_info.value)
+    assert not value.exported
+
+
+def test_snapshot_checks_real_exporter_type_and_preserves_view_selection() -> None:
+    class HiddenClass(bytes):
+        @property
+        def __class__(self) -> type:
+            raise AssertionError("must not inspect the exporter's __class__")
+
+    raw = HiddenClass(b"[legacy]")
+    storage, values = _storage({_KEY: raw})
+    repository = SnapshotRepository(storage, max_bytes=8, chunk_bytes=4)
+    assert repository.read(_KEY).state == b"[legacy]"
+
+    with memoryview(raw)[1:-1] as selection:
+        values[_KEY] = selection
+        assert repository.read(_KEY).state == b"legacy"
+        assert selection.tobytes() == b"legacy"
 
 
 @pytest.mark.parametrize(

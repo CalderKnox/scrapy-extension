@@ -232,11 +232,11 @@ def test_snapshot_buffer_copy_revalidates_untrusted_view_results(
     monkeypatch: pytest.MonkeyPatch, copy_mode: str
 ) -> None:
     class _FakeView:
-        def __init__(self, value: object) -> None:
+        def __init__(self, value: memoryview) -> None:
             self.nbytes = 5 if copy_mode == "long" else 4
             self.c_contiguous = True
             self.readonly = True
-            self.obj = value
+            self.obj = value.obj
 
         def tobytes(self) -> bytes | None:
             if copy_mode == "copy-error":
@@ -253,7 +253,7 @@ def test_snapshot_buffer_copy_revalidates_untrusted_view_results(
             return None
 
     class _FakeMemoryView(_FakeView):
-        def __init__(self, value: object) -> None:
+        def __init__(self, value: memoryview) -> None:
             super().__init__(value)
             if copy_mode == "nested":
                 nested = object.__new__(_FakeMemoryView)
@@ -261,7 +261,7 @@ def test_snapshot_buffer_copy_revalidates_untrusted_view_results(
                 self.obj = nested
 
     monkeypatch.setattr(snapshot_module, "memoryview", _FakeMemoryView, raising=False)
-    copied, error = SnapshotRepository._copy_buffer(b"abcd", 4)
+    copied, error = SnapshotRepository._copy_buffer(memoryview(b"abcd"), 4)
 
     if copy_mode == "nested":
         assert copied == b"abcd"

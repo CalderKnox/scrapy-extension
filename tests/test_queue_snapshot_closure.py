@@ -211,7 +211,7 @@ def test_post_copy_buffer_growth_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
             return None
 
     monkeypatch.setattr(snapshot_module, "memoryview", View, raising=False)
-    copied, error = SnapshotRepository._copy_buffer(b"data", 4)
+    copied, error = SnapshotRepository._copy_buffer(memoryview(b"data"), 4)
     assert copied is None
     assert error == snapshot_module._BUFFER_OVERSIZED
 

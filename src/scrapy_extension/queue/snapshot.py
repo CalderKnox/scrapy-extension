@@ -45,7 +45,6 @@ _BACKEND_LOGICAL_KEY_LIMITS = {
     BackendType.ELASTICSEARCH: 512,
     BackendType.DYNAMODB: 2_048,
 }
-_BUFFER_TYPES = (bytes, bytearray, memoryview)
 _BUFFER_INVALID = "invalid"
 _BUFFER_NONCONTIGUOUS = "noncontiguous"
 _BUFFER_MUTABLE = "mutable"
@@ -406,38 +405,34 @@ class SnapshotRepository:
     def _copy_buffer(value: object, maximum: int) -> tuple[bytes | None, str | None]:
         """Validate one immutable contiguous byte buffer without calling hooks.
 
-        Exact builtin ``bytes`` are immutable and hook-free, so a validated
-        builtin view can reuse them without allocating a copy. Every other
-        accepted buffer is materialized into exact ``bytes`` after validation.
+        Measure before copying. Reuse exact bytes, normalize subclasses, and
+        preserve the selected range of an explicitly supplied view.
         """
         view: memoryview | None = None
         copied: bytes | None = None
-        exact_bytes: bytes | None = None
         exporter: object = None
         try:
-            if not issubclass(type(value), _BUFFER_TYPES):
+            # An implicit memoryview can dispatch __buffer__ on Python 3.12+.
+            # Use the same underlying contents for the bound and the copy.
+            if issubclass(type(value), bytes):
+                value = cast(bytes, value)
+                if bytes.__len__(value) > maximum:
+                    return None, _BUFFER_OVERSIZED
+                try:
+                    return bytes.__bytes__(value), None
+                except Exception:
+                    return None, _BUFFER_CONVERSION_FAILED
+            if issubclass(type(value), bytearray):
+                if bytearray.__len__(cast(bytearray, value)) > maximum:
+                    return None, _BUFFER_OVERSIZED
+                return None, _BUFFER_MUTABLE
+            if type(value) is not _BUILTIN_MEMORYVIEW:
                 return None, _BUFFER_INVALID
 
-            view_failed = False
             try:
-                # Constructing the builtin view uses the buffer protocol directly. In
-                # particular, bytes/bytearray subclass ``__len__`` and ``__bytes__``
-                # overrides cannot influence either the bound or the copy below.
-                view = memoryview(cast(Any, value))
-            except Exception:
-                view_failed = True
-            if (
-                not view_failed
-                and view is not None
-                and type(view) is _BUILTIN_MEMORYVIEW
-                and type(value) is bytes
-            ):
-                exact_bytes = value
-            value = None
-            if view_failed or view is None:
-                return None, _BUFFER_CONVERSION_FAILED
-
-            try:
+                # Release only our own view, never the caller's selection.
+                view = memoryview(value)
+                value = None
                 size = view.nbytes
             except Exception:
                 return None, _BUFFER_CONVERSION_FAILED
@@ -465,15 +460,13 @@ class SnapshotRepository:
             # type also rejects objects that only spoof ``__class__``.
             try:
                 exporter = view.obj
-                while isinstance(exporter, memoryview):
+                while type(exporter) is memoryview:
                     exporter = exporter.obj
             except Exception:
                 return None, _BUFFER_CONVERSION_FAILED
             if not readonly or not issubclass(type(exporter), bytes):
                 return None, _BUFFER_MUTABLE
             exporter = None
-            if exact_bytes is not None:
-                return exact_bytes, None
 
             copy_failed = False
             try:
@@ -504,7 +497,6 @@ class SnapshotRepository:
             value = None
             exporter = None
             copied = None
-            exact_bytes = None
             if view is not None:
                 try:
                     view.release()

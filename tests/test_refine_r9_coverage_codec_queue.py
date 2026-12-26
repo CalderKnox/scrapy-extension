@@ -350,7 +350,7 @@ def test_copy_buffer_maps_hostile_view_failures_to_conversion_failed(
 ) -> None:
     """Hostile view metadata and lying result lengths fail closed."""
     monkeypatch.setattr(snapshot_module, "memoryview", view_type, raising=False)
-    copied, error = SnapshotRepository._copy_buffer(b"abcd", 8)
+    copied, error = SnapshotRepository._copy_buffer(memoryview(b"abcd"), 8)
     assert copied is None
     assert error == snapshot_module._BUFFER_CONVERSION_FAILED
 
@@ -362,7 +362,7 @@ def test_copy_buffer_ignores_release_runtime_error(
     monkeypatch.setattr(
         snapshot_module, "memoryview", _ReleaseRaisesView, raising=False
     )
-    copied, error = SnapshotRepository._copy_buffer(b"abcd", 8)
+    copied, error = SnapshotRepository._copy_buffer(memoryview(b"abcd"), 8)
     assert copied == b"abcd"
     assert error is None
 
