@@ -556,6 +556,40 @@ def test_storage_contract(mongo_backend, unique_prefix):
         mongo_backend.delete(key)
 
 
+@pytest.mark.parametrize("operation", ["retrieve", "exists", "ttl"])
+@pytest.mark.parametrize("corrupt_expiry", [False, True])
+def test_storage_reads_only_decode_required_dates(
+    mongo_backend, unique_prefix, operation, corrupt_expiry
+):
+    from bson.datetime_ms import DatetimeMS
+
+    from scrapy_extension.exceptions import StorageError
+
+    key = f"{unique_prefix}:dates"
+    outside = DatetimeMS(2**62)
+    document = {"key": key, "data": b""}
+    if corrupt_expiry:
+        document["expireAt"] = outside
+    else:
+        document["_id"] = {"tag": key, "date": outside}
+    collection = mongo_backend._storage_collection
+    collection.insert_one(document)
+    try:
+        read = getattr(mongo_backend, operation)
+        if corrupt_expiry:
+            with pytest.raises(StorageError) as caught:
+                read(key)
+            assert caught.value.operation == operation
+            assert caught.value.key is None
+            assert caught.value.__context__ is None
+        else:
+            expected = {"retrieve": b"", "exists": True, "ttl": None}
+            assert read(key) == expected[operation]
+        assert collection.count_documents({"key": key}) == 1
+    finally:
+        mongo_backend.delete(key)
+
+
 def test_ttl_contract(mongo_backend, unique_prefix):
     """R1-P0-4 / R5: ttl() returns a positive int with TTL, None without / missing.
 

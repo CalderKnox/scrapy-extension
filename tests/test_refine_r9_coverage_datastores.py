@@ -474,9 +474,7 @@ def test_mongodb_remaining_storage_ttl_wraps_datetime_arithmetic_failure() -> No
 
     expire_at = datetime(2030, 1, 1, tzinfo=_ExplodingTz())
     with pytest.raises(StorageError) as exc_info:
-        MongoDBBackend._remaining_storage_ttl(
-            {"expireAt": expire_at}, "key", "retrieve"
-        )
+        MongoDBBackend._remaining_storage_ttl(expire_at, "key", "retrieve")
 
     error = exc_info.value
     assert "Corrupt MongoDB storage expiry" in str(error)
@@ -485,15 +483,28 @@ def test_mongodb_remaining_storage_ttl_wraps_datetime_arithmetic_failure() -> No
     assert error.__cause__ is None
 
 
-def test_mongodb_lazy_reap_returns_true_when_observed_expiry_disappears(
-    mocker: Any,
+@pytest.mark.parametrize("operation", ["retrieve", "exists", "ttl"])
+def test_mongodb_reap_uses_only_the_expiry_that_proved_absence(
+    mocker: Any, operation: str
 ) -> None:
-    backend = MongoDBBackend(MongoDBSettings())
-    storage = mocker.MagicMock(name="mongo-storage")
-    mocker.patch.object(backend, "_remaining_storage_ttl", return_value=0.0)
+    backend = _mongo_backend(mocker)
+    storage = backend._storage_collection
+    expired = datetime(2000, 1, 1, tzinfo=UTC)
+    document = {"expireAt": expired, "data": b"stale"}
+    storage.find_one.return_value = document
 
-    assert backend._lazy_reap_expired_storage(storage, {}, "key", "retrieve") is True
-    storage.delete_one.assert_not_called()
+    def get_then_refresh(value, key, *args):
+        observed = _mapping_get(value, key, *args)
+        if key == "expireAt":
+            document["expireAt"] = datetime(9999, 1, 1, tzinfo=UTC)
+        return observed
+
+    mocker.patch.object(mongo_module, "_mapping_get", side_effect=get_then_refresh)
+    assert getattr(backend, operation)("key") is (
+        False if operation == "exists" else None
+    )
+    storage.delete_one.assert_called_once()
+    assert storage.delete_one.call_args.args[0]["expireAt"]["$eq"] is expired
 
 
 # ---------------------------------------------------------------------------

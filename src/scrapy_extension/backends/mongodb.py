@@ -1923,27 +1923,49 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             msg = f"Failed to store key {key!r} in MongoDB: {e}"
             raise StorageError(msg, operation="store", key=key) from e
 
-    @staticmethod
-    def _remaining_storage_ttl(
-        document: dict[str, Any], key: str, operation: str
-    ) -> float | None:
-        """Return seconds until ``document`` expires, or None without a TTL.
-
-        A persisted ``expireAt`` that is not a date is corrupt storage metadata,
-        not the permanent-value sentinel: fail with a typed
-        :class:`StorageError` instead of leaking a datetime ``TypeError``.
-        """
-        raw_expiry = _mapping_get(document, "expireAt", _MISSING)
-        if raw_expiry is _MISSING or raw_expiry is None:
-            return None
-        if raw_expiry is _MALFORMED or type(raw_expiry) is not datetime:
+    def _read_current_storage(
+        self,
+        collection: Collection[dict[str, Any]],
+        key: str,
+        operation: str,
+    ) -> tuple[dict[str, Any] | None, int | None]:
+        """Read one current document and its TTL on the caller's leased collection."""
+        # Even an unrelated field such as _id can contain an undecodable date.
+        projection = {"_id": 0, "expireAt": 1}
+        if operation == "retrieve":
+            projection["data"] = 1
+        try:
+            document = collection.find_one(
+                {"key": _exact_string(key)}, projection, collation=_IDENTIFIER_COLLATION
+            )
+        except (PyMongoError, BSONError) as error:
             raise StorageError(
-                f"Corrupt MongoDB storage expiry for key {key!r}",
-                operation=operation,
-                key=key,
+                "MongoDB storage read failed.", operation=operation, key=key
+            ) from error
+        if document is None:
+            return None, None
+        if not _is_mapping_like(document):
+            raise StorageError(
+                "Corrupt MongoDB storage document.", operation=operation, key=key
             )
 
-        expire_at = raw_expiry
+        # Use the very same expiry for the decision and conditional delete.
+        expiry = _mapping_get(document, "expireAt", _MISSING)
+        if expiry is _MISSING or expiry is None:
+            return document, None
+        if type(expiry) is not datetime:
+            raise StorageError(
+                "Corrupt MongoDB storage expiry.", operation=operation, key=key
+            )
+        remaining = self._remaining_storage_ttl(expiry, key, operation)
+        if remaining <= 0:
+            self._reap_expired_storage(collection, key, expiry)
+            return None, None
+        return document, int(remaining)
+
+    @staticmethod
+    def _remaining_storage_ttl(expire_at: datetime, key: str, operation: str) -> float:
+        """Interpret naive BSON dates as UTC without changing the observed expiry."""
         try:
             # BSON datetimes are UTC, but PyMongo returns them without tzinfo unless
             # the client opts into tz-aware decoding.
@@ -1957,26 +1979,14 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 key=key,
             ) from None
 
-    def _lazy_reap_expired_storage(
-        self,
+    @staticmethod
+    def _reap_expired_storage(
         storage_collection: Collection[dict[str, Any]],
-        document: dict[str, Any],
         key: str,
-        operation: str,
-    ) -> bool:
-        """Conditionally reap an expired snapshot on its pinned collection."""
-        remaining = self._remaining_storage_ttl(document, key, operation)
-        if remaining is None or remaining > 0:
-            return False
-
-        reap_failed = False
+        observed_expiry: datetime,
+    ) -> None:
+        """Never delete a replacement with a different expiry."""
         try:
-            # The read snapshot may be stale: a concurrent store() can replace the
-            # same key before this delete runs. Matching the observed expireAt makes
-            # the cleanup a CAS, so a fresh replacement is not removed.
-            observed_expiry = _mapping_get(document, "expireAt", _MISSING)
-            if observed_expiry is _MISSING or observed_expiry is _MALFORMED:
-                return True
             storage_collection.delete_one(
                 {
                     "key": _exact_string(key),
@@ -1984,20 +1994,16 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 },
                 collation=_IDENTIFIER_COLLATION,
             )
-        except PyMongoError:
-            # The expired snapshot is already logically absent and the caught
-            # ordinary delete failure is best-effort.  Keep diagnostics from changing
-            # that result; direct control exceptions from ``delete_one`` are not
-            # caught by this PyMongoError arm.
-            reap_failed = True
-        if reap_failed:
-            # The cleanup handler has completed, so a custom logger cannot read the
-            # raw PyMongo failure from ``sys.exc_info()``.
-            try:
-                logger.warning("Failed to reap expired MongoDB storage key")
-            except BaseException:
-                pass
-        return True
+        except (PyMongoError, BSONError):
+            pass
+        else:
+            return
+        # The value is already absent. Log outside the handler so diagnostics
+        # cannot access the driver error or change the result of the read.
+        try:
+            logger.warning("Failed to reap expired MongoDB storage key")
+        except BaseException:
+            pass
 
     @storage_operation_error_boundary(
         "retrieve",
@@ -2019,36 +2025,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             StorageError: On PyMongoError (was previously unwrapped).
         """
         _validate_key_name(key, "key")
-        try:
-            with self._lease_generation("retrieve") as generation:
-                storage_collection = generation.storage_collection
-                result = storage_collection.find_one(
-                    {"key": _exact_string(key)}, collation=_IDENTIFIER_COLLATION
+        with self._lease_generation("retrieve") as generation:
+            document, _ = self._read_current_storage(
+                generation.storage_collection, key, "retrieve"
+            )
+            if document is None:
+                return None
+            payload = _coerce_bytes_like(_mapping_get(document, "data"))
+            if payload is None:
+                raise StorageError(
+                    "Corrupt MongoDB storage data.", operation="retrieve", key=key
                 )
-                if result is None:
-                    return None
-                if not _is_mapping_like(result):
-                    raise StorageError(
-                        f"Corrupt MongoDB storage document for key {key!r}",
-                        operation="retrieve",
-                        key=key,
-                    )
-                if self._lazy_reap_expired_storage(
-                    storage_collection, result, key, "retrieve"
-                ):
-                    return None
-                data = _mapping_get(result, "data")
-                payload = _coerce_bytes_like(data)
-                if payload is None:
-                    raise StorageError(
-                        f"Corrupt MongoDB storage document for key {key!r}",
-                        operation="retrieve",
-                        key=key,
-                    )
-                return payload
-        except PyMongoError as e:
-            msg = f"Failed to retrieve key {key!r} from MongoDB: {e}"
-            raise StorageError(msg, operation="retrieve", key=key) from e
+            return payload
 
     @storage_operation_error_boundary(
         "delete",
@@ -2105,30 +2093,11 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             StorageError: On PyMongoError (was previously unwrapped).
         """
         _validate_key_name(key, "key")
-        try:
-            with self._lease_generation("check storage existence") as generation:
-                storage_collection = generation.storage_collection
-                result = storage_collection.find_one(
-                    {"key": _exact_string(key)},
-                    {"_id": 1, "expireAt": 1},
-                    collation=_IDENTIFIER_COLLATION,
-                )
-                if result is None:
-                    return False
-                if not _is_mapping_like(result):
-                    raise StorageError(
-                        f"Corrupt MongoDB storage document for key {key!r}",
-                        operation="exists",
-                        key=key,
-                    )
-                if self._lazy_reap_expired_storage(
-                    storage_collection, result, key, "exists"
-                ):
-                    return False
-                return True
-        except PyMongoError as e:
-            msg = f"Failed to check existence of key {key!r} in MongoDB: {e}"
-            raise StorageError(msg, operation="exists", key=key) from e
+        with self._lease_generation("check storage existence") as generation:
+            document, _ = self._read_current_storage(
+                generation.storage_collection, key, "exists"
+            )
+            return document is not None
 
     @storage_operation_error_boundary(
         "ttl",
@@ -2150,34 +2119,11 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             StorageError: On PyMongoError (was previously unwrapped).
         """
         _validate_key_name(key, "key")
-        try:
-            with self._lease_generation("read storage TTL") as generation:
-                storage_collection = generation.storage_collection
-                result = storage_collection.find_one(
-                    {"key": _exact_string(key)},
-                    {"expireAt": 1},
-                    collation=_IDENTIFIER_COLLATION,
-                )
-                if result is None:
-                    return None
-                if not _is_mapping_like(result):
-                    raise StorageError(
-                        f"Corrupt MongoDB storage document for key {key!r}",
-                        operation="ttl",
-                        key=key,
-                    )
-                remaining = self._remaining_storage_ttl(result, key, "ttl")
-                if remaining is None:
-                    return None
-                if remaining <= 0:
-                    self._lazy_reap_expired_storage(
-                        storage_collection, result, key, "ttl"
-                    )
-                    return None
-                return max(0, int(remaining))
-        except PyMongoError as e:
-            msg = f"Failed to read TTL of key {key!r} in MongoDB: {e}"
-            raise StorageError(msg, operation="ttl", key=key) from e
+        with self._lease_generation("read storage TTL") as generation:
+            _, remaining = self._read_current_storage(
+                generation.storage_collection, key, "ttl"
+            )
+            return remaining
 
     @storage_operation_error_boundary(
         "clear_storage",
