@@ -186,43 +186,49 @@ def test_redis_set_operations_reject_boolean_and_hostile_replies_without_protoco
 
 
 @pytest.mark.parametrize(
-    ("method_name", "driver_method", "expected_message"),
+    ("method_name", "driver_method"),
     [
-        ("add", "sadd", "Redis set add failed."),
-        ("remove", "srem", "Redis set remove failed."),
-        ("contains", "sismember", "Redis set membership check failed."),
+        ("add", "sadd"),
+        ("remove", "srem"),
+        ("contains", "sismember"),
     ],
 )
 @pytest.mark.parametrize(
     "item",
     [
-        pytest.param("\ud800", id="lone-surrogate"),
-        pytest.param("huge-int", id="huge-int"),
+        pytest.param("text", id="text"),
+        pytest.param(bytearray(b"payload"), id="bytearray"),
+        pytest.param(memoryview(b"payload"), id="memoryview"),
+        pytest.param(1, id="integer"),
+        pytest.param(None, id="none"),
     ],
 )
-def test_redis_set_operations_classify_client_encoding_failures(
+def test_redis_set_operations_reject_nonbinary_items_before_io(
     mocker: Any,
     method_name: str,
     driver_method: str,
-    expected_message: str,
     item: object,
 ) -> None:
-    resolved_item: object = 10**5000 if item == "huge-int" else item
     backend, client = _connected_backend(mocker)
-    encoder = Encoder("utf-8", "strict", False)
 
-    def encode_item(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        return encoder.encode(resolved_item)
+    with pytest.raises(TypeError, match=r"^item must be bytes$"):
+        getattr(backend, method_name)("seen", item)  # type: ignore[arg-type]
 
-    getattr(client, driver_method).side_effect = encode_item
+    getattr(client, driver_method).assert_not_called()
 
-    with pytest.raises(BackendConnectionError) as exc_info:
-        getattr(backend, method_name)("seen", resolved_item)
 
-    error = exc_info.value
-    _assert_redacted_error(error, message=expected_message)
-    assert error.backend_type == "redis"
+@pytest.mark.parametrize(
+    "item", ["text", bytearray(b"payload"), memoryview(b"payload"), 1, None]
+)
+def test_redis_push_rejects_nonbinary_items_before_io(
+    mocker: Any, item: object
+) -> None:
+    backend, client = _connected_backend(mocker)
+
+    with pytest.raises(TypeError, match=r"^item must be bytes$"):
+        backend.push("jobs", item)  # type: ignore[arg-type]
+
+    client.register_script.assert_not_called()
 
 
 def test_redis_set_operations_accept_only_exact_valid_replies(mocker: Any) -> None:

@@ -261,8 +261,8 @@ def _validate_queue_push_arguments(
 ) -> None:
     """Validate queue push inputs before the queue error boundary and I/O."""
     _validate_key_name(queue_name, "queue_name")
-    del item
     _validate_priority(priority)
+    _validate_binary_payload(item, "item")
 
 
 def _validate_pop_arguments(
@@ -285,6 +285,18 @@ def _validate_set_name_argument(
 ) -> None:
     """Validate one public Redis set name before I/O can begin."""
     _validate_key_name(set_name, "set_name")
+
+
+def _validate_set_item_arguments(
+    _backend: object,
+    set_name: str,
+    item: bytes,
+    *_args: Any,
+    **_kwargs: Any,
+) -> None:
+    """Validate a Redis set member before it can be encoded or queried."""
+    _validate_key_name(set_name, "set_name")
+    _validate_binary_payload(item, "item")
 
 
 def _validate_store_arguments(
@@ -1261,6 +1273,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             QueueError: If the push operation fails.
+            TypeError: If item is not bytes.
             ValueError: If queue_name contains invalid characters.
         """
         _validate_key_name(queue_name, "queue_name")
@@ -1540,7 +1553,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         "Redis set add failed.",
         "redis",
         safe_messages=_REDIS_SAFE_DIRECT_OPERATION_CONNECTION_MESSAGES,
-        validator=_validate_set_name_argument,
+        validator=_validate_set_item_arguments,
     )
     def add(self, set_name: str, item: bytes) -> bool:
         """Add item to set.
@@ -1553,6 +1566,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if added, False if already existed.
 
         Raises:
+            TypeError: If item is not bytes.
             ValueError: If set_name contains invalid characters.
         """
         _validate_key_name(set_name, "set_name")
@@ -1575,7 +1589,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         "Redis set remove failed.",
         "redis",
         safe_messages=_REDIS_SAFE_DIRECT_OPERATION_CONNECTION_MESSAGES,
-        validator=_validate_set_name_argument,
+        validator=_validate_set_item_arguments,
     )
     def remove(self, set_name: str, item: bytes) -> bool:
         """Remove item from set.
@@ -1588,6 +1602,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if removed, False if didn't exist.
 
         Raises:
+            TypeError: If item is not bytes.
             ValueError: If set_name contains invalid characters.
             BackendConnectionError: If Redis cannot remove the item.
         """
@@ -1612,7 +1627,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         "Redis set membership check failed.",
         "redis",
         safe_messages=_REDIS_SAFE_DIRECT_OPERATION_CONNECTION_MESSAGES,
-        validator=_validate_set_name_argument,
+        validator=_validate_set_item_arguments,
     )
     def contains(self, set_name: str, item: bytes) -> bool:
         """Check if item is in set.
@@ -1625,6 +1640,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if item exists in the set.
 
         Raises:
+            TypeError: If item is not bytes.
             ValueError: If set_name contains invalid characters.
             BackendConnectionError: If Redis cannot check membership.
         """
@@ -1732,6 +1748,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ttl: Optional time-to-live in seconds.
 
         Raises:
+            TypeError: If data is not bytes.
             ValueError: If key contains invalid characters.
             StorageError: If the Redis write fails (R-store). Was previously
                 silently swallowed (warn + normal return), masking data loss in
