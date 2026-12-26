@@ -56,6 +56,8 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     StorageBackend,
+    _freeze_storage_buffer,
+    _validate_storage_buffer,
     _validate_ttl,
 )
 from scrapy_extension.exceptions import (
@@ -185,12 +187,12 @@ def _validate_storage_key_argument(
 def _validate_store_arguments(
     _backend: object,
     key: str,
-    data: bytes,
+    data: object,
     ttl: int | None = None,
 ) -> None:
     """Validate a direct Memcached storage write before its terminal boundary."""
-    del data
     _validate_memcached_key(key, "key")
+    _validate_storage_buffer(data)
     _validate_ttl(ttl)
 
 
@@ -658,30 +660,23 @@ class MemcachedBackend(Backend, StorageBackend):
         "memcached",
         validator=_validate_store_arguments,
     )
-    def store(self, key: str, data: bytes, ttl: int | None = None) -> None:
+    def store(
+        self, key: str, data: bytes | bytearray | memoryview, ttl: int | None = None
+    ) -> None:
         """Store ``data`` under ``key`` with optional TTL.
 
         Args:
             key: Storage key.
-            data: Data to store (bytes).
+            data: Binary payload. Mutable buffers are copied before the write.
             ttl: Optional time-to-live in seconds.
 
         Raises:
-            ValueError: If key contains invalid characters.
-            StorageError: If the underlying client raises (was previously
-                silently swallowed to ``return None``, masking data loss).
+            TypeError: If data is not bytes, bytearray, or memoryview.
+            ValueError: If the key or TTL is invalid.
+            StorageError: If the server does not confirm the write.
         """
-        _validate_memcached_key(key, "key")
-        _validate_ttl(ttl)
-        # pymemcache's raw client stringifies any value that is not an exact
-        # ``bytes`` instance (``str(bytearray(...))`` / ``<memory at ...>``),
-        # silently corrupting binary payloads. Normalize byte-like values to
-        # immutable ``bytes`` before they reach the driver.
-        data_type = type(data)
-        if data_type is not bytes and issubclass(
-            data_type, (bytes, bytearray, memoryview)
-        ):
-            data = bytes(data)
+        # The raw client can stringify non-bytes values instead of storing the buffer.
+        data = _freeze_storage_buffer(data)
         expire = 0
         if ttl is not None:
             if ttl > _MEMCACHED_MAX_RELATIVE_TTL_SECONDS:

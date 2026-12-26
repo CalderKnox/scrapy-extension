@@ -75,6 +75,19 @@ def _safe_diagnostic_value(value: object) -> str:
     return repr(value)
 
 
+def _validate_storage_buffer(data: object) -> None:
+    """Check the wider input contract supported by Memcached and DynamoDB."""
+    if not issubclass(type(data), (bytes, bytearray, memoryview)):
+        raise TypeError("data must be bytes, bytearray, or memoryview")
+
+
+def _freeze_storage_buffer(data: bytes | bytearray | memoryview) -> bytes:
+    """Snapshot a validated buffer without calling a subclass's ``__bytes__``."""
+    if type(data) is bytes:
+        return data
+    return memoryview(data).tobytes()
+
+
 def _validate_ttl(ttl: int | None) -> None:
     """Validate the shared StorageBackend TTL input contract.
 

@@ -74,6 +74,26 @@ def _memcached_backend(
     return backend
 
 
+@pytest.mark.parametrize("data", ["text", 42, True, None, [], {}])
+def test_memcached_rejects_nonbinary_data_before_set(mocker: Any, data: Any) -> None:
+    client = mocker.MagicMock()
+    client.stats.return_value = {}
+    client.set.return_value = True
+    backend = _memcached_backend(mocker, client)
+
+    with pytest.raises(
+        TypeError, match="^data must be bytes, bytearray, or memoryview$"
+    ):
+        backend.store("key", data=data, ttl=60)
+
+    client.set.assert_not_called()
+
+
+class _MisleadingBytes(bytes):
+    def __bytes__(self) -> bytes:
+        return b"not the stored buffer"
+
+
 @given(st.binary(max_size=64))
 @settings(max_examples=25, deadline=None, derandomize=True)
 def test_memcached_store_preserves_byte_like_binary_payloads(
@@ -88,10 +108,11 @@ def test_memcached_store_preserves_byte_like_binary_payloads(
         backend.connect()
         for key, value in (
             ("bytes", payload),
+            ("subclass", _MisleadingBytes(payload)),
             ("bytearray", bytearray(payload)),
             ("memoryview", memoryview(payload)),
         ):
-            backend.store(key, value)  # type: ignore[arg-type]
+            backend.store(key, value)
             assert type(fake.values[key]) is bytes
             assert fake.values[key] == payload
             assert backend.retrieve(key) == payload
@@ -474,10 +495,23 @@ def test_dynamodb_expiry_rejects_numeric_subclasses_without_dispatch(
     assert client.delete_calls == []
 
 
+@pytest.mark.parametrize("data", ["text", 42, True, None, [], {}])
+def test_dynamodb_rejects_nonbinary_data_before_put(mocker: Any, data: Any) -> None:
+    backend, client = _connected_dynamodb(mocker)
+
+    with pytest.raises(
+        TypeError, match="^data must be bytes, bytearray, or memoryview$"
+    ):
+        backend.store("key", data)
+
+    assert not client.put_calls
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         pytest.param(b"payload", id="bytes"),
+        pytest.param(_MisleadingBytes(b"payload"), id="bytes-subclass"),
         pytest.param(bytearray(b"payload"), id="bytearray"),
         pytest.param(memoryview(b"payload"), id="memoryview"),
     ],
@@ -487,7 +521,7 @@ def test_dynamodb_store_normalizes_byte_like_payloads(
 ) -> None:
     backend, client = _connected_dynamodb(mocker)
 
-    backend.store("key", payload)  # type: ignore[arg-type]
+    backend.store("key", payload)
 
     stored = client.put_calls[0]["Item"]["value"]
     assert type(stored) is bytes

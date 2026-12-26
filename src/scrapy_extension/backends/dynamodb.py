@@ -61,6 +61,8 @@ from scrapy_extension.backends.base import (
     Backend,
     BackendType,
     StorageBackend,
+    _freeze_storage_buffer,
+    _validate_storage_buffer,
     _validate_ttl,
 )
 from scrapy_extension.exceptions import (
@@ -314,12 +316,12 @@ def _validate_dynamodb_storage_key_argument(
 def _validate_dynamodb_store_arguments(
     _backend: object,
     key: str,
-    data: bytes,
+    data: object,
     ttl: int | None = None,
 ) -> None:
     """Validate direct DynamoDB store inputs before implementation frames."""
-    del data
     _validate_partition_key(key)
+    _validate_storage_buffer(data)
     _validate_ttl(ttl)
 
 
@@ -1194,29 +1196,23 @@ class DynamoDBBackend(Backend, StorageBackend):
         safe_message_predicate=_is_safe_dynamodb_storage_message,
         validator=_validate_dynamodb_store_arguments,
     )
-    def store(self, key: str, data: bytes, ttl: int | None = None) -> None:
+    def store(
+        self, key: str, data: bytes | bytearray | memoryview, ttl: int | None = None
+    ) -> None:
         """Store ``data`` under ``key`` with optional TTL.
 
         Args:
             key: Storage key.
-            data: Data to store (bytes).
+            data: Binary payload. Mutable buffers are copied before the write.
             ttl: Optional time-to-live in seconds (stored as expire_at epoch).
 
         Raises:
-            ValueError: If key contains invalid characters.
-            StorageError: On DynamoDB operational failures (throttling /
-                throughput / limit / etc.). Was previously silently swallowed,
-                masking data loss in the item pipeline.
+            TypeError: If data is not bytes, bytearray, or memoryview.
+            ValueError: If the key or TTL is invalid or the item exceeds 400 KiB.
+            StorageError: On DynamoDB operational failures.
         """
-        _validate_partition_key(key)
-        _validate_ttl(ttl)
-        # Normalize byte-like payloads (e.g. memoryview) before they reach the
-        # SDK serializer, which only accepts bytes/bytearray for binary values.
-        data_type = type(data)
-        if data_type is not bytes and issubclass(
-            data_type, (bytes, bytearray, memoryview)
-        ):
-            data = memoryview(data).tobytes()
+        # Measure and write the same immutable binary value.
+        data = _freeze_storage_buffer(data)
         item: dict[str, Any] = {
             "pk": key,
             "value": data,
