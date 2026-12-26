@@ -1,10 +1,25 @@
-"""Safe inspection primitives for untrusted SDK reply objects."""
+"""Safe inspection primitives for untrusted payloads and SDK replies."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
-__all__ = ["is_mapping_like", "mapping_get", "safe_issubclass"]
+__all__ = ["is_mapping_like", "mapping_get", "raw_bytes", "safe_issubclass"]
+
+
+def raw_bytes(value: object) -> bytes:
+    """Copy bytes/bytearray contents without calling subclass conversion hooks."""
+    value_type = type(value)
+    if value_type is bytes:
+        return cast(bytes, value)
+    if value_type is bytearray:
+        return bytes(cast(bytearray, value))
+    if issubclass(value_type, bytes):
+        return bytes.__bytes__(cast(bytes, value))
+    if issubclass(value_type, bytearray):
+        # memoryview(value) can call a subclass's __buffer__ on Python 3.12+.
+        return bytes(bytearray.copy(cast(bytearray, value)))
+    raise TypeError("Unsupported bytes value")
 
 
 def safe_issubclass(

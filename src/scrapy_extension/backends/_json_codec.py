@@ -32,6 +32,8 @@ from typing import Any, NoReturn, Protocol, cast
 
 from pydantic import SecretBytes, SecretStr
 
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
+
 #: Legacy bytes marker retained for reading payloads written before the escaped
 #: codec. New writes use ``_CODEC_TAG`` and escape marker-shaped user dicts.
 _BYTES_TAG = "__b64__"
@@ -137,24 +139,6 @@ def _enum_instance_value(value: object, obj_type: type) -> object:
     if instance_dict is None:
         return _MISSING
     return dict.get(instance_dict, "_value_", _MISSING)
-
-
-def _raw_bytes(value: object) -> bytes:
-    """Copy bytes/bytearray content without invoking subclass protocol hooks."""
-    value_type = type(value)
-    if value_type is bytes:
-        return cast(bytes, value)
-    if value_type is bytearray:
-        return bytes(cast(bytearray, value))
-    if issubclass(value_type, bytes):
-        return bytes.__bytes__(cast(bytes, value))
-    if issubclass(value_type, bytearray):
-        # Base slicing returns an exact bytearray, bypassing hostile
-        # ``__getitem__``/``__bytes__``/``__iter__`` overrides.
-        segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
-        if type(segment) is bytearray:
-            return bytes(segment)
-    raise TypeError("Unsupported bytes value")
 
 
 def _datetime_text(value: object) -> str | None:

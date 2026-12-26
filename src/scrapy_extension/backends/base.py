@@ -32,6 +32,7 @@ from scrapy_extension.backends._json_codec import (
     JSONSerializer,
     Serializer,
 )
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
 from scrapy_extension.backends._untrusted import safe_issubclass as _safe_issubclass
 from scrapy_extension.core.types import BackendType
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -99,10 +100,10 @@ def _validate_storage_buffer(data: object) -> None:
 
 
 def _freeze_storage_buffer(data: bytes | bytearray | memoryview) -> bytes:
-    """Snapshot a validated buffer without calling a subclass's ``__bytes__``."""
-    if type(data) is bytes:
-        return data
-    return memoryview(data).tobytes()
+    """Preserve an explicit view's selection, otherwise read the underlying bytes."""
+    if type(data) is memoryview:
+        return data.tobytes()
+    return _raw_bytes(data)
 
 
 def _validate_ttl(ttl: int | None) -> None:

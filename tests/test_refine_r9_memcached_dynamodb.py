@@ -93,6 +93,17 @@ class _MisleadingBytes(bytes):
     def __bytes__(self) -> bytes:
         return b"not the stored buffer"
 
+    def __buffer__(self, flags: int) -> memoryview:
+        raise AssertionError("must not request a subclass buffer")
+
+
+class _MisleadingBytearray(bytearray):
+    def __bytes__(self) -> bytes:
+        return b"not the stored buffer"
+
+    def __buffer__(self, flags: int) -> memoryview:
+        raise AssertionError("must not request a subclass buffer")
+
 
 @given(st.binary(max_size=64))
 @settings(max_examples=25, deadline=None, derandomize=True)
@@ -110,6 +121,7 @@ def test_memcached_store_preserves_byte_like_binary_payloads(
             ("bytes", payload),
             ("subclass", _MisleadingBytes(payload)),
             ("bytearray", bytearray(payload)),
+            ("mutable-subclass", _MisleadingBytearray(payload)),
             ("memoryview", memoryview(payload)),
         ):
             backend.store(key, value)
@@ -513,7 +525,9 @@ def test_dynamodb_rejects_nonbinary_data_before_put(mocker: Any, data: Any) -> N
         pytest.param(b"payload", id="bytes"),
         pytest.param(_MisleadingBytes(b"payload"), id="bytes-subclass"),
         pytest.param(bytearray(b"payload"), id="bytearray"),
+        pytest.param(_MisleadingBytearray(b"payload"), id="bytearray-subclass"),
         pytest.param(memoryview(b"payload"), id="memoryview"),
+        pytest.param(memoryview(b"p.a.y.l.o.a.d")[::2], id="strided-view"),
     ],
 )
 def test_dynamodb_store_normalizes_byte_like_payloads(
