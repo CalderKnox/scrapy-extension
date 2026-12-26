@@ -1208,7 +1208,15 @@ def test_mongodb_backend_clear_queue(mocker):
     backend._queue_collection = mock_collection
 
     backend.clear_queue("test_queue")
-    mock_collection.delete_many.assert_called_once_with({"queue_name": "test_queue"})
+    mock_collection.delete_many.assert_called_once_with(
+        {
+            "queue_name": {
+                "$eq": "test_queue",
+                "$type": "string",
+                "$not": {"$type": "array"},
+            }
+        }
+    )
 
 
 def test_mongodb_backend_clear_queue_wraps_pymongo_error(mocker):

@@ -248,6 +248,39 @@ def test_poison_records_are_durable_and_excluded_from_active_length(
     assert collection.count_documents({"queue_name": queue}) == 0
 
 
+@pytest.mark.parametrize("field", ["queue_name", "item", "priority", "created_at"])
+def test_array_elements_cannot_qualify_a_document_for_delivery(
+    mongo_backend, unique_prefix, field
+):
+    """Query predicates can match an element even when the field is an array."""
+    queue = f"{unique_prefix}:array"
+    collection = mongo_backend._queue_collection
+    document = {
+        "queue_name": queue,
+        "item": b"not-deliverable",
+        "priority": -100,
+        "created_at": datetime.now(tz=UTC),
+    }
+    document[field] = [document[field]]
+    identity = collection.insert_one(document).inserted_id
+    try:
+        mongo_backend.push(queue, b"")
+        assert mongo_backend.queue_len(queue) == 1
+        assert mongo_backend.pop_with_ack(queue) == (b"", None)
+        assert mongo_backend.queue_len(queue) == 0
+        assert mongo_backend.pop(queue) is None
+        assert collection.count_documents({"_id": identity}) == 1
+
+        # A clear owns malformed payloads, but not ambiguous array names.
+        mongo_backend.clear_queue(queue)
+        assert collection.count_documents({"_id": identity}) == int(
+            field == "queue_name"
+        )
+    finally:
+        collection.delete_one({"_id": identity})
+        mongo_backend.clear_queue(queue)
+
+
 def test_active_filter_accepts_all_finite_bson_numeric_types(
     mongo_backend, unique_prefix
 ):

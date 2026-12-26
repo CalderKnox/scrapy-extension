@@ -82,7 +82,7 @@ class _AtomicQueueCollection:
             )
 
     def delete_many(self, query: dict[str, Any]) -> None:
-        assert query == {"queue_name": _QUEUE}
+        assert query == {"queue_name": _active_queue_filter(_QUEUE)["queue_name"]}
         with self._lock:
             self.clear_calls += 1
             self.documents = [
@@ -350,11 +350,16 @@ def test_pop_query_is_strict_and_accepts_bson_binary_result(mocker: Any) -> None
     assert backend.pop(_QUEUE) == b"payload"
 
     query = collection.find_one_and_delete.call_args.args[0]
-    assert query["queue_name"] == {"$eq": _QUEUE}
-    assert query["item"] == {"$type": "binData"}
-    assert query["priority"]["$type"] == "number"
-    assert set(query["priority"]) == {"$type", "$gte", "$lte"}
-    assert query["created_at"] == {"$type": "date"}
+    assert query["queue_name"]["$eq"] == _QUEUE
+    assert query["priority"].keys() >= {"$gte", "$lte"}
+    for field, bson_type in (
+        ("queue_name", "string"),
+        ("item", "binData"),
+        ("priority", "number"),
+        ("created_at", "date"),
+    ):
+        assert query[field]["$type"] == bson_type
+        assert query[field]["$not"] == {"$type": "array"}
     collection.find_one_and_delete.assert_called_once()
 
 

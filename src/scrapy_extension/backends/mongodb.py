@@ -255,24 +255,27 @@ def _validate_queue_push_arguments(
             raise ValueError("priority must be a finite non-boolean number")
 
 
-def _active_queue_filter(queue_name: str) -> dict[str, Any]:
-    """Select only deliverable records; malformed records stay quarantined in place.
+def _scalar_type(bson_type: str) -> dict[str, Any]:
+    """Query $type also matches array elements; require the field itself."""
+    return {"$type": bson_type, "$not": {"$type": "array"}}
 
-    The backend intentionally uses no destructive cleanup pass. Documents that do
-    not match this schema remain durable in the queue collection for inspection,
-    while valid records behind them remain eligible for the atomic pop. This same
-    active-record policy is used by :meth:`MongoDBBackend.queue_len`; clear_queue
-    deliberately remains broader so it removes active and quarantined documents.
-    """
+
+def _queue_owner_filter(queue_name: str) -> dict[str, Any]:
+    """An array containing a queue name is not owned by that queue."""
+    return {"queue_name": {"$eq": queue_name, **_scalar_type("string")}}
+
+
+def _active_queue_filter(queue_name: str) -> dict[str, Any]:
+    """Pop and length share eligibility; clear checks only queue ownership."""
     return {
-        "queue_name": {"$eq": queue_name},
-        "item": {"$type": "binData"},
+        **_queue_owner_filter(queue_name),
+        "item": _scalar_type("binData"),
         "priority": {
-            "$type": "number",
+            **_scalar_type("number"),
             "$gte": _MONGODB_MIN_FINITE_PRIORITY,
             "$lte": _MONGODB_MAX_FINITE_PRIORITY,
         },
-        "created_at": {"$type": "date"},
+        "created_at": _scalar_type("date"),
     }
 
 
@@ -1630,7 +1633,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(queue_name, "queue_name")
         try:
             with self._lease_generation("clear queue") as generation:
-                generation.queue_collection.delete_many({"queue_name": queue_name})
+                generation.queue_collection.delete_many(_queue_owner_filter(queue_name))
         except PyMongoError as e:
             msg = f"Failed to clear queue {queue_name}: {e}"
             raise QueueError(msg, queue_name=queue_name, operation="clear_queue") from e
