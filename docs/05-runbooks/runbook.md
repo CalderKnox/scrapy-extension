@@ -923,8 +923,13 @@ capability-domain marker. See the [migration guide](../06-guides/user-guides/mig
 
 ## Safe clearing
 
-- Redis clear operations scan only `<namespace>:storage:*`; they never issue
-  `FLUSHDB` or `FLUSHALL`.
+**Stop writers, confirm the target and back up anything you need to keep.**
+Check what the backend can delete before calling a clear method. If the call
+fails, verify what remains before trying again.
+
+- [Redis](#clear-redis-data) scans only for storage clears. Queue and set
+  clears target named keys directly. The backend never issues `FLUSHDB` or
+  `FLUSHALL`.
 - MongoDB prefix clears match a literal, case-sensitive prefix on scalar
   keys only. `clear_storage(None)` also deletes malformed records, including
   array keys. It preserves the capability-domain marker.
@@ -951,6 +956,33 @@ capability-domain marker. See the [migration guide](../06-guides/user-guides/mig
   no-replay client view. A timed-out, malformed, or partially failed response
   raises the corresponding `*OutcomeIndeterminateError`; reconcile counts or
   documents before retrying, because a clear may have committed partially.
+
+### Clear Redis data
+
+**Check the namespace on the active connection.** Editing settings does not
+retarget a connected client. Confirm the [physical keys](../06-guides/user-guides/migration-guide.md#redis-physical-key-layout)
+before choosing a method.
+
+| Method | What Redis can delete | Error on an invalid `DEL` reply |
+|---|---|---|
+| `clear_queue(name)` | The queue's sorted set, payload hash and FIFO counter in one `DEL` | `QueueError` |
+| `clear_set(name)` | The named set only | `BackendConnectionError` |
+| `clear_storage(prefix)` | Matching keys under `<namespace>:storage:`, one at a time | `StorageError` |
+
+For storage, prefer a narrow literal prefix such as `items:`. `items` also
+matches `items-old`; `None` selects the whole storage domain. Keep writers
+paused through verification because `SCAN` is not a snapshot.
+
+- **Unexpected scan result:** the backend stops before deleting that key.
+  Check the namespace, prefix and logical names with read-only Redis tooling.
+  Confirm ownership before moving or repairing an unexpected key.
+- **Missing or invalid reply:** the last deletion may have succeeded. Check
+  the target keys, including all three for a queue. A zero count is valid:
+  the requested keys may already be absent or have expired.
+
+Earlier deletions stand. Resolve the cause and verify the remaining keys
+before repeating the same scoped operation. Do not widen the prefix to
+work around a failure.
 
 ### Clear a RabbitMQ queue
 

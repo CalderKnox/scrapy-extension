@@ -272,10 +272,10 @@ custom `__bytes__` and `__buffer__` methods. See
 if your application relied on those conversions.
 
 Storage failures raise `StorageError` — never a silent sentinel; see the error
-hierarchy in [Package Surface](package-surface.md). Queue, set, and storage
-mutations that may have committed before a transport or response failure raise
-the corresponding `*OutcomeIndeterminateError`; callers must reconcile by
-stable domain identity rather than blindly retrying.
+hierarchy in [Package Surface](package-surface.md). **An error does not imply
+rollback.** Elasticsearch uses `*OutcomeIndeterminateError` subclasses for
+ambiguous mutations. Other backends can report partial changes through their
+ordinary operation errors. Check the affected records before retrying.
 
 **MongoDB keys are case-sensitive scalar strings.** `store()` requires bytes
 (including `b""`) and rejects nonbinary values with `TypeError` before writing.
@@ -293,10 +293,17 @@ disabled by default. Setting `SCRAPY_MEMCACHED_ALLOW_FLUSH_ALL=True` enables
 that call and flushes **every key on the server**, including other applications'
 keys.
 
-Redis, MongoDB, Elasticsearch, and DynamoDB support prefix clearing. Redis
-limits the operation to its configured storage namespace. Neither Redis nor
-DynamoDB scans provide a snapshot across pages; stop writers first if the
-operation must leave the prefix empty.
+Redis, MongoDB, Elasticsearch and DynamoDB support prefix clearing. **Stop
+writers first if the prefix must be empty afterward.** Neither Redis nor
+DynamoDB scans provide a snapshot across pages.
+
+Redis checks each scanned key against the connected namespace, storage domain,
+literal prefix and logical key grammar before deleting it. `None` selects the
+whole storage domain; `""` raises `ValueError`. An unexpected key or an invalid
+`DEL` count stops the scan with `StorageError(operation="clear_storage", key=None)`.
+The unexpected key is left intact, but a deletion with an invalid reply may
+have taken effect. [Check what remains](../05-runbooks/runbook.md#clear-redis-data)
+before retrying.
 
 ### TTL contract
 

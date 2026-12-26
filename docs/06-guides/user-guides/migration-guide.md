@@ -490,8 +490,12 @@ stopped. Do not approximate queue migration by copying only the ZSET: its
 members reference payloads in the sidecar HASH, and the counter preserves FIFO
 ordering among equal priorities.
 
-`clear_storage()` scans only the configured namespace's storage domain. Do not
-use `FLUSHDB` to clean up migration leftovers on a shared database.
+**Already using namespaced keys?** The stricter clear checks require no
+rewrite. Reserve `<namespace>:storage:` for this application. A valid key in
+that domain is eligible for deletion even if another tool wrote it. An invalid
+logical name, such as one ending in a newline, stops `clear_storage()` before
+it deletes that key. Inspect migration leftovers separately; do not use
+`FLUSHDB` on a shared database.
 
 Direct Redis queue, set, and storage callers must supply `bytes` for payload and
 member arguments. Redis clients can accept text, integers, bytearray, and other
@@ -527,11 +531,10 @@ change the namespaced key layout or payload format.
   checks. The pop script uses it to check for remaining work at the limit.
 
 **Allow admitted commands to drain.** A multi-step `clear_storage()` stays
-on one client, so shutdown can wait for its SCAN/DELETE sequence or another
-active command. Size socket timeouts and maintenance windows accordingly.
-SCAN is not a transactional snapshot. Quiesce writers before a clear; if it
-fails after some deletes, repair connectivity and rerun it with writers
-still stopped.
+on one client and namespace, so shutdown can wait for its `SCAN` and `DEL`
+commands. Size socket timeouts and maintenance windows accordingly. If a
+clear fails, keep writers paused and [verify the remaining keys](../../05-runbooks/runbook.md#clear-redis-data)
+before retrying. Reconnecting cannot undo deletions or fix a malformed key.
 
 A new operation started after teardown completes retains lazy connection
 compatibility. An operation that overlapped teardown is fenced and cannot

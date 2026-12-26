@@ -38,6 +38,10 @@ successfully can still miss the existing backlog if its queue names changed.
 - **[MongoDB queues](../docs/05-runbooks/runbook.md#diagnose-mongodb-pops):**
   match producer and consumer names exactly, including case. An empty pop
   can leave malformed records in place. Inspect them before clearing.
+- **[Redis maintenance](../docs/05-runbooks/runbook.md#clear-redis-data):**
+  pause writers and verify the namespace and prefix before clearing storage.
+  If a clear fails, check what remains before retrying. Earlier deletions
+  are not rolled back.
 - **[Redis queue recovery](../docs/05-runbooks/runbook.md#diagnose-redis-pops):**
   a stale entry no longer hides the next available payload. A cleanup-limit
   error means members remain. A lost reply means a delivery may already have
@@ -1131,6 +1135,11 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Redis checks each storage key before deleting it.** `clear_storage()`
+  now stops if a scanned key has an invalid logical name or falls outside
+  the connected namespace, storage domain or requested prefix. It leaves
+  that key untouched. Queue, set and storage clears reject malformed `DEL`
+  replies instead of reporting success. Zero remains valid for missing keys.
 - **Direct backend calls use the underlying bytes.** Redis, Kafka, Pulsar,
   RabbitMQ and MongoDB now normalize ordinary `bytes` subclasses before
   publishing. A custom length could break Redis command framing, and a custom
