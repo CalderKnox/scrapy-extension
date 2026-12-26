@@ -37,6 +37,9 @@ from scrapy_extension.backends._untrusted import (
     mapping_get as _mapping_get_impl,
 )
 from scrapy_extension.backends._untrusted import (
+    raw_bytes as _raw_bytes,
+)
+from scrapy_extension.backends._untrusted import (
     safe_issubclass as _safe_issubclass,
 )
 from scrapy_extension.core.types import normalize_pop_timeout
@@ -61,6 +64,7 @@ except ImportError as e:
     ) from e
 
 try:
+    from bson.binary import Binary
     from bson.decimal128 import Decimal128
     from bson.errors import BSONError
 except ImportError as e:
@@ -166,6 +170,13 @@ _MALFORMED = object()
 def _mapping_get(value: object, key: str, default: object = _MALFORMED) -> Any:
     """Read one untrusted mapping key, returning ``_MALFORMED`` on bad input."""
     return _mapping_get_impl(value, key, default, malformed=_MALFORMED)
+
+
+def _bson_payload(value: bytes) -> bytes:
+    """Keep explicit BSON subtypes, not encoder hooks on ordinary bytes subclasses."""
+    if type(value) is bytes or _safe_issubclass(type(value), Binary):
+        return value
+    return _raw_bytes(value)
 
 
 def _coerce_bytes_like(value: object) -> bytes | None:
@@ -1556,7 +1567,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(queue_name, "queue_name")
         doc = {
             "queue_name": queue_name,
-            "item": item,
+            "item": _bson_payload(item),
             "priority": -priority,  # Ascending sort returns higher priorities first.
             "created_at": datetime.now(tz=UTC),
         }
@@ -1908,7 +1919,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_ttl(ttl)
         doc: dict[str, Any] = {
             "key": key,
-            "data": data,
+            "data": _bson_payload(data),
         }
 
         try:

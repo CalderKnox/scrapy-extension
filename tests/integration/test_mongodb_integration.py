@@ -113,6 +113,53 @@ def test_push_pop_round_trip_atomic(mongo_backend, unique_prefix):
         mongo_backend.clear_queue(queue)
 
 
+def test_byte_subclass_is_data_not_bson_metadata(mongo_backend, unique_prefix):
+    """The BSON codec must not consult a byte subclass's type marker."""
+    from tests._binary_payload import HookedBytes
+
+    probes = []
+
+    class Payload(HookedBytes):
+        @property
+        def _type_marker(self):
+            probes.append("marker")
+            raise AssertionError("BSON inspected a byte subclass")
+
+    value = b"\x00raw\xff"
+    key = f"{unique_prefix}:binary"
+    try:
+        mongo_backend.push(key, Payload(value))
+        mongo_backend.store(key, Payload(value))
+        assert mongo_backend.pop(key) == value
+        assert mongo_backend.retrieve(key) == value
+        assert probes == []
+    finally:
+        mongo_backend.clear_queue(key)
+        mongo_backend.delete(key)
+
+
+def test_bson_subtype_survives_writes_but_reads_return_bytes(
+    mongo_backend, unique_prefix
+):
+    from bson.binary import Binary
+
+    key = f"{unique_prefix}:subtype"
+    value = b"\x00raw\xff"
+    payload = Binary(value, subtype=128)
+    try:
+        mongo_backend.push(key, payload)
+        mongo_backend.store(key, payload)
+        queued = mongo_backend._queue_collection.find_one({"queue_name": key})
+        stored = mongo_backend._storage_collection.find_one({"key": key})
+        assert queued["item"].subtype == 128
+        assert stored["data"].subtype == 128
+        assert mongo_backend.pop(key) == value
+        assert mongo_backend.retrieve(key) == value
+    finally:
+        mongo_backend.clear_queue(key)
+        mongo_backend.delete(key)
+
+
 def test_concurrent_live_pop_has_one_winner_and_conserves_the_item(
     mongo_backend, unique_prefix
 ):

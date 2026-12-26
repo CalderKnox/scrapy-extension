@@ -712,6 +712,32 @@ def test_redis_uses_the_same_binary_value_across_commands(mocker: Any) -> None:
         _disconnect_quietly(backend)
 
 
+def test_mongo_only_preserves_real_bson_binary_values(mocker: Any) -> None:
+    from bson.binary import Binary
+
+    class PretendBinary(HookedBytes):
+        @property
+        def __class__(self):
+            return Binary
+
+    connected = _connect_with_mocks(mocker, "mongodb")
+    backend = connected.backend
+    payload = PretendBinary(b"\x00document\xff")
+    try:
+        backend.push("jobs", item=payload)
+        backend.store("key", data=payload)
+        queue = connected.handles["queue_collection"]
+        storage = connected.handles["storage_collection"]
+        for sent in (
+            queue.insert_one.call_args.args[0]["item"],
+            storage.replace_one.call_args.args[1]["data"],
+        ):
+            assert type(sent) is bytes
+            assert sent == b"\x00document\xff"
+    finally:
+        _disconnect_quietly(backend)
+
+
 @pytest.mark.parametrize("backend_name", sorted(_DEFERRED_ACK_BACKENDS))
 def test_broker_receives_underlying_bytes(mocker: Any, backend_name: str) -> None:
     connected = _connect_with_mocks(mocker, backend_name)
