@@ -145,7 +145,9 @@ def _build_settings(prefix: str) -> Settings:
     # Python-mode dumps keep SecretStr values intact: JSON mode redacts secret
     # fields (e.g. a Redis URL password) to ``**********``, which would break
     # authenticated test brokers when the dict is re-validated below.
-    redis_cfg = _redis_settings().model_dump(mode="python")
+    # Redis warns only for explicit retry_on_timeout settings. Don't turn an
+    # unset compatibility default into a caller-provided option on reconstruction.
+    redis_cfg = _redis_settings().model_dump(mode="python", exclude_unset=True)
     mongo_cfg = _mongodb_settings().model_dump(mode="python")
     es_cfg = _es_settings().model_dump(mode="python")
 

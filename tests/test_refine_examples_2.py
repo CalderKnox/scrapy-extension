@@ -236,12 +236,18 @@ def test_rocketmq_ensure_topic_mqadmin_mode_and_failures(
         module._ensure_topic(backend, "queue-3")
 
 
-def test_multi_backend_e2e_settings_preserve_redis_password(
+@pytest.mark.parametrize("explicit_retry", [False, True])
+def test_multi_backend_e2e_settings_preserve_redis_inputs(
     monkeypatch: pytest.MonkeyPatch,
+    explicit_retry: bool,
 ) -> None:
-    """Python-mode model dumps must not redact secrets into ``**********``."""
+    """Preserve secrets and distinguish an explicit default from an unset option."""
     from scrapy_extension.backends.connectors import resolve_backend_config
 
+    if explicit_retry:
+        monkeypatch.setenv("SCRAPY_REDIS_RETRY_ON_TIMEOUT", "true")
+    else:
+        monkeypatch.delenv("SCRAPY_REDIS_RETRY_ON_TIMEOUT", raising=False)
     monkeypatch.setenv("SCRAPY_TEST_REDIS_URL", "redis://:s3cret@localhost:6379/2")
     monkeypatch.setenv("SCRAPY_TEST_MONGODB_URI", "mongodb://localhost:27017")
     monkeypatch.setenv("SCRAPY_TEST_ES_HOSTS", "http://localhost:9200")
@@ -265,6 +271,10 @@ def test_multi_backend_e2e_settings_preserve_redis_password(
     )
     assert backend_type == "redis"
     assert resolved["password"].get_secret_value() == "s3cret"
+    if explicit_retry:
+        assert resolved["retry_on_timeout"] is True
+    else:
+        assert "retry_on_timeout" not in resolved
 
 
 def _mongo_segments_from_assignments(text: str) -> list[dict[str, Any]]:
