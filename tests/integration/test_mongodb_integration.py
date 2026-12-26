@@ -588,6 +588,28 @@ def test_storage_alias_cannot_access_or_replace_another_record(
         assert saved["data"] == b"other"
 
 
+def test_storage_clear_preserves_the_domain_claim_on_repeat(
+    mongo_backend, unique_prefix
+):
+    """Use a private collection: the unprefixed clear touches every non-marker document."""
+    from scrapy_extension.backends.mongodb import _CAPABILITY_DOMAIN_MARKER_ID
+
+    with _collated_collection(mongo_backend, "storage_collection") as (
+        backend,
+        collection,
+    ):
+        marker = collection.find_one({"_id": _CAPABILITY_DOMAIN_MARKER_ID})
+        assert marker is not None
+        backend.store(f"{unique_prefix}:first", b"one")
+        backend.store(f"{unique_prefix}:second", b"two")
+        assert collection.count_documents({}) == 3
+
+        assert backend.clear_storage() is None
+        assert list(collection.find({})) == [marker]
+        assert backend.clear_storage() is None
+        assert list(collection.find({})) == [marker]
+
+
 def test_storage_contract(mongo_backend, unique_prefix):
     """R32/R33: store/retrieve round-trip; exists; delete; retrieve-after-delete None."""
     key = f"{unique_prefix}:kv"

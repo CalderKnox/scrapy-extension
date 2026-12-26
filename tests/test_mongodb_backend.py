@@ -1210,6 +1210,7 @@ def test_mongodb_backend_clear_queue(mocker):
     backend.connect()
     mock_collection = mocker.MagicMock()
     backend._queue_collection = mock_collection
+    mock_collection.delete_many.return_value = DeleteResult({"n": 2}, acknowledged=True)
 
     backend.clear_queue("test_queue")
     mock_collection.delete_many.assert_called_once_with(
@@ -1376,6 +1377,7 @@ def test_mongodb_backend_clear_set(mocker):
     backend.connect()
     mock_collection = mocker.MagicMock()
     backend._set_collection = mock_collection
+    mock_collection.delete_many.return_value = DeleteResult({"n": 0}, acknowledged=True)
 
     backend.clear_set("test_set")
     mock_collection.delete_many.assert_called_once_with(
@@ -2185,6 +2187,7 @@ def test_mongodb_backend_clear_storage_with_prefix(mocker):
     backend.connect()
     mock_collection = mocker.MagicMock()
     backend._storage_collection = mock_collection
+    mock_collection.delete_many.return_value = DeleteResult({"n": 2}, acknowledged=True)
 
     backend.clear_storage(prefix="test_")
 
@@ -2205,6 +2208,7 @@ def test_mongodb_backend_clear_storage_without_prefix(mocker):
     backend.connect()
     mock_collection = mocker.MagicMock()
     backend._storage_collection = mock_collection
+    mock_collection.delete_many.return_value = DeleteResult({"n": 2}, acknowledged=True)
 
     backend.clear_storage(prefix=None)
 

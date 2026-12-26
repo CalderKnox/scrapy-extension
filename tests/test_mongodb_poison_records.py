@@ -12,6 +12,7 @@ import pytest
 from bson.binary import Binary
 from bson.errors import BSONError
 from pymongo.collation import Collation
+from pymongo.results import DeleteResult
 
 from scrapy_extension.backends.mongodb import (
     MongoDBBackend,
@@ -98,16 +99,20 @@ class _AtomicQueueCollection:
                 ),
             )
 
-    def delete_many(self, query: dict[str, Any], *, collation: Collation) -> None:
+    def delete_many(
+        self, query: dict[str, Any], *, collation: Collation
+    ) -> DeleteResult:
         assert collation == Collation(locale="simple")
         assert query == {"queue_name": _active_queue_filter(_QUEUE)["queue_name"]}
         with self._lock:
             self.clear_calls += 1
+            before = len(self.documents)
             self.documents = [
                 document
                 for document in self.documents
                 if document.get("queue_name") != _QUEUE
             ]
+            return DeleteResult({"n": before - len(self.documents)}, acknowledged=True)
 
 
 def _backend(mocker: Any, collection: object) -> MongoDBBackend:

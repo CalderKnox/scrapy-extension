@@ -400,6 +400,69 @@ def test_mongodb_single_deletes_return_exact_booleans(mocker: Any, count: int) -
     assert backend.delete("key") is (count == 1)
 
 
+@pytest.mark.parametrize("reply", _INVALID_DELETE_RESULTS)
+@pytest.mark.parametrize(
+    ("method", "target", "error_type", "message"),
+    [
+        ("clear_queue", "jobs", QueueError, mongo_module._MONGODB_QUEUE_CLEAR_ERROR),
+        (
+            "clear_set",
+            "seen",
+            BackendConnectionError,
+            mongo_module._MONGODB_SET_CLEAR_ERROR,
+        ),
+        (
+            "clear_storage",
+            "items:",
+            StorageError,
+            mongo_module._MONGODB_STORAGE_CLEAR_ERROR,
+        ),
+        (
+            "clear_storage",
+            None,
+            StorageError,
+            mongo_module._MONGODB_STORAGE_CLEAR_ERROR,
+        ),
+    ],
+)
+def test_mongodb_clears_require_a_confirmed_delete_count(
+    mocker: Any,
+    method: str,
+    target: str | None,
+    error_type: type[Exception],
+    message: str,
+    reply: object,
+) -> None:
+    backend, _client, queue, sets, storage = _mongo_backend(mocker)
+    collection = {"clear_queue": queue, "clear_set": sets, "clear_storage": storage}[
+        method
+    ]
+    collection.delete_many.return_value = reply
+
+    with pytest.raises(error_type) as caught:
+        getattr(backend, method)(target)
+
+    collection.delete_many.assert_called_once()
+    assert str(caught.value) == message
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("count", [0, 2, 100_001, Int64(2**32)])
+def test_mongodb_clears_are_not_capped_by_the_length_query(
+    mocker: Any, count: int
+) -> None:
+    backend, _client, queue, sets, storage = _mongo_backend(mocker)
+    for collection in (queue, sets, storage):
+        collection.delete_many.return_value = DeleteResult(
+            {"n": count}, acknowledged=True
+        )
+    assert backend.clear_queue("jobs") is None
+    assert backend.clear_set("seen") is None
+    assert backend.clear_storage("items:") is None
+    assert backend.clear_storage() is None
+
+
 def test_mongodb_single_deletes_ignore_foreign_reply_hooks(mocker: Any) -> None:
     backend, _client, _queue, sets, storage = _mongo_backend(mocker)
     hostile = _HostileReply()

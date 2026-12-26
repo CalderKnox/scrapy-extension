@@ -1269,6 +1269,10 @@ def test_supported_clear_queue_returns_none(mocker: Any, backend_name: str) -> N
     try:
         if backend_name == "redis":
             connected.client.delete.return_value = 3
+        elif backend_name == "mongodb":
+            connected.handles[
+                "queue_collection"
+            ].delete_many.return_value = DeleteResult({"n": 2}, acknowledged=True)
         elif backend_name == "elasticsearch":
             connected.client.delete_by_query.return_value = {
                 "timed_out": False,
@@ -1400,6 +1404,9 @@ def test_set_operation_return_contracts(mocker: Any, backend_name: str) -> None:
             collection.with_options.return_value.find_one.return_value = member
             collection.find_one.side_effect = [member, None]
             collection.count_documents.return_value = 3
+            collection.delete_many.return_value = DeleteResult(
+                {"n": 3}, acknowledged=True
+            )
             assert backend.add("seen", b"item") is True
             assert backend.add("seen", b"item") is False
             assert backend.remove("seen", b"item") is True
@@ -1703,7 +1710,7 @@ class _FakeMongoCollection:
 
     def delete_many(
         self, filter_dict: dict[str, Any], *, collation: Collation | None = None
-    ) -> SimpleNamespace:
+    ) -> DeleteResult:
         key_filter = filter_dict.get("key")
         if isinstance(key_filter, dict) and "$regex" in key_filter:
             assert collation == Collation(locale="simple")
@@ -1717,7 +1724,7 @@ class _FakeMongoCollection:
             matched = []
         for key in matched:
             del self.docs[key]
-        return SimpleNamespace(deleted_count=len(matched))
+        return DeleteResult({"n": len(matched)}, acknowledged=True)
 
 
 def _es_not_found() -> NotFoundError:

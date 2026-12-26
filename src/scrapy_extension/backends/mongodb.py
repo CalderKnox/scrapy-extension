@@ -198,8 +198,8 @@ def _document_count(value: object, *, maximum: int) -> int | None:
     return value
 
 
-def _delete_count(result: object, *, maximum: int) -> int | None:
-    """Distinguish a confirmed zero from a missing deletion count."""
+def _delete_count(result: object, *, maximum: int = _BSON_INT64_MAX) -> int | None:
+    """Require an explicit count. Bulk deletes are not capped by the length query."""
     if type(result) is not DeleteResult or result.acknowledged is not True:
         return None
     # PyMongo's deleted_count defaults to zero when the reply omits n.
@@ -1686,14 +1686,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             ValueError: If queue_name contains invalid characters.
-            QueueError: If the delete request fails.
+            QueueError: If the delete fails or its count cannot be confirmed.
         """
         _validate_key_name(queue_name, "queue_name")
         try:
             with self._lease_generation("clear queue") as generation:
-                generation.queue_collection.delete_many(
+                result = generation.queue_collection.delete_many(
                     _queue_owner_filter(queue_name), collation=_IDENTIFIER_COLLATION
                 )
+                if _delete_count(result) is None:
+                    raise QueueError(
+                        _MONGODB_QUEUE_CLEAR_ERROR, operation="clear_queue"
+                    )
         except (PyMongoError, BSONError) as e:
             raise QueueError(_MONGODB_QUEUE_CLEAR_ERROR, operation="clear_queue") from e
 
@@ -1861,16 +1865,20 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             ValueError: If set_name contains invalid characters.
-            BackendConnectionError: If not connected, or if the delete fails at the
-                MongoDB layer (parity with add R-dupe-1 #38 + redis clear_set #71).
+            BackendConnectionError: If disconnected, the delete fails, or its
+                count cannot be confirmed.
         """
         _validate_key_name(set_name, "set_name")
         try:
             with self._lease_generation("clear set") as generation:
-                generation.set_collection.delete_many(
+                result = generation.set_collection.delete_many(
                     {"set_name": _exact_string(set_name)},
                     collation=_IDENTIFIER_COLLATION,
                 )
+                if _delete_count(result) is None:
+                    raise BackendConnectionError(
+                        _MONGODB_SET_CLEAR_ERROR, backend_type="mongodb"
+                    )
         except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
                 _MONGODB_SET_CLEAR_ERROR, backend_type="mongodb"
@@ -2134,27 +2142,34 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """Clear all stored data, optionally filtered by prefix.
 
         Args:
-            prefix: If provided, only clear keys starting with this prefix.
-                   If None, clear all storage data.
+            prefix: Literal prefix of scalar storage keys. None deletes all
+                documents except the collection's capability-domain marker.
 
         Raises:
             BackendConnectionError: If not connected.
-            StorageError: On PyMongoError (was previously unwrapped).
+            StorageError: If the delete fails or its count cannot be confirmed.
+                Check the remaining documents before retrying.
         """
         if prefix is not None:
             _validate_key_name(prefix, "prefix")
         try:
             with self._lease_generation("clear storage") as generation:
                 storage_collection = generation.storage_collection
-                if prefix:
+                if prefix is not None:
                     pattern = re.escape(prefix)
-                    storage_collection.delete_many(
+                    result = storage_collection.delete_many(
                         {"key": {"$regex": f"^{pattern}", **_scalar_type("string")}},
                         collation=_IDENTIFIER_COLLATION,
                     )
                 else:
-                    storage_collection.delete_many(
+                    result = storage_collection.delete_many(
                         {"_id": {"$ne": _CAPABILITY_DOMAIN_MARKER_ID}}
+                    )
+                if _delete_count(result) is None:
+                    raise StorageError(
+                        _MONGODB_STORAGE_CLEAR_ERROR,
+                        operation="clear_storage",
+                        key=None,
                     )
         except (PyMongoError, BSONError) as e:
             raise StorageError(
