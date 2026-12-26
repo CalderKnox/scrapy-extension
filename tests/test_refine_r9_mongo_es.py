@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from bson.int64 import Int64
 from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
 from elasticsearch import RequestError
 from hypothesis import given, settings
@@ -265,6 +266,9 @@ def _structured_request_error(body: object) -> RequestError:
         True,
         False,
         -1,
+        Int64(-1),
+        100_001,
+        Int64(100_001),
         1.5,
         "1",
         None,
@@ -276,6 +280,9 @@ def _structured_request_error(body: object) -> RequestError:
         "true",
         "false",
         "negative",
+        "negative-int64",
+        "over-limit",
+        "over-limit-int64",
         "float",
         "string",
         "none",
@@ -302,15 +309,19 @@ def test_mongodb_length_operations_reject_malformed_count_replies(
     assert set_error.value.backend_type == "mongodb"
 
 
-def test_mongodb_length_operations_accept_exact_nonnegative_counts(
-    mocker: Any,
+@pytest.mark.parametrize("reply", [0, 17, Int64(0), Int64(100_000)])
+def test_mongodb_length_operations_return_plain_bounded_counts(
+    mocker: Any, reply: int
 ) -> None:
     backend, _client, queue, sets, _storage = _mongo_backend(mocker)
-    queue.count_documents.side_effect = lambda *_args, **_kwargs: 0
-    sets.count_documents.side_effect = lambda *_args, **_kwargs: 17
+    queue.count_documents.return_value = reply
+    sets.count_documents.return_value = reply
 
-    assert backend.queue_len("jobs") == 0
-    assert backend.set_len("seen") == 17
+    for count in (backend.queue_len("jobs"), backend.set_len("seen")):
+        assert type(count) is int
+        assert count == reply
+    for collection in (queue, sets):
+        assert collection.count_documents.call_args.kwargs["limit"] == 100_000
 
 
 def test_mongodb_length_operations_do_not_dispatch_hostile_replies(

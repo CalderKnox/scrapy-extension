@@ -67,6 +67,7 @@ try:
     from bson.binary import Binary
     from bson.decimal128 import Decimal128
     from bson.errors import BSONError
+    from bson.int64 import Int64
 except ImportError as e:
     if not _is_missing_optional_dependency(e, "bson"):
         raise
@@ -185,6 +186,15 @@ def _coerce_bytes_like(value: object) -> bytes | None:
         return _raw_bytes(value)
     except TypeError:
         return None
+
+
+def _document_count(value: object, *, maximum: int) -> int | None:
+    """Accept only native BSON integer representations within the command's bound."""
+    if type(value) is Int64:
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= maximum:
+        return None
+    return value
 
 
 def _deleted_one_result(result: object) -> bool | None:
@@ -1659,9 +1669,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     limit=_COUNT_LIMIT,
                     collation=_IDENTIFIER_COLLATION,
                 )
-                if type(result) is not int or result < 0:
+                count = _document_count(result, maximum=_COUNT_LIMIT)
+                if count is None:
                     raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len")
-                return result
+                return count
         except PyMongoError as e:
             msg = f"Failed to get queue length for {queue_name}: {e}"
             raise QueueError(msg, queue_name=queue_name, operation="queue_len") from e
@@ -1833,11 +1844,12 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     limit=_COUNT_LIMIT,
                     collation=_IDENTIFIER_COLLATION,
                 )
-                if type(result) is not int or result < 0:
+                count = _document_count(result, maximum=_COUNT_LIMIT)
+                if count is None:
                     raise BackendConnectionError(
                         _MONGODB_SET_LENGTH_ERROR, backend_type="mongodb"
                     )
-                return result
+                return count
         except PyMongoError as e:
             raise BackendConnectionError(
                 f"MongoDB set length failed for {set_name!r}: {e}",
