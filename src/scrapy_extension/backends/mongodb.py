@@ -1715,10 +1715,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if added, False if the primary confirms the exact member.
 
         Raises:
+            TypeError: If item is not a built-in bytes value.
             ValueError: If set_name contains invalid characters.
             BackendConnectionError: If the insert fails or a conflict cannot be confirmed.
         """
-        _validate_key_name(set_name, "set_name")
         item_hash = _hash_item(item)
         doc = {
             "set_name": set_name,
@@ -1767,13 +1767,14 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if removed, False if didn't exist.
 
         Raises:
+            TypeError: If item is not a built-in bytes value.
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        item_hash = _hash_item(item)
         try:
             with self._lease_generation("remove from set") as generation:
                 result = generation.set_collection.delete_one(
-                    _set_member_filter(set_name, _hash_item(item)),
+                    _set_member_filter(set_name, item_hash),
                     collation=_IDENTIFIER_COLLATION,
                 )
                 deleted = _deleted_one_result(result)
@@ -1804,14 +1805,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if item exists in the set.
 
         Raises:
+            TypeError: If item is not a built-in bytes value.
             ValueError: If set_name contains invalid characters.
         """
-        _validate_key_name(set_name, "set_name")
+        item_hash = _hash_item(item)
         try:
             with self._lease_generation("check set membership") as generation:
-                return _has_set_member(
-                    generation.set_collection, set_name, _hash_item(item)
-                )
+                return _has_set_member(generation.set_collection, set_name, item_hash)
         except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
                 _MONGODB_SET_CONTAINS_ERROR, backend_type="mongodb"

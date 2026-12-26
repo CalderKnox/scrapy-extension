@@ -494,6 +494,9 @@ def test_set_add_duplicate_contract(mongo_backend, unique_prefix):
         assert mongo_backend.contains(key, fingerprint) is True
         assert mongo_backend.add(key, fingerprint) is False  # duplicate
         assert mongo_backend.set_len(key) == 1
+        assert mongo_backend.remove(key, fingerprint) is True
+        assert mongo_backend.contains(key, fingerprint) is False
+        assert mongo_backend.remove(key, fingerprint) is False
     finally:
         mongo_backend.clear_set(key)
 

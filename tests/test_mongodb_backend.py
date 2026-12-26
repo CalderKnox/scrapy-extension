@@ -2758,6 +2758,18 @@ def test_mongodb_invalid_set_name_rejected_before_backend_call():
         backend.add("bad/set", b"x")  # slash is outside KEY_NAME_PATTERN
 
 
+@pytest.mark.parametrize("method", ["add", "contains", "remove"])
+@pytest.mark.parametrize("item", ["text", None, bytearray(b"x"), memoryview(b"x")])
+def test_mongodb_invalid_member_rejected_before_connection_check(mocker, method, item):
+    backend = MongoDBBackend(MongoDBSettings())
+    lease = mocker.spy(backend, "_lease_generation")
+
+    with pytest.raises(TypeError, match="^item must be bytes$"):
+        getattr(backend, method)("seen", item=item)
+
+    lease.assert_not_called()
+
+
 def test_mongodb_invalid_storage_key_rejected_before_backend_call():
     """R-mongo-validate: storage methods also validate (parity with Redis)."""
     backend = MongoDBBackend(MongoDBSettings())
