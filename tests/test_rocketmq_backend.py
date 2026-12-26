@@ -1213,6 +1213,25 @@ def test_push_unexpected_error(mocker) -> None:
     assert str(exc_info.value) == "Failed to push RocketMQ message."
 
 
+def test_push_measures_the_underlying_bytes(mocker) -> None:
+    class MisreportedSize(bytes):
+        def __len__(self) -> int:
+            return 1
+
+    backend, producer, _, message = _make_connected_backend(mocker, max_message_size=8)
+
+    with pytest.raises(QueueError, match="max_message_size"):
+        backend.push("jobs", MisreportedSize(b"x" * 9))
+
+    message.assert_not_called()
+    producer.send.assert_not_called()
+
+    backend.push("jobs", MisreportedSize(b"x" * 8))
+    sent = producer.send.call_args.args[0].body
+    assert type(sent) is bytes
+    assert sent == b"x" * 8
+
+
 def test_push_rejects_item_above_max_message_size(mocker) -> None:
     """R22-C: push enforces RocketMQSettings.max_message_size client-side (fail-
     fast) so the documented size cap is not silently ignored. An oversized item

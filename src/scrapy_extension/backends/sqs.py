@@ -1084,14 +1084,16 @@ class SqsBackend(Backend, QueueBackend):
             ValueError: If queue_name contains invalid characters.
         """
         del priority
-        if not item:
+        # Check the buffer itself, not a bytes subclass's truth or length hooks.
+        raw_size = bytes.__len__(item)
+        if raw_size == 0:
             raise QueueError(
                 "SQS payload must contain at least one raw byte because MessageBody "
                 "cannot be empty.",
                 queue_name=queue_name,
                 operation="push",
             )
-        if len(item) > _SQS_MAX_RAW_PAYLOAD_BYTES:
+        if raw_size > _SQS_MAX_RAW_PAYLOAD_BYTES:
             raise QueueError(
                 "SQS payload exceeds the 786,432 raw bytes that fit after base64 "
                 "encoding within the 1 MiB MessageBody limit.",
@@ -1108,7 +1110,7 @@ class SqsBackend(Backend, QueueBackend):
             lifecycle = self._queue_lifecycle_for_generation(generation, url)
             with lifecycle.operation():
                 try:
-                    body = base64.b64encode(item).decode("ascii")
+                    body = base64.b64encode(bytes.__bytes__(item)).decode("ascii")
                     generation.client.send_message(QueueUrl=url, MessageBody=body)
                 except Exception as e:
                     raise QueueError(

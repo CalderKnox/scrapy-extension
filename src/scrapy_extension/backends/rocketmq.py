@@ -1106,9 +1106,9 @@ class RocketMQBackend(Backend, QueueBackend):
                     if generation is not None
                     else self._operation_snapshot()
                 )
-                # R22-C: enforce the documented client-side size cap from the
-                # generation snapshot, never from mutable live settings.
-                if len(item) > snapshot.max_message_size:
+                # Use the connected generation's cap and the actual buffer length,
+                # not live settings or a bytes subclass's __len__ override.
+                if bytes.__len__(item) > snapshot.max_message_size:
                     raise QueueError(
                         _ROCKETMQ_MAX_MESSAGE_SIZE_ERROR,
                         queue_name=queue_name,
@@ -1134,7 +1134,7 @@ class RocketMQBackend(Backend, QueueBackend):
                 topic_name = self._get_topic_name(queue_name, snapshot)
                 msg = Message()
                 msg.topic = topic_name
-                msg.body = item
+                msg.body = bytes.__bytes__(item)
                 # apache Message has no native priority field; carry it as ``keys``
                 # so a priority-aware consumer could read it. RocketMQ topic
                 # ordering is by queue, not priority — the priority arg is accepted

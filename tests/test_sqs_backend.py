@@ -1171,6 +1171,37 @@ class TestSqsPushPop:
         over_limit_client.get_queue_url.assert_not_called()
         over_limit_client.send_message.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("size", "message"),
+        [(0, "at least one raw byte"), (786_433, "786,432 raw bytes")],
+    )
+    def test_push_measures_the_underlying_bytes(self, mocker, size, message) -> None:
+        class MisreportedSize(bytes):
+            def __bool__(self) -> bool:
+                return True
+
+            def __len__(self) -> int:
+                return 1
+
+        backend, client = _connected(mocker)
+        with pytest.raises(QueueError, match=message):
+            backend.push("jobs", MisreportedSize(b"x" * size))
+
+        client.get_queue_url.assert_not_called()
+        client.send_message.assert_not_called()
+
+    def test_push_encodes_valid_bytes_despite_subclass_overrides(self, mocker) -> None:
+        class Payload(bytes):
+            def __bool__(self) -> bool:
+                return False
+
+            def __bytes__(self) -> bytes:
+                return b"other"
+
+        backend, client = _connected(mocker)
+        backend.push("jobs", Payload(b"abc"))
+        assert client.send_message.call_args.kwargs["MessageBody"] == "YWJj"
+
     def test_push_rejects_empty_payload_before_io(self, mocker) -> None:
         b, client = _connected(mocker)
 
