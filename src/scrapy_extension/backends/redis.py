@@ -383,6 +383,11 @@ class _RedisGeneration:
     scripts: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def can_poll(self) -> bool:
+        """Disconnect revokes admission even if notifying waiters is interrupted."""
+        return self.accepting and not self.retired.is_set()
+
+    @property
     def active_leases(self) -> int:
         """Return the number of operation leases currently holding this generation."""
         return len(self._active_lease_tokens)
@@ -1323,27 +1328,28 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     operation="pop",
                 ) from e
 
-            while True:
+            # An admitted one-shot operation drains normally. A timed poll
+            # checks retirement after setup and again after each timed wait.
+            timed = budget.timeout > 0.0
+            while not timed or generation.can_poll:
                 item = self._atomic_pop_once(
                     queue_name, queue_key, payload_key, pop_script
                 )
-                if item is not None or budget.timeout == 0.0:
+                # A successful destructive probe has already consumed the item.
+                if item is not None or not timed:
                     return item
-                if generation.retired.is_set():
-                    raise QueueError(
-                        "Redis disconnected while waiting to pop from a queue.",
-                        queue_name=queue_name,
-                        operation="pop",
-                    )
                 remaining = budget.remaining()
+                if not generation.can_poll:
+                    break
                 if remaining <= 0:
                     return None
                 if generation.retired.wait(min(_BLOCKING_POP_POLL_INTERVAL, remaining)):
-                    raise QueueError(
-                        "Redis disconnected while waiting to pop from a queue.",
-                        queue_name=queue_name,
-                        operation="pop",
-                    )
+                    break
+            raise QueueError(
+                "Redis disconnected while waiting to pop from a queue.",
+                queue_name=queue_name,
+                operation="pop",
+            )
 
     @queue_operation_error_boundary(
         "pop",

@@ -917,6 +917,107 @@ def test_clear_storage_failure_reports_possible_partial_completion(
     ]
 
 
+@pytest.mark.parametrize("method", ["pop", "pop_with_ack"])
+@pytest.mark.parametrize("stage", ["registration", "wait-timeout", "deadline"])
+def test_timed_pop_rechecks_retirement_before_a_probe_or_empty_return(
+    mocker, method: str, stage: str
+) -> None:
+    client = _client(mocker, "retiring")
+    mocker.patch("scrapy_extension.backends.redis.Redis", return_value=client)
+    backend = RedisBackend(RedisSettings())
+    backend.connect()
+    generation = backend._generation
+    assert generation is not None
+    clock = mocker.patch("scrapy_extension.backends.redis.time")
+    clock.monotonic.return_value = 10.0
+    script = client.register_script.return_value
+
+    def retire_and_return(value):
+        generation.retired.set()
+        return value
+
+    if stage == "registration":
+        client.register_script.side_effect = lambda _source: retire_and_return(script)
+        script.return_value = [1, b"too late"]
+    elif stage == "wait-timeout":
+        # The wait timed out just before the disconnect signal arrived.
+        script.side_effect = [[0, None], [1, b"too late"]]
+        mocker.patch.object(
+            generation.retired,
+            "wait",
+            side_effect=lambda _delay: retire_and_return(False),
+        )
+    else:
+        script.return_value = [0, None]
+        clock.monotonic.side_effect = lambda: (
+            retire_and_return(11.0) if script.called else 10.0
+        )
+
+    with pytest.raises(QueueError, match="Redis disconnected") as caught:
+        getattr(backend, method)("jobs", timeout=1.0)
+
+    assert caught.value.operation == "pop"
+    assert caught.value.queue_name is None
+    assert script.call_count == (0 if stage == "registration" else 1)
+    assert generation.active_leases == 0
+
+
+@pytest.mark.parametrize(
+    ("timeout", "payload"), [(0.0, None), (60.0, None), (60.0, b"")]
+)
+def test_interrupted_retirement_stops_polls_but_preserves_committed_delivery(
+    mocker, timeout: float, payload: bytes | None
+) -> None:
+    client = _client(mocker, "interrupted-retirement")
+    mocker.patch("scrapy_extension.backends.redis.Redis", return_value=client)
+    backend = RedisBackend(RedisSettings())
+    backend.connect()
+    generation = backend._generation
+    assert generation is not None
+    started = threading.Event()
+    retiring = threading.Event()
+    interrupt = KeyboardInterrupt()
+
+    def fail_signal() -> None:
+        retiring.set()
+        raise interrupt
+
+    def first_probe(**_kwargs):
+        script.side_effect = None
+        started.set()
+        assert retiring.wait(timeout=2)
+        return [0, None] if payload is None else [1, payload]
+
+    mocker.patch.object(generation.retired, "set", side_effect=fail_signal)
+    wait = mocker.patch.object(generation.retired, "wait", return_value=False)
+    script = client.register_script.return_value
+    script.return_value = [1, b"too late"]
+    script.side_effect = first_probe
+    thread, values, errors = _run_in_thread(
+        lambda: backend.pop("jobs", timeout=timeout)
+    )
+    assert started.wait(timeout=2)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        backend.disconnect()
+    _join(thread)
+
+    assert caught.value is interrupt
+    assert not generation.retired.is_set()
+    assert not generation.accepting
+    assert generation.active_leases == 0
+    client.close.assert_called_once_with()
+    wait.assert_not_called()
+    script.assert_called_once()
+    if timeout > 0 and payload is None:
+        assert values == []
+        assert len(errors) == 1
+        assert isinstance(errors[0], QueueError)
+        assert "Redis disconnected" in str(errors[0])
+    else:
+        assert errors == []
+        assert values == [payload]
+
+
 def test_blocking_pop_never_crosses_or_resurrects_generation(mocker) -> None:
     first_poll_started = threading.Event()
     release_first_poll = threading.Event()
