@@ -26,6 +26,9 @@ successfully can still miss the existing backlog if its queue names changed.
   setup and lock waits now count against timed work-stealing, throttled and SQS
   pops. Priority scans and delayed publication also reduce the remaining wait.
   Keep driver timeouts in place: a pop deadline cannot interrupt a backend call.
+- **[MongoDB queues](../docs/05-runbooks/runbook.md#diagnose-mongodb-pops):**
+  match producer and consumer names exactly, including case. An empty pop
+  can leave malformed records in place. Inspect them before clearing.
 - **[Redis queue recovery](../docs/05-runbooks/runbook.md#diagnose-redis-pops):**
   a stale entry no longer hides the next available payload. A cleanup-limit
   error means members remain. A lost reply means a delivery may already have
@@ -1109,6 +1112,14 @@ before allowing a new worker to consume the backlog.
   - A catch-up scan after a full rotation still releases overdue requests
     without publishing a newer request in the same slot before its tick.
 - **Queue delivery and fairness.**
+  - **MongoDB counts and pops only eligible records.** Arrays in any of
+    the four queue fields and creation dates outside Python's range stay
+    available for inspection. Unrelated metadata is no longer decoded after
+    deletion, so a stray out-of-range date cannot cost a valid delivery.
+    Direct `push()` rejects nonbinary items with `TypeError` before insertion.
+  - **MongoDB isolates queue names even on case-insensitive collections.**
+    Counts, pops and clears use the exact string. A clear still removes
+    malformed records with that name but leaves array-valued names alone.
   - **Redis distinguishes stale entries from an empty queue.** One atomic
     probe examines up to 16 members and returns the first live payload,
     including empty bytes. If all 16 lack payloads and more members remain,

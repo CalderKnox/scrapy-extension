@@ -1538,18 +1538,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         handled_exception_types=(QueueError, BackendConnectionError),
     )
     def pop(self, queue_name: str, timeout: float = 0.0) -> bytes | None:
-        """Pop highest priority item from queue.
+        """Atomically remove one eligible item in priority order.
 
         Args:
-            queue_name: Name of the queue.
-            timeout: Seconds to wait (unused for MongoDB, blocking not supported).
+            queue_name: Exact, case-sensitive name of the queue.
+            timeout: Validated for compatibility; never waits for arrivals.
 
         Returns:
-            The popped item, or None if queue is empty.
+            The popped bytes, or None if no eligible document matched.
 
         Raises:
             QueueError: If the pop operation fails.
-            ValueError: If queue_name contains invalid characters.
+            ValueError: If the queue name or timeout is invalid.
         """
         _validate_key_name(queue_name, "queue_name")
         try:
@@ -1606,11 +1606,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         handled_exception_types=(QueueError, BackendConnectionError),
     )
     def queue_len(self, queue_name: str) -> int:
-        """Get queue length.
+        """Count eligible documents, stopping at 100,000 matches.
 
-        Uses count_documents with limit to avoid O(n) full collection scans.
-        The limit (100000) provides an upper bound; for queues exceeding this
-        threshold, the returned value indicates "at least N" rather than exact count.
+        The cap limits matches, not the number of documents examined. A result
+        at the cap is a lower bound. Records skipped by pop are not counted.
 
         Args:
             queue_name: Name of the queue.
@@ -1643,7 +1642,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         handled_exception_types=(QueueError, BackendConnectionError),
     )
     def clear_queue(self, queue_name: str) -> None:
-        """Clear all items from queue.
+        """Delete even ineligible records with this exact scalar queue name.
 
         Args:
             queue_name: Name of the queue.

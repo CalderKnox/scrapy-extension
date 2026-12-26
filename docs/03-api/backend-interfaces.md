@@ -154,6 +154,22 @@ already consumed it, and `pop_with_ack()` always returns `None` for the token.
 See [Redis pop diagnostics](../05-runbooks/runbook.md#diagnose-redis-pops)
 for timeout settings and recovery steps.
 
+### MongoDB direct callers
+
+**`None` means no eligible item matched.** `pop()` performs one atomic
+selection and deletion. It validates `timeout` but does not wait for arrivals,
+even with a positive value. `pop_with_ack()` returns `(item, None)`; `b""`
+is a delivery. Driver latency still applies.
+
+- **Push:** pass bytes. Other payload types raise `TypeError` before insertion.
+  Higher priority wins, then earlier creation time. Equal priorities and
+  timestamps in the same BSON millisecond have no guaranteed order.
+- **Depth:** `queue_len()` uses the same eligibility rules as pop. A result of
+  `100000` means **at least** that many eligible documents.
+- **Clear:** `clear_queue()` removes all records with the exact scalar queue
+  name, including those skipped by pop. An array containing the name does not
+  belong to the queue. See [MongoDB pop diagnostics](../05-runbooks/runbook.md#diagnose-mongodb-pops).
+
 ### RabbitMQ direct callers
 
 **Use `pop_with_ack()` for overlapping deliveries.** Pass the returned token

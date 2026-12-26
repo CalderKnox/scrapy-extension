@@ -205,6 +205,7 @@ or cancel an SDK call already in progress.
 | Delayed queue pops | The strategy's `timeout`, local release time and publication latency. See [Diagnose delayed requests](#diagnose-delayed-requests). |
 | Repeated connection attempts | The [connection retry controls](#connection-retry-controls). Each backoff uses only the time left before one shared deadline, measured from the initial attempt. |
 | Spider-mixin lifecycle waits | `SCRAPY_REACTOR_IO_TIMEOUT` when a crawler is attached; otherwise the 5-second default applies. |
+| MongoDB pops | [Check the query and driver latency](#diagnose-mongodb-pops). A positive `timeout` does not wait for new work. |
 | Redis polling | [Separate waiting for work from waiting for Redis](#diagnose-redis-pops). A short poll cannot cancel a socket operation. |
 | RabbitMQ polling | [Check channel contention and the first get](#diagnose-rabbitmq-polls). Even `timeout=0` can wait behind a purge. |
 | SQS receives and redelivery | [Distinguish receive waits from visibility leases](#diagnose-sqs-receives). A busy queue lookup or purge can exhaust a pop budget before a receive is sent. |
@@ -254,6 +255,34 @@ synchronous Lua probe. A positive timeout includes lazy setup and earlier
 probes. If they use 80 ms of a 100 ms budget, the next wait gets at most
 20 ms. Each wait is capped at 50 ms and followed by a probe unless the
 client is retiring. The deadline does not cancel an in-flight command.
+
+### Diagnose MongoDB pops
+
+**Inspect the queue before clearing it.** `queue_len()` counts eligible work,
+not every document in `SCRAPY_MONGO_QUEUE_COLLECTION`. An empty pop can leave
+records for inspection. `clear_queue()` deletes even those records if their
+`queue_name` is the exact string you supply.
+
+| Symptom | What to check |
+|---|---|
+| `None` but documents remain | Check the database, collection and exact queue name. `jobs` and `Jobs` are separate. Other queues and the collection ownership marker are not work for this queue. |
+| A record never pops | Check the four fields below. An array can match an ordinary MongoDB equality or type query even though it is not a valid queue field. |
+| Slow pop even at `timeout=0` | Check driver latency and the query plan. The backend does not wait for new arrivals. If the collection uses a custom collation, verify that the queue index supports `simple` string comparisons. |
+| Depth stays at 100,000 | The count is capped. Check delivery rates before concluding consumers have stalled. |
+| `QueueError` after a lost reply | The server may already have removed an item. Reconcile request IDs with application state before retrying. A second pop may take different work. |
+
+**To investigate skipped records**, pause producers and consumers and take a
+backup before making repairs. Inspect field types without exporting payloads:
+
+- `queue_name` must be a single string matching the requested name exactly.
+- `item` must be BSON binary data, including zero-length data.
+- `priority` must be one finite BSON number. The backend stores the negative
+  of the caller's priority.
+- `created_at` must be a BSON date in Python's UTC year range (1–9999).
+
+If ownership is unclear, especially for an array of names, identify the
+producer before restoring work from a trusted source. A queue clear will not
+remove an array-valued name. Keep the collection's ownership marker intact.
 
 ### Diagnose RabbitMQ polls
 

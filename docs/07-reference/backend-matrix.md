@@ -26,7 +26,7 @@
 | Backend key | Class | Optional extra | Queue | Set / dedup | Storage | Modes | Delivery semantics |
 | --- | --- | --- |:---:|:---:|:---:| --- | --- |
 | `redis` | `RedisBackend` | `redis` | ✓ | ✓ | ✓ | `standalone`, `master_slave` (deprecated), `sentinel`, `cluster` | Atomic pop; priority supported; [bounded stale-entry cleanup](../05-runbooks/runbook.md#diagnose-redis-pops) |
-| `mongodb` | `MongoDBBackend` | `mongodb` | ✓ | ✓ | ✓ | `standalone`, `replica_set`, `sharded_cluster`, `atlas` | Atomic pop; priority supported |
+| `mongodb` | `MongoDBBackend` | `mongodb` | ✓ | ✓ | ✓ | `standalone`, `replica_set`, `sharded_cluster`, `atlas` | Atomic pop; priority supported; [one probe, no wait for arrivals](../03-api/backend-interfaces.md#mongodb-direct-callers) |
 | `elasticsearch` | `ElasticSearchBackend` | `elasticsearch` | ✓ | ✓ | ✓ | `standalone`, `cloud` | Atomic pop; priority supported |
 | `kafka` | `KafkaBackend` | `kafka` | ✓ | — | — | `standalone`, `cluster`, `confluent` | Deferred ack; priority is partition-based |
 | `rabbitmq` | `RabbitMQBackend` | `rabbitmq` | ✓ | — | — | `standalone`, `cluster`, `mirrored_queues` | Deferred ack; priority supported |
@@ -51,6 +51,7 @@ All bundled queue backends declare concurrent-ack support. A third-party deferre
 
 | Backend | What to check |
 |---|---|
+| MongoDB | [Inspect skipped records](../05-runbooks/runbook.md#diagnose-mongodb-pops) first. Clearing removes every document with the exact scalar queue name, not just eligible items. |
 | Kafka, Pulsar, RocketMQ | `clear_queue()` raises `QueueError`. Use broker administration or drain the queue. |
 | RabbitMQ | [Settle deliveries before clearing](../05-runbooks/runbook.md#clear-a-rabbitmq-queue). Purge removes only ready messages. This backend refuses while any local delivery on the target queue remains unsettled. |
 | Amazon SQS | [Pause writers and drain needed work](../05-runbooks/runbook.md#clear-an-sqs-queue). Purge includes in-flight messages. Run off the reactor and allow 60 seconds after the request. |

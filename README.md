@@ -798,30 +798,36 @@ explicitly trusted network and never weakens credential transport requirements.
 
 ### MongoDB (standalone, replica_set, sharded_cluster, atlas)
 
+**Match queue names exactly and keep the three collections separate.**
+`jobs` and `Jobs` are distinct even on a case-insensitive collection. A pop
+removes one eligible item without waiting for new work. If `queue_len()` is
+zero but documents remain, [inspect the backlog before clearing](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#diagnose-mongodb-pops).
+
 ```python
 SCRAPY_BACKEND_TYPE = "mongodb"
 SCRAPY_MONGO_URI = "mongodb://localhost:27017"
 SCRAPY_MONGO_DATABASE = "scrapy"
 ```
 
-MongoDB mutations use an acknowledged write concern. Set `SCRAPY_MONGO_W` to
-a positive integer or `"majority"` (recommended for replicated durability);
-`0`, negative values, booleans, and custom tag strings are rejected before
-client I/O. `SCRAPY_MONGO_W_TIMEOUT_MS`, when set, must be non-negative.
-`SCRAPY_MONGO_QUEUE_COLLECTION`, `SCRAPY_MONGO_SET_COLLECTION`, and
-`SCRAPY_MONGO_STORAGE_COLLECTION` must name three distinct physical
-collections. A storage-wide clear deletes every non-marker document, so a
-local collision is rejected at construction and again before client I/O. Each
-collection also carries a reserved `scrapy-extension:capability-domain:v1`
-ownership marker; this rejects cross-component or cross-process attempts to
-reuse the same physical collection for another capability. Replica-set,
-sharded, and Atlas marker claims use isolated primary/majority read and
-majority write concerns even when ordinary business writes use `w=1`. Corrupt
-stored storage documents (non-bytes `data` or non-date `expireAt`) and
-unrepresentable storage TTLs raise typed `StorageError` values instead of
-leaking driver or datetime errors. BSON encoding failures during set adds
-(including `DocumentTooLarge`) are wrapped as `BackendConnectionError`, so the
-dupefilter degrades instead of crashing.
+- **Collections:** `SCRAPY_MONGO_QUEUE_COLLECTION`, `SCRAPY_MONGO_SET_COLLECTION`,
+  and `SCRAPY_MONGO_STORAGE_COLLECTION` must name three distinct physical
+  collections. A storage-wide clear deletes every non-marker document. Local
+  collisions are rejected at construction and again before client I/O.
+- **Durability:** MongoDB mutations use an acknowledged write concern. Set
+  `SCRAPY_MONGO_W` to a positive integer or `"majority"` (recommended for
+  replicated durability). The backend rejects `0`, negative values, booleans
+  and custom tag strings before client I/O. `SCRAPY_MONGO_W_TIMEOUT_MS`, when
+  set, must be non-negative.
+- **Ownership:** each collection carries a reserved
+  `scrapy-extension:capability-domain:v1` marker to prevent other components
+  or processes from reusing it for another capability. Replica-set, sharded
+  and Atlas marker claims use isolated primary/majority reads and majority
+  writes even when ordinary writes use `w=1`.
+
+Corrupt storage documents (non-bytes `data` or non-date `expireAt`) and
+unrepresentable storage TTLs raise `StorageError`. BSON encoding failures
+during set adds (including `DocumentTooLarge`) raise `BackendConnectionError`,
+so the dupefilter degrades instead of crashing.
 
 `SCRAPY_MONGO_REPLICA_SET_MEMBERS`, `SCRAPY_MONGO_MONGOS_ROUTERS`, and URI
 authorities use the strict seed grammar: `host`, `host:port`, or

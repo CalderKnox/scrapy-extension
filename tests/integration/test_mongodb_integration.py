@@ -7,11 +7,10 @@ mocks cannot verify:
 - ``find_one_and_delete`` pop atomicity and strict valid-record selection. Real
   round-trips confirm concurrent pops cannot double-consume and malformed queue
   documents remain durable without starving deliverable records.
-- Priority + same-priority FIFO ordering — pop sorts
-  ``priority ASC, created_at ASC`` (priority negated on push, line 404/432).
-- R31 — ``add`` returns False on duplicate via the unique ``(set_name,
-  item_hash)`` index created in ``connect()._create_indexes`` (lines
-  317-319). A mock can't exercise a real ``DuplicateKeyError``.
+- Priority and creation order — pop sorts by ascending negated priority,
+  then ascending creation time. Equal timestamps have no further tiebreak.
+- ``add`` returns False on duplicate via the unique ``(set_name, item_hash)``
+  index created in ``connect()``. A mock can't exercise a real ``DuplicateKeyError``.
 - R32/R33 — retrieve/exists None/False means absent, not errored.
 - R1-P0-4 / R5 — ttl() semantics (None for missing/no-TTL, int with TTL).
 
@@ -26,7 +25,8 @@ Skipped by default. Point at a MongoDB you don't mind a few throwaway
 
 Optional ``SCRAPY_TEST_MONGODB_DB`` overrides the database (default
 ``scrapy_extension``). Each test uses a UUID-prefixed logical-name namespace
-so concurrent runs and leftover data can't interfere.
+so concurrent runs and leftover data can't interfere. The collation tests also
+create and drop their own UUID-named queue collections.
 """
 
 from __future__ import annotations

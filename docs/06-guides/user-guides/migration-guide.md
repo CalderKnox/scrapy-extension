@@ -1190,6 +1190,21 @@ is skipped per poll — scheduler pending and idle detection deliberately stay
 conservative. Monitor load via pop-rate and broker-native tooling, and catch
 `NotImplementedError` wherever `queue_len()` is called directly.
 
+**MongoDB queues: keep valid documents; check names and producers.** No
+rewrite is needed for existing scalar queue records that meet the
+[delivery criteria](../../05-runbooks/runbook.md#diagnose-mongodb-pops).
+
+- Compare queue names byte for byte across producers, consumers and existing
+  records. If you relied on case-insensitive matching, account for each spelling
+  before switching workers. Update all consumers before resuming a shared queue.
+- Direct `push()` callers must supply bytes. Nonbinary items now raise
+  `TypeError` before insertion. Check custom importers for array-valued
+  fields and out-of-range dates; these records no longer count as active work.
+- On collections with a non-simple default collation, check the queue query
+  plan. Counts, pops and clears use `simple` collation; an index with a
+  different collation may not support the queue-name comparison. The upgrade
+  does not replace existing indexes.
+
 MongoDB `w=0` and negative write concerns are no longer accepted because an
 unacknowledged PyMongo result cannot satisfy queue, set, or storage mutation
 success. Use a positive integer or `"majority"`; custom replica-set tag names
