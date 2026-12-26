@@ -20,7 +20,7 @@ from twisted.python.failure import Failure as TwistedFailure
 
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.core.types import _safe_class_name as _safe_class_name
-from scrapy_extension.core.types import _safe_type_name
+from scrapy_extension.core.types import _safe_type_name, validate_item_byte_limit
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -197,10 +197,9 @@ class BackendPipeline:
             connection_manager: Connection manager for backend access.
             key_prefix: Prefix for stored item keys.
             ttl: Optional TTL in seconds for items.
-            max_item_bytes: Maximum serialized bytes permitted for a single stored
-                item. Oversize payloads raise ``SerializationError`` at store time
-                (D2 — DoS guard against capped storage backends like Memcached
-                1 MB, DynamoDB 400 KB).
+            max_item_bytes: Positive built-in integer limiting each serialized
+                item. Oversize payloads raise ``SerializationError`` before
+                reaching the storage strategy.
             storage_strategy: Persistence strategy. ``None`` defaults to
                 :class:`PassthroughStorageStrategy` (byte-identical to the
                 pre-strategy store call). Selected via ``SCRAPY_STORAGE_STRATEGY``
@@ -230,6 +229,7 @@ class BackendPipeline:
         except BaseException:
             key_prefix = ""
             raise
+        validate_item_byte_limit(max_item_bytes)
         self.connection_manager = connection_manager
         self.key_prefix = key_prefix
         self.ttl = ttl

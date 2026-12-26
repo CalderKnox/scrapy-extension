@@ -32,6 +32,7 @@ from scrapy_extension.backends.connectors import (
     resolve_backend_config,
 )
 from scrapy_extension.backends.registry import has_capability
+from scrapy_extension.core.types import validate_item_byte_limit
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
     BackendError,
@@ -781,9 +782,9 @@ class BackendScheduler:
             queue_depth_sample_every: Round-14 R14-C — U4 depth-probe sampling
                 window forwarded to ``BackendQueue(depth_sample_every=…)`` in
                 ``open()``. Default ``100`` (U4 default).
-            queue_max_item_bytes: Round-14 R14-C — D2 per-item serialized-byte cap
-                forwarded to ``BackendQueue(max_item_bytes=…)`` in ``open()``.
-                Default 1 MiB (matches Memcached ceiling).
+            queue_max_item_bytes: Positive built-in integer limiting serialized
+                request bytes (default 1 MiB). Validated here and forwarded to
+                ``BackendQueue(max_item_bytes=…)`` in ``open()``.
             monitor_backpressure_threshold: Round-14 R14-C — U2 depth above which
                 ``queue/backpressure`` flips on. Forwarded to the resolved
                 ``ScrapyStatsMonitor`` in ``open()``. Default ``1_000`` (U2).
@@ -813,6 +814,7 @@ class BackendScheduler:
                 queue-close, and acknowledgement adapters. Synchronous scheduler
                 methods remain synchronous because Scrapy requires their return types.
         """
+        validate_item_byte_limit(queue_max_item_bytes)
         self.connection_manager = connection_manager
         self._queue_key_template = queue_key
         self.queue_key = queue_key

@@ -25,6 +25,7 @@ from scrapy_extension.backends.base import JSONSerializer, QueueBackend
 from scrapy_extension.core.types import (
     _safe_class_name,
     _safe_type_name,
+    validate_item_byte_limit,
 )
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 from scrapy_extension.exceptions import (
@@ -218,9 +219,9 @@ class BackendQueue:
             queue_strategy: Optional queue-semantics strategy. When ``None``
                 (default), a ``PassthroughQueueStrategy`` delegates push/pop to the
                 QueueBackend unchanged — preserving the pre-strategy behavior.
-            max_item_bytes: Maximum serialized bytes permitted for a single queued
-                request. Oversize payloads raise ``SerializationError`` at push
-                time (D2 — DoS guard against capped storage backends).
+            max_item_bytes: Positive built-in integer limiting each serialized
+                request on push and pop. Oversize payloads raise
+                ``SerializationError`` before publication or deserialization.
             monitor: Optional observability monitor. When ``None`` (default),
                 resolved default-on: if ``spider.crawler.stats`` is reachable a
                 :class:`~scrapy_extension.monitor.ScrapyStatsMonitor` is wired;
@@ -269,6 +270,7 @@ class BackendQueue:
                 Synchronous queue operations remain synchronous when no reactor
                 is running.
         """
+        validate_item_byte_limit(max_item_bytes)
         self.connection_manager = connection_manager
         self.queue_name = queue_name
         self._spider = spider

@@ -25,6 +25,7 @@ __all__ = [
     "MEMCACHED_MAX_KEY_BYTES",
     "BackendType",
     "normalize_pop_timeout",
+    "validate_item_byte_limit",
     "validate_key_name",
 ]
 
@@ -182,6 +183,13 @@ def _safe_diagnostic_label(value: object, fallback: str) -> str:
     if type(value) is str and _SAFE_DIAGNOSTIC_LABEL.fullmatch(value):
         return value
     return fallback
+
+
+def validate_item_byte_limit(limit: object) -> None:
+    """Require a resolved byte cap, not a raw setting or a coercible number."""
+    if type(limit) is not int or limit < 1:
+        limit = None
+        raise ValueError("Item byte limit must be a positive integer.")
 
 
 def validate_key_name(

@@ -12,6 +12,7 @@ from scrapy_extension.backends.connectors import ConnectionManager
 from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.pipeline.pipeline import BackendPipeline
+from scrapy_extension.queue.queue import BackendQueue
 from scrapy_extension.schedule.scheduler import BackendScheduler
 from scrapy_extension.utils._config import parse_bool_setting
 
@@ -44,6 +45,49 @@ def test_strict_bool_parser_rejects_ambiguous_values(raw: object) -> None:
         parse_bool_setting(raw, "FLAG")
 
     assert exc_info.value.setting_name == "FLAG"
+
+
+class _MisleadingLimit(int):
+    def __lt__(self, other: object) -> bool:
+        raise AssertionError("must not compare a custom limit")
+
+    def __repr__(self) -> str:
+        raise AssertionError("must not format a custom limit")
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        0,
+        -1,
+        True,
+        False,
+        1.0,
+        float("nan"),
+        float("inf"),
+        "32",
+        None,
+        pytest.param(_MisleadingLimit(1), id="int-subclass"),
+    ],
+)
+@pytest.mark.parametrize("component", [BackendQueue, BackendScheduler, BackendPipeline])
+def test_direct_item_limits_fail_before_component_setup(
+    component: Any, limit: object, mocker: MockerFixture
+) -> None:
+    manager = mocker.Mock()
+    strategy = mocker.Mock()
+    with pytest.raises(
+        ValueError, match="^Item byte limit must be a positive integer\\.$"
+    ):
+        if component is BackendQueue:
+            component(manager, "jobs", queue_strategy=strategy, max_item_bytes=limit)
+        elif component is BackendScheduler:
+            component(manager, queue_strategy=strategy, queue_max_item_bytes=limit)
+        else:
+            component(manager, storage_strategy=strategy, max_item_bytes=limit)
+
+    assert manager.mock_calls == []
+    assert strategy.mock_calls == []
 
 
 @pytest.fixture
