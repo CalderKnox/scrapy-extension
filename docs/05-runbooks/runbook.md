@@ -270,6 +270,13 @@ records for inspection. `clear_queue()` deletes even those records if their
 | Slow pop even at `timeout=0` | Check driver latency and the query plan. The backend does not wait for new arrivals. If the collection uses a custom collation, verify that the queue index supports `simple` string comparisons. |
 | Depth stays at 100,000 | The count is capped. Check delivery rates before concluding consumers have stalled. |
 | `QueueError` after a lost reply | The server may already have removed an item. Reconcile request IDs with application state before retrying. A second pop may take different work. |
+| Older consumers failed on UUID-tagged binary data | Pause consumers that use `uuidRepresentation=standard` or a legacy UUID mode. [Upgrade them together](../06-guides/user-guides/migration-guide.md#mongodb-rollout) before resuming. |
+
+**If an earlier pop failed during UUID decoding**, compare producer records
+with completed work before replaying anything. MongoDB may have deleted the
+item before the client rejected the decoded UUID. Restore only missing work
+from a trusted source. A failed `retrieve()` does not consume the stored value;
+retry the read after upgrading if the value has not expired.
 
 **To investigate skipped records**, pause producers and consumers and take a
 backup before making repairs. Inspect field types without exporting payloads:

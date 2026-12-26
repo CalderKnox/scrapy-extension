@@ -744,7 +744,7 @@ backend directly, check what your writer passes:
 | Input | What to do |
 |---|---|
 | A `bytes` subclass that changes its length or exported content | Serialize the intended value to plain `bytes` yourself. Bundled queues and storage backends use the underlying bytes, as do Redis set operations. |
-| A MongoDB value with a BSON subtype | Keep passing `bson.binary.Binary` to `push()` or `store()`. The subtype is preserved in MongoDB. `pop()` and `retrieve()` return plain `bytes`; set members still require built-in `bytes`. |
+| A MongoDB value with a BSON subtype | Keep passing `bson.binary.Binary` to `push()` or `store()`. For UUIDs or custom subclasses, [check the reader and writer guidance](#mongodb-rollout). Set members still require built-in `bytes`. |
 | Text, structured data or a mutable buffer | Check the [queue](#direct-queue-payloads), [set](#set-members) or [storage](#storage-payloads) rules below. |
 
 **Check earlier writes only for affected callers.** For example, a custom
@@ -1333,6 +1333,16 @@ conservative. Monitor load via pop-rate and broker-native tooling, and catch
 restarting writers.** If the collections use simple collation and callers
 already use consistent names and binary payloads, these identity checks
 require no data rewrite.
+
+**If you use BSON UUID subtypes, upgrade readers first.** No data rewrite is
+needed. The backend now reads subtypes 3 and 4 as the original bytes, even
+when the URI requests UUID conversion. This preserves legacy byte order.
+
+| What you use | Rollout action |
+|---|---|
+| Ordinary `bytes` or a URI with no UUID conversion | No codec change needed. |
+| UUID-tagged queue items and `uuidRepresentation=standard` or a legacy mode | Pause older consumers before resuming the queue with upgraded workers. [Reconcile earlier pop failures](../../05-runbooks/runbook.md#diagnose-mongodb-pops) before replaying work. |
+| A `Binary` subclass that overrides the subtype or byte export | Pass the intended bytes and subtype explicitly, for example `Binary(data, subtype=128)`. Check earlier writes against the producer's records. |
 
 **Review automatic retries after deletion errors.** The new reply checks do
 not change the schema, indexes or deletion scope. `remove()` and `delete()`

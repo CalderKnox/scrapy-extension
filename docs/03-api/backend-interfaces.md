@@ -176,10 +176,16 @@ selection and deletion. It validates `timeout` but does not wait for arrivals,
 even with a positive value. `pop_with_ack()` returns `(item, None)`; `b""`
 is a delivery. Driver latency still applies.
 
-- **BSON subtypes:** `push()` and `store()` pass `bson.binary.Binary` values
-  through to PyMongo so it can write the subtype. Other `bytes` subclasses
-  become plain bytes before BSON encoding. `pop()` and `retrieve()` return the
-  payload as plain `bytes`, not the subtype.
+**Binary payloads keep their byte order.** `pop()` and `retrieve()` return
+plain `bytes`, including for BSON UUID subtypes 3 and 4. The backend sets
+`uuidRepresentation=unspecified` on its own client, overriding the URI option.
+It never converts the payload to a Python UUID. Decode it in the application
+only if you know the producer's representation.
+
+- **Write:** `push()` and `store()` preserve the bytes and native subtype of
+  `bson.binary.Binary`, not a subclass's encoding hooks. Invalid subtype
+  metadata raises `QueueError` or `StorageError` before the write. Other
+  `bytes` subclasses become plain bytes.
 - **Push:** higher priority wins, then earlier creation time. Equal priorities and
   timestamps in the same BSON millisecond have no guaranteed order.
 - **Depth:** `queue_len()` uses the same eligibility rules as pop. A result of

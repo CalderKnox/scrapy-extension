@@ -17,7 +17,7 @@ successfully can still miss the existing backlog if its queue names changed.
 |---|---|---|
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
-| MongoDB operators | Check spelling and unique indexes. If a delete fails, verify what remains before retrying. A missing count no longer means zero. | [Write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) · [Deletion outcomes](../docs/05-runbooks/runbook.md#verify-mongodb-deletions) |
+| MongoDB operators | Upgrade consumers before resuming queues with UUID-tagged payloads. Check unique indexes and verify the target after a failed delete. | [Rollout](../docs/06-guides/user-guides/migration-guide.md#mongodb-rollout) · [Write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) · [Deletion outcomes](../docs/05-runbooks/runbook.md#verify-mongodb-deletions) |
 | Direct backend callers | Keep existing built-in `bytes`. If a subclass supplies different content, serialize that content explicitly before the call. | [Which payloads need attention?](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
@@ -1135,6 +1135,14 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **MongoDB no longer loses a delivery to UUID conversion.** `pop()` and
+  `retrieve()` return the original bytes for BSON subtypes 3 and 4, even if
+  the URI requests UUID decoding. Earlier consumers could reject a UUID after
+  MongoDB had already deleted the queue item. [Check earlier failures before
+  replaying work](../docs/05-runbooks/runbook.md#diagnose-mongodb-pops).
+  - `push()` and `store()` now preserve the native `Binary` subtype even if a
+    subclass overrides it or an instance changes its BSON type marker. Missing
+    or invalid subtype metadata fails before the write.
 - **MongoDB no longer treats an unconfirmed deletion as a miss or a successful
   clear.** `remove()`, `delete()` and all three clear methods require an
   acknowledged count. A confirmed zero is still valid. Unconfirmed cleanup of

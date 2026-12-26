@@ -26,7 +26,7 @@
 | Backend key | Class | Optional extra | Queue | Set / dedup | Storage | Modes | Delivery semantics |
 | --- | --- | --- |:---:|:---:|:---:| --- | --- |
 | `redis` | `RedisBackend` | `redis` | ✓ | ✓ | ✓ | `standalone`, `master_slave` (deprecated), `sentinel`, `cluster` | Atomic pop; priority supported; [bounded stale-entry cleanup](../05-runbooks/runbook.md#diagnose-redis-pops) |
-| `mongodb` | `MongoDBBackend` | `mongodb` | ✓ | ✓ | ✓ | `standalone`, `replica_set`, `sharded_cluster`, `atlas` | Atomic pop; priority supported; [one probe, no wait for arrivals](../03-api/backend-interfaces.md#mongodb-direct-callers) |
+| `mongodb` | `MongoDBBackend` | `mongodb` | ✓ | ✓ | ✓ | `standalone`, `replica_set`, `sharded_cluster`, `atlas` | Atomic pop; priority supported; [one probe, no wait for arrivals](../03-api/backend-interfaces.md#mongodb-direct-callers). UUID-tagged payloads retain their byte order. |
 | `elasticsearch` | `ElasticSearchBackend` | `elasticsearch` | ✓ | ✓ | ✓ | `standalone`, `cloud` | Atomic pop; priority supported |
 | `kafka` | `KafkaBackend` | `kafka` | ✓ | — | — | `standalone`, `cluster`, `confluent` | Deferred ack; priority is partition-based |
 | `rabbitmq` | `RabbitMQBackend` | `rabbitmq` | ✓ | — | — | `standalone`, `cluster`, `mirrored_queues` | Deferred ack; priority supported |
