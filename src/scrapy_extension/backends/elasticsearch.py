@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-import hashlib
 import logging
 import math
 import threading
@@ -33,6 +32,9 @@ from scrapy_extension.backends._untrusted import (
 )
 from scrapy_extension.backends._untrusted import (
     mapping_get as _mapping_get_impl,
+)
+from scrapy_extension.backends._untrusted import (
+    raw_bytes as _raw_bytes,
 )
 from scrapy_extension.backends._untrusted import (
     safe_issubclass as _safe_issubclass,
@@ -65,6 +67,7 @@ from scrapy_extension.backends.base import (
     QueueBackend,
     SetBackend,
     StorageBackend,
+    _hash_item,
     _validate_binary_payload,
     _validate_priority,
     _validate_ttl,
@@ -701,6 +704,19 @@ class _ElasticSearchGeneration:
     client: Elasticsearch
     mutation_client: Elasticsearch
     snapshot: _ElasticSearchConnectionSnapshot
+
+
+def _snapshot_payload(data: bytes) -> bytes:
+    """Read once so a member's digest and encoded body cannot disagree."""
+    if type(data) is bytes:
+        return data
+    if _safe_issubclass(type(data), (bytes, bytearray)):
+        return _raw_bytes(data)
+    # Direct set and storage calls historically accept other contiguous buffers.
+    with memoryview(data) as view:
+        if not view.c_contiguous:
+            raise BufferError("payload must be C-contiguous")
+        return view.tobytes()
 
 
 def _b64encode(data: bytes) -> str:
@@ -1616,11 +1632,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If the queue name or priority is invalid.
             QueueError: If the push operation fails.
         """
-        _validate_elasticsearch_name(queue_name, "queue_name")
         document_id = uuid.uuid4().hex
         doc = {
             "queue_name": queue_name,
-            "item": _b64encode(item),
+            "item": _b64encode(_raw_bytes(item)),
             # Serialize as a JSON float regardless of whether the caller passed
             # an int or float so a dynamically mapped index maps ``priority`` as
             # double rather than long and never truncates fractional values.
@@ -1933,7 +1948,7 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     @staticmethod
     def _set_member_identity(set_name: str, item: bytes) -> tuple[str, str]:
         """Derive the document ID and stored hash before a lease can connect."""
-        item_hash = hashlib.sha256(item).hexdigest()
+        item_hash = _hash_item(item)
         return f"{set_name}:{item_hash}", item_hash
 
     @configuration_error_boundary(
@@ -1960,8 +1975,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             TypeError: If item does not support the buffer protocol.
+            BufferError: If the buffer is not C-contiguous.
             ValueError: If set_name contains invalid characters.
         """
+        item = _snapshot_payload(item)
         doc_id, item_hash = self._set_member_identity(set_name, item)
         doc = {
             "set_name": set_name,
@@ -2030,8 +2047,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             TypeError: If item does not support the buffer protocol.
+            BufferError: If the buffer is not C-contiguous.
             ValueError: If set_name contains invalid characters.
         """
+        item = _snapshot_payload(item)
         doc_id, _ = self._set_member_identity(set_name, item)
         try:
             with self._lease_generation("remove") as generation:
@@ -2072,8 +2091,10 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
         Raises:
             TypeError: If item does not support the buffer protocol.
+            BufferError: If the buffer is not C-contiguous.
             ValueError: If set_name contains invalid characters.
         """
+        item = _snapshot_payload(item)
         doc_id, _ = self._set_member_identity(set_name, item)
         try:
             with self._lease_generation("contains") as generation:
@@ -2188,11 +2209,12 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ttl: Optional time-to-live in seconds.
 
         Raises:
-            ValueError: If key contains invalid characters.
+            TypeError: If data does not support the buffer protocol.
+            BufferError: If the buffer is not C-contiguous.
+            ValueError: If the key or TTL is invalid.
             StorageError: If the write request fails.
         """
-        _validate_elasticsearch_name(key, "key")
-        _validate_ttl(ttl)
+        data = _snapshot_payload(data)
         doc: dict[str, Any] = {"key": key, "data": _b64encode(data)}
         try:
             if ttl is not None:

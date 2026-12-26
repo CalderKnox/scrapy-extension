@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import traceback
 from datetime import UTC, datetime, timedelta
@@ -431,14 +432,26 @@ class TestConnection:
         assert _mock_backend(mocker).backend_type == BackendType.ELASTICSEARCH
 
 
+class _MisleadingBuffer(bytes):
+    def __bytes__(self) -> bytes:
+        return b"converted"
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(b"exported")
+
+
 class TestQueue:
-    def test_push(self, mocker):
+    @pytest.mark.parametrize(
+        "item", [b"data", _MisleadingBuffer(b"data")], ids=["bytes", "subclass"]
+    )
+    def test_push(self, mocker, item):
         b = _mock_backend(mocker)
-        b.push("q", b"data", priority=1.0)
+        b.push("q", item, priority=1.0)
 
         doc = b._client.index.call_args.kwargs["document"]
         assert doc["queue_name"] == "q"
         assert doc["priority"] == -1.0
+        assert base64.b64decode(doc["item"]) == b"data"
 
     def test_pop_with_items(self, mocker):
         b = _mock_backend(mocker)
@@ -742,6 +755,17 @@ class TestQueue:
         assert exc_info.value.__cause__ is None
 
 
+@pytest.mark.parametrize("method", ["add", "contains", "remove", "store"])
+def test_noncontiguous_buffer_cannot_start_a_connection(mocker, method):
+    backend = ElasticSearchBackend(ElasticSearchSettings())
+    connect = mocker.patch.object(backend, "connect")
+
+    with pytest.raises(BufferError):
+        getattr(backend, method)("name", memoryview(b"abcdef")[::2])
+
+    connect.assert_not_called()
+
+
 class TestSetCore:
     @pytest.mark.parametrize("method", ["add", "contains", "remove"])
     @pytest.mark.parametrize("item", ["text", 1, None])
@@ -754,21 +778,41 @@ class TestSetCore:
 
         connect.assert_not_called()
 
-    @pytest.mark.parametrize("item", [b"", b"\x00\xff"])
-    def test_member_identity_matches_existing_documents(self, mocker, item):
+    @pytest.mark.parametrize("payload", [b"", b"\x00\xff"])
+    @pytest.mark.parametrize("wrap", [bytes, _MisleadingBuffer, bytearray, memoryview])
+    def test_member_identity_matches_existing_documents(self, mocker, payload, wrap):
         backend = _mock_backend(mocker)
         backend._client.exists.return_value = True
-        digest = hashlib.sha256(item).hexdigest()
+        item = wrap(payload)
+        digest = hashlib.sha256(payload).hexdigest()
         doc_id = f"s:{digest}"
 
         assert backend.add("s", item) is True
         indexed = backend._client.index.call_args.kwargs
         assert indexed["id"] == doc_id
         assert indexed["document"]["item_hash"] == digest
+        assert base64.b64decode(indexed["document"]["item"]) == payload
         assert backend.contains("s", item) is True
         assert backend._client.exists.call_args.kwargs["id"] == doc_id
         assert backend.remove("s", item) is True
         assert backend._client.delete.call_args.kwargs["id"] == doc_id
+
+    def test_add_hashes_and_encodes_one_snapshot(self, mocker):
+        backend = _mock_backend(mocker)
+        source = bytearray(b"original")
+
+        def encode_after_mutation(data):
+            source[:] = b"modified"
+            return base64.b64encode(data).decode("ascii")
+
+        mocker.patch(
+            "scrapy_extension.backends.elasticsearch._b64encode",
+            side_effect=encode_after_mutation,
+        )
+        assert backend.add("s", memoryview(source)) is True
+        indexed = backend._client.index.call_args.kwargs
+        assert indexed["id"] == f"s:{hashlib.sha256(b'original').hexdigest()}"
+        assert base64.b64decode(indexed["document"]["item"]) == b"original"
 
     def test_add_new(self, mocker):
         b = _mock_backend(mocker)
@@ -860,11 +904,15 @@ class TestSetCore:
 
 
 class TestStorage:
-    def test_store(self, mocker):
+    @pytest.mark.parametrize(
+        "data", [b"data", _MisleadingBuffer(b"data")], ids=["bytes", "subclass"]
+    )
+    def test_store(self, mocker, data):
         b = _mock_backend(mocker)
-        b.store("k", b"data")
+        b.store("k", data)
         call = b._client.index.call_args.kwargs
         assert call["id"] == "k"
+        assert base64.b64decode(call["document"]["data"]) == b"data"
         assert "expireAt" not in call["document"]
 
     def test_store_with_ttl(self, mocker):
