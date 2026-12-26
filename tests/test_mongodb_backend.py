@@ -1466,6 +1466,16 @@ def test_mongodb_backend_storage_ttl_null_expiry_is_permanent(mocker):
     mock_collection.delete_one.assert_not_called()
 
 
+def _assert_conditional_reap(collection, key, expiry):
+    collection.delete_one.assert_called_once_with(
+        {
+            "key": {"$eq": key, "$type": "string", "$not": {"$type": "array"}},
+            "expireAt": {"$eq": expiry, "$type": "date", "$not": {"$type": "array"}},
+        },
+        collation=Collation(locale="simple"),
+    )
+
+
 def test_mongodb_backend_storage_ttl_expired_returns_none_and_reaps(mocker):
     """Expired storage is absent after the backend's conditional lazy reap."""
     config = MongoDBSettings()
@@ -1479,9 +1489,7 @@ def test_mongodb_backend_storage_ttl_expired_returns_none_and_reaps(mocker):
     mock_collection.find_one.return_value = {"key": "k", "expireAt": past_time}
 
     assert backend.ttl("k") is None
-    mock_collection.delete_one.assert_called_once_with(
-        {"key": "k", "expireAt": past_time}
-    )
+    _assert_conditional_reap(mock_collection, "k", past_time)
 
 
 def test_mongodb_backend_storage_ttl_reap_failure_still_returns_none(mocker):
@@ -1499,9 +1507,7 @@ def test_mongodb_backend_storage_ttl_reap_failure_still_returns_none(mocker):
     mock_collection.delete_one.side_effect = PyMongoError("cleanup unavailable")
 
     assert backend.ttl("k") is None
-    mock_collection.delete_one.assert_called_once_with(
-        {"key": "k", "expireAt": past_time}
-    )
+    _assert_conditional_reap(mock_collection, "k", past_time)
 
 
 # -----------------------------------------------------------------------------
@@ -2130,7 +2136,8 @@ def test_mongodb_expired_reap_does_not_delete_a_concurrent_fresh_write(mocker):
     }
     read_count = 0
 
-    def find_one(_query, _projection=None):
+    def find_one(_query, _projection=None, *, collation):
+        assert collation == Collation(locale="simple")
         nonlocal current_document, read_count
         snapshot = dict(current_document) if current_document is not None else None
         read_count += 1
@@ -2142,12 +2149,15 @@ def test_mongodb_expired_reap_does_not_delete_a_concurrent_fresh_write(mocker):
             }
         return snapshot
 
-    def delete_one(query):
+    def delete_one(query, *, collation):
         nonlocal current_document
+        assert collation == Collation(locale="simple")
         if current_document is not None and all(
-            current_document.get(field) == value for field, value in query.items()
+            current_document.get(field) == predicate["$eq"]
+            for field, predicate in query.items()
         ):
             current_document = None
+            return mocker.MagicMock(deleted_count=1)
         return mocker.MagicMock(deleted_count=0)
 
     mock_collection.find_one.side_effect = find_one
@@ -2155,9 +2165,7 @@ def test_mongodb_expired_reap_does_not_delete_a_concurrent_fresh_write(mocker):
 
     assert backend.retrieve("race_key") is None
     assert backend.retrieve("race_key") == b"fresh"
-    delete_filter = mock_collection.delete_one.call_args.args[0]
-    assert delete_filter["key"] == "race_key"
-    assert delete_filter["expireAt"] == expired_at
+    _assert_conditional_reap(mock_collection, "race_key", expired_at)
 
 
 def test_mongodb_backend_clear_storage_with_prefix(mocker):
@@ -2338,9 +2346,7 @@ class TestMongoDBExpiredReapDiagnostics:
 
         assert backend.retrieve("expired-key") is None
 
-        collection.delete_one.assert_called_once_with(
-            {"key": "expired-key", "expireAt": expired_at}
-        )
+        _assert_conditional_reap(collection, "expired-key", expired_at)
         warning.assert_called_once()
 
     @pytest.mark.parametrize(

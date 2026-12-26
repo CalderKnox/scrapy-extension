@@ -1914,9 +1914,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 doc["expireAt"] = datetime.now(tz=UTC) + timedelta(seconds=ttl)
             with self._lease_generation("store") as generation:
                 generation.storage_collection.replace_one(
-                    {"key": key},
+                    {"key": _exact_string(key)},
                     doc,
                     upsert=True,
+                    collation=_IDENTIFIER_COLLATION,
                 )
         except (PyMongoError, BSONError, OverflowError) as e:
             msg = f"Failed to store key {key!r} in MongoDB: {e}"
@@ -1976,7 +1977,13 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             observed_expiry = _mapping_get(document, "expireAt", _MISSING)
             if observed_expiry is _MISSING or observed_expiry is _MALFORMED:
                 return True
-            storage_collection.delete_one({"key": key, "expireAt": observed_expiry})
+            storage_collection.delete_one(
+                {
+                    "key": _exact_string(key),
+                    "expireAt": {"$eq": observed_expiry, **_scalar_type("date")},
+                },
+                collation=_IDENTIFIER_COLLATION,
+            )
         except PyMongoError:
             # The expired snapshot is already logically absent and the caught
             # ordinary delete failure is best-effort.  Keep diagnostics from changing
@@ -2015,7 +2022,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("retrieve") as generation:
                 storage_collection = generation.storage_collection
-                result = storage_collection.find_one({"key": key})
+                result = storage_collection.find_one(
+                    {"key": _exact_string(key)}, collation=_IDENTIFIER_COLLATION
+                )
                 if result is None:
                     return None
                 if not _is_mapping_like(result):
@@ -2063,7 +2072,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         _validate_key_name(key, "key")
         try:
             with self._lease_generation("delete") as generation:
-                result = generation.storage_collection.delete_one({"key": key})
+                result = generation.storage_collection.delete_one(
+                    {"key": _exact_string(key)}, collation=_IDENTIFIER_COLLATION
+                )
                 deleted = _deleted_one_result(result)
         except PyMongoError as e:
             msg = f"Failed to delete key {key!r} in MongoDB: {e}"
@@ -2098,7 +2109,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             with self._lease_generation("check storage existence") as generation:
                 storage_collection = generation.storage_collection
                 result = storage_collection.find_one(
-                    {"key": key}, {"_id": 1, "expireAt": 1}
+                    {"key": _exact_string(key)},
+                    {"_id": 1, "expireAt": 1},
+                    collation=_IDENTIFIER_COLLATION,
                 )
                 if result is None:
                     return False
@@ -2140,7 +2153,11 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         try:
             with self._lease_generation("read storage TTL") as generation:
                 storage_collection = generation.storage_collection
-                result = storage_collection.find_one({"key": key}, {"expireAt": 1})
+                result = storage_collection.find_one(
+                    {"key": _exact_string(key)},
+                    {"expireAt": 1},
+                    collation=_IDENTIFIER_COLLATION,
+                )
                 if result is None:
                     return None
                 if not _is_mapping_like(result):
@@ -2186,7 +2203,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 storage_collection = generation.storage_collection
                 if prefix:
                     pattern = re.escape(prefix)
-                    storage_collection.delete_many({"key": {"$regex": f"^{pattern}"}})
+                    storage_collection.delete_many(
+                        {"key": {"$regex": f"^{pattern}", **_scalar_type("string")}},
+                        collation=_IDENTIFIER_COLLATION,
+                    )
                 else:
                     storage_collection.delete_many(
                         {"_id": {"$ne": _CAPABILITY_DOMAIN_MARKER_ID}}

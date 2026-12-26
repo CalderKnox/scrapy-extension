@@ -498,6 +498,46 @@ def test_set_add_duplicate_contract(mongo_backend, unique_prefix):
         mongo_backend.clear_set(key)
 
 
+@pytest.mark.parametrize("alias", ["case", "array"])
+@pytest.mark.parametrize("operation", ["read", "store", "delete", "prefix"])
+def test_storage_alias_cannot_access_or_replace_another_record(
+    mongo_backend, unique_prefix, alias, operation
+):
+    from scrapy_extension.exceptions import StorageError
+
+    with _collated_collection(mongo_backend, "storage_collection") as (
+        backend,
+        collection,
+    ):
+        key = f"{unique_prefix}:item.1"
+        other = f"{unique_prefix}:Item.1" if alias == "case" else [key]
+        record = {
+            "key": other,
+            "data": b"other",
+            "expireAt": datetime.now(tz=UTC) + timedelta(hours=1),
+        }
+        identity = collection.insert_one(record).inserted_id
+        assert collection.count_documents({"key": key}) == 1
+        if operation == "read":
+            observed = (backend.retrieve(key), backend.exists(key), backend.ttl(key))
+            assert observed == (None, False, None)
+        elif operation == "store":
+            with pytest.raises(StorageError, match="MongoDB storage store failed"):
+                backend.store(key, b"mine")
+        elif operation == "delete":
+            assert not backend.delete(key)
+        else:
+            backend.store(f"{key}:child", b"mine")
+            backend.store(f"{unique_prefix}:itemX1", b"sibling")
+            backend.clear_storage(prefix=key)
+            assert not backend.exists(f"{key}:child")
+            assert backend.retrieve(f"{unique_prefix}:itemX1") == b"sibling"
+        saved = collection.find_one({"_id": identity})
+        assert saved is not None
+        assert saved["key"] == other
+        assert saved["data"] == b"other"
+
+
 def test_storage_contract(mongo_backend, unique_prefix):
     """R32/R33: store/retrieve round-trip; exists; delete; retrieve-after-delete None."""
     key = f"{unique_prefix}:kv"

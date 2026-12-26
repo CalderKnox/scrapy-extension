@@ -25,6 +25,7 @@ import pytest
 from elasticsearch import NotFoundError, TransportError
 from kafka import TopicPartition
 from kafka.errors import KafkaError
+from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from redis.exceptions import RedisError
 
@@ -1536,10 +1537,17 @@ class _FakeMongoCollection:
         self.docs: dict[str, dict[str, Any]] = {}
 
     def replace_one(
-        self, filter_dict: dict[str, Any], doc: dict[str, Any], upsert: bool = False
+        self,
+        filter_dict: dict[str, Any],
+        doc: dict[str, Any],
+        *,
+        upsert: bool,
+        collation: Collation,
     ) -> SimpleNamespace:
-        del upsert
-        key = filter_dict["key"]
+        assert upsert
+        assert collation == Collation(locale="simple")
+        key = filter_dict["key"]["$eq"]
+        assert key == doc["key"]
         self.docs[key] = dict(doc)
         return SimpleNamespace(matched_count=1, modified_count=1)
 
@@ -1547,33 +1555,39 @@ class _FakeMongoCollection:
         self,
         filter_dict: dict[str, Any],
         projection: dict[str, Any] | None = None,
+        *,
+        collation: Collation,
     ) -> dict[str, Any] | None:
-        del projection
-        key = filter_dict.get("key")
-        if not isinstance(key, str):
-            return None
-        doc = self.docs.get(key)
+        assert collation == Collation(locale="simple")
+        doc = self.docs.get(filter_dict["key"]["$eq"])
         if doc is None:
             return None
-        if "expireAt" in filter_dict and doc.get("expireAt") != filter_dict["expireAt"]:
-            return None
-        return dict(doc)
+        if projection is None:
+            return dict(doc)
+        return {key: value for key, value in doc.items() if projection.get(key)}
 
-    def delete_one(self, filter_dict: dict[str, Any]) -> SimpleNamespace:
-        key = filter_dict.get("key")
-        if not isinstance(key, str):
-            return SimpleNamespace(deleted_count=0)
+    def delete_one(
+        self, filter_dict: dict[str, Any], *, collation: Collation
+    ) -> SimpleNamespace:
+        assert collation == Collation(locale="simple")
+        key = filter_dict["key"]["$eq"]
         doc = self.docs.get(key)
         if doc is None:
             return SimpleNamespace(deleted_count=0)
-        if "expireAt" in filter_dict and doc.get("expireAt") != filter_dict["expireAt"]:
+        if (
+            "expireAt" in filter_dict
+            and doc.get("expireAt") != filter_dict["expireAt"]["$eq"]
+        ):
             return SimpleNamespace(deleted_count=0)
         del self.docs[key]
         return SimpleNamespace(deleted_count=1)
 
-    def delete_many(self, filter_dict: dict[str, Any]) -> SimpleNamespace:
+    def delete_many(
+        self, filter_dict: dict[str, Any], *, collation: Collation | None = None
+    ) -> SimpleNamespace:
         key_filter = filter_dict.get("key")
         if isinstance(key_filter, dict) and "$regex" in key_filter:
+            assert collation == Collation(locale="simple")
             prefix = str(key_filter["$regex"]).lstrip("^").replace("\\", "")
             matched = [key for key in self.docs if key.startswith(prefix)]
         elif key_filter is None:

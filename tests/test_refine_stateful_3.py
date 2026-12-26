@@ -681,30 +681,51 @@ class _FakeMongoCollection:
     def create_index(self, *_args: Any, **_kwargs: Any) -> str:
         return "index"
 
+    @staticmethod
+    def _matches(
+        document: dict[str, Any], query: dict[str, Any], collation: Any
+    ) -> bool:
+        assert collation == mongodb_module.Collation(locale="simple")
+        return all(
+            document.get(field) == predicate["$eq"]
+            for field, predicate in query.items()
+        )
+
     def replace_one(
         self,
         filter_spec: dict[str, Any],
         document: dict[str, Any],
         *,
         upsert: bool = False,
+        collation: Any,
     ) -> Any:
         for index, existing in enumerate(self.documents):
-            if all(existing.get(key) == value for key, value in filter_spec.items()):
+            if self._matches(existing, filter_spec, collation):
                 self.documents[index] = dict(document)
                 return SimpleNamespace(modified_count=1, upserted_id=None)
         if upsert:
             self.documents.append(dict(document))
         return SimpleNamespace(modified_count=0, upserted_id=None)
 
-    def find_one(self, filter_spec: dict[str, Any]) -> dict[str, Any] | None:
+    def find_one(
+        self,
+        filter_spec: dict[str, Any],
+        projection: dict[str, int] | None = None,
+        *,
+        collation: Any,
+    ) -> dict[str, Any] | None:
         for document in self.documents:
-            if all(document.get(key) == value for key, value in filter_spec.items()):
-                return dict(document)
+            if self._matches(document, filter_spec, collation):
+                if projection is None:
+                    return dict(document)
+                return {
+                    key: value for key, value in document.items() if projection.get(key)
+                }
         return None
 
-    def delete_one(self, filter_spec: dict[str, Any]) -> Any:
+    def delete_one(self, filter_spec: dict[str, Any], *, collation: Any) -> Any:
         for index, document in enumerate(self.documents):
-            if all(document.get(key) == value for key, value in filter_spec.items()):
+            if self._matches(document, filter_spec, collation):
                 self.documents.pop(index)
                 return SimpleNamespace(deleted_count=1)
         return SimpleNamespace(deleted_count=0)
