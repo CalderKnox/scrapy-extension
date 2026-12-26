@@ -210,6 +210,28 @@ def test_redis_storage_boundary_accepts_public_keyword_data(mocker: Any) -> None
     client.set.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param("payload", id="text"),
+        pytest.param(bytearray(b"payload"), id="bytearray"),
+        pytest.param(memoryview(b"payload"), id="memoryview"),
+        pytest.param(123, id="integer"),
+        pytest.param(None, id="none"),
+    ],
+)
+def test_redis_storage_boundary_rejects_nonbinary_data_before_io(
+    mocker: Any, payload: object
+) -> None:
+    backend, client = _connected_backend(mocker)
+
+    with pytest.raises(TypeError, match=r"^data must be bytes$"):
+        backend.store("key", payload)  # type: ignore[arg-type]
+
+    client.set.assert_not_called()
+    client.setex.assert_not_called()
+
+
 def test_redis_direct_set_and_storage_boundaries_preserve_base_exception_identity(
     mocker: Any,
 ) -> None:

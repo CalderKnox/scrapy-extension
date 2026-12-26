@@ -33,6 +33,7 @@ from scrapy_extension.backends._optional import (
     _optional_dependency_install_hint,
 )
 from scrapy_extension.backends._redaction import _redact
+from scrapy_extension.backends._untrusted import safe_issubclass as _safe_issubclass
 from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -245,6 +246,13 @@ def _validate_queue_name_argument(
     _validate_key_name(queue_name, "queue_name")
 
 
+def _validate_binary_payload(value: object, name: str) -> None:
+    """Reject values Redis would encode but this API cannot promise to restore."""
+    value_type = type(value)
+    if not _safe_issubclass(value_type, bytes):
+        raise TypeError(f"{name} must be bytes")
+
+
 def _validate_queue_push_arguments(
     _backend: object,
     queue_name: str,
@@ -288,9 +296,9 @@ def _validate_store_arguments(
     **_kwargs: Any,
 ) -> None:
     """Validate Redis storage write inputs outside the terminal boundary."""
-    del data
     _validate_key_name(key, "key")
     _validate_ttl(ttl)
+    _validate_binary_payload(data, "data")
 
 
 def _validate_storage_key_argument(
