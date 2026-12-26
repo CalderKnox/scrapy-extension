@@ -16,7 +16,7 @@ from pymongo.collation import Collation
 from scrapy_extension.backends.mongodb import (
     MongoDBBackend,
     _active_queue_filter,
-    _is_valid_queue_result,
+    _queue_result_payload,
 )
 from scrapy_extension.exceptions import QueueError
 from scrapy_extension.settings import MongoDBSettings
@@ -72,7 +72,7 @@ class _AtomicQueueCollection:
             candidates = [
                 document
                 for document in self.documents
-                if _is_valid_queue_result(document, _QUEUE)
+                if _queue_result_payload(document, _QUEUE) is not None
             ]
             if not candidates:
                 return None
@@ -93,7 +93,7 @@ class _AtomicQueueCollection:
             return min(
                 limit,
                 sum(
-                    _is_valid_queue_result(document, _QUEUE)
+                    _queue_result_payload(document, _QUEUE) is not None
                     for document in self.documents
                 ),
             )
@@ -383,13 +383,18 @@ def test_push_rebuilds_bson_encoding_failures_without_document_graph(
         trace = trace.tb_next
 
 
-def test_pop_query_is_strict_and_accepts_bson_binary_result(mocker: Any) -> None:
+@pytest.mark.parametrize("value", [b"", b"payload"])
+def test_pop_query_is_strict_and_accepts_bson_binary_result(
+    mocker: Any, value: bytes
+) -> None:
     collection = mocker.MagicMock()
-    document = _valid_document("binary", Binary(b"payload", subtype=128))
+    document = _valid_document("binary", Binary(value, subtype=128))
     collection.find_one_and_delete.return_value = document
     backend = _backend(mocker, collection)
 
-    assert backend.pop(_QUEUE) == b"payload"
+    payload = backend.pop(_QUEUE)
+    assert type(payload) is bytes
+    assert payload == value
 
     query = collection.find_one_and_delete.call_args.args[0]
     assert query["queue_name"]["$eq"] == _QUEUE

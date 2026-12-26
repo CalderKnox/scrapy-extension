@@ -7,6 +7,7 @@ validation, diagnostic-probe isolation, and reply handling under a live lease.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -42,8 +43,8 @@ from scrapy_extension.backends.elasticsearch import (
 from scrapy_extension.backends.mongodb import (
     MongoDBBackend,
     _coerce_bytes_like,
-    _is_valid_queue_result,
     _mapping_get,
+    _queue_result_payload,
 )
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -732,7 +733,7 @@ def test_mongodb_queue_result_validator_rejects_bad_priority(
         "priority": priority,
         "created_at": datetime.now(tz=UTC),
     }
-    assert _is_valid_queue_result(result, "jobs") is False
+    assert _queue_result_payload(result, "jobs") is None
     if hostile is not None:
         assert hostile.calls == []
 
@@ -768,14 +769,18 @@ def test_mongodb_queue_result_priority_subclasses_avoid_python_hooks() -> None:
         "created_at": datetime.now(tz=UTC),
     }
     hostile_float = _HostileFloat(1.5)
-    assert _is_valid_queue_result({**base, "priority": hostile_float}, "jobs") is True
-    hostile_int = _HostileIntPriority(2)
-    assert _is_valid_queue_result({**base, "priority": hostile_int}, "jobs") is True
     assert (
-        _is_valid_queue_result(
+        _queue_result_payload({**base, "priority": hostile_float}, "jobs") == b"payload"
+    )
+    hostile_int = _HostileIntPriority(2)
+    assert (
+        _queue_result_payload({**base, "priority": hostile_int}, "jobs") == b"payload"
+    )
+    assert (
+        _queue_result_payload(
             {**base, "priority": 1.5, "created_at": _HostileDate(2026, 1, 1)}, "jobs"
         )
-        is False
+        is None
     )
 
 
@@ -808,7 +813,7 @@ def test_mongodb_queue_result_validator_accepts_bson_binary_and_safe_dict() -> N
         "priority": Decimal128("1.5"),
         "created_at": datetime.now(tz=UTC),
     }
-    assert _is_valid_queue_result(result, "jobs") is True
+    assert _queue_result_payload(_HostileDict(result), "jobs") == b"payload"
     assert _coerce_bytes_like(Binary(b"payload", subtype=128)) == b"payload"
     assert _mapping_get(_HostileDict(result), "queue_name") == "jobs"
 
@@ -2096,21 +2101,37 @@ def test_es_storage_expiry_rejects_arbitrary_non_string_or_unparseable(
 
 @settings(max_examples=80, deadline=None, derandomize=True)
 @given(
-    st.dictionaries(
-        st.sampled_from(["queue_name", "item", "priority", "created_at"]),
-        st.one_of(
-            _SCALARS,
-            st.datetimes(timezones=st.just(UTC)),
-            st.builds(bytes),
+    st.one_of(
+        st.dictionaries(
+            st.sampled_from(["queue_name", "item", "priority", "created_at"]),
+            st.one_of(_SCALARS, st.datetimes(timezones=st.just(UTC)), st.just("jobs")),
+            max_size=4,
         ),
-        max_size=4,
+        st.fixed_dictionaries(
+            {
+                "queue_name": st.just("jobs"),
+                "item": st.binary(max_size=20),
+                "priority": st.integers(),
+                "created_at": st.datetimes(timezones=st.just(UTC)),
+            }
+        ),
     )
 )
 def test_mongodb_queue_result_validator_never_raises_on_arbitrary_mappings(
     result: dict[str, object],
 ) -> None:
-    if _is_valid_queue_result(result, "jobs"):
-        assert result["queue_name"] == "jobs"
-        assert _coerce_bytes_like(result["item"]) is not None
+    payload = _queue_result_payload(result, "jobs")
+    priority = result.get("priority")
+    if (
+        result.get("queue_name") == "jobs"
+        and type(result.get("item")) is bytes
+        and type(result.get("created_at")) is datetime
+        and (
+            type(priority) is int
+            or (type(priority) is float and math.isfinite(priority))
+        )
+    ):
+        assert type(payload) is bytes
+        assert payload == result["item"]
     else:
-        assert _is_valid_queue_result(result, "jobs") is False
+        assert payload is None

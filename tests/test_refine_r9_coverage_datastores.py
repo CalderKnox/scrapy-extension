@@ -31,8 +31,8 @@ from scrapy_extension.backends.elasticsearch import (
 from scrapy_extension.backends.mongodb import (
     MongoDBBackend,
     _coerce_bytes_like,
-    _is_valid_queue_result,
     _mapping_get,
+    _queue_result_payload,
 )
 from scrapy_extension.exceptions import (
     BackendConnectionError,
@@ -356,37 +356,27 @@ def test_mongodb_safe_issubclass_and_mapping_get_cover_exception_guards() -> Non
     assert _mapping_get({}, [], default=[]) is mongo_module._MALFORMED  # type: ignore[arg-type]
 
 
-def test_mongodb_byte_like_coercion_covers_bytearray_and_exception_paths(
+def test_mongodb_byte_like_coercion_reads_only_real_binary_contents(
     mocker: Any,
 ) -> None:
-    class _BytesSubclass(bytes):
-        pass
+    from tests._binary_payload import HookedBytes
 
-    class _ByteArraySubclass(bytearray):
-        pass
+    class HookedBytearray(bytearray):
+        def __bytes__(self) -> bytes:
+            return b"alias"
 
-    class _BytesCandidate:
-        pass
+        def __buffer__(self, flags: int) -> memoryview:
+            return memoryview(b"alias")
 
-    class _ByteArrayCandidate:
-        pass
+    for factory in (bytearray, HookedBytes, HookedBytearray):
+        payload = _coerce_bytes_like(factory(b"payload"))
+        assert type(payload) is bytes
+        assert payload == b"payload"
 
-    assert _coerce_bytes_like(bytearray(b"payload")) == b"payload"
-    assert _coerce_bytes_like(_BytesSubclass(b"payload")) == b"payload"
-    assert _coerce_bytes_like(_ByteArraySubclass(b"payload")) == b"payload"
-
-    original = mongo_module._safe_issubclass
-
-    def patched(value_type: type[object], expected: Any) -> bool:
-        if value_type is _BytesCandidate and expected is bytes:
-            return True
-        if value_type is _ByteArrayCandidate and expected is bytearray:
-            return True
-        return original(value_type, expected)
-
-    mocker.patch.object(mongo_module, "_safe_issubclass", side_effect=patched)
-    assert _coerce_bytes_like(_BytesCandidate()) is None
-    assert _coerce_bytes_like(_ByteArrayCandidate()) is None
+    for reported_type in (bytes, bytearray):
+        impostor = mocker.Mock(spec=reported_type)
+        assert isinstance(impostor, reported_type)
+        assert _coerce_bytes_like(impostor) is None
 
 
 def test_mongodb_queue_result_priority_covers_decimal_and_subclass_exceptions(
@@ -399,11 +389,11 @@ def test_mongodb_queue_result_priority_covers_decimal_and_subclass_exceptions(
     }
     malformed_decimal = object.__new__(Decimal128)
     assert (
-        _is_valid_queue_result(
+        _queue_result_payload(
             {**base, "priority": malformed_decimal},
             "jobs",
         )
-        is False
+        is None
     )
 
     class _IntPriorityCandidate:
@@ -423,12 +413,12 @@ def test_mongodb_queue_result_priority_covers_decimal_and_subclass_exceptions(
 
     mocker.patch.object(mongo_module, "_safe_issubclass", side_effect=patched)
     assert (
-        _is_valid_queue_result({**base, "priority": _IntPriorityCandidate()}, "jobs")
-        is False
+        _queue_result_payload({**base, "priority": _IntPriorityCandidate()}, "jobs")
+        is None
     )
     assert (
-        _is_valid_queue_result({**base, "priority": _FloatPriorityCandidate()}, "jobs")
-        is False
+        _queue_result_payload({**base, "priority": _FloatPriorityCandidate()}, "jobs")
+        is None
     )
 
 
@@ -445,18 +435,54 @@ def test_mongodb_ping_response_handles_huge_numeric_overflow() -> None:
     assert MongoDBBackend._ping_response_succeeded(huge) is False
 
 
-def test_mongodb_pop_rejects_second_coercion_failure_after_validation_passes(
+def test_mongodb_pop_returns_the_first_immutable_snapshot(mocker: Any) -> None:
+    backend = _mongo_backend(mocker)
+    queue = backend._queue_collection
+    assert queue is not None
+    source = bytearray(b"payload")
+    queue.find_one_and_delete.return_value = {
+        "queue_name": "jobs",
+        "item": source,
+        "priority": 0,
+        "created_at": datetime.now(tz=UTC),
+    }
+    coerce = mongo_module._coerce_bytes_like
+
+    def freeze_then_mutate(value: object) -> bytes | None:
+        snapshot = coerce(value)
+        source.clear()
+        return snapshot
+
+    freeze = mocker.patch.object(
+        mongo_module, "_coerce_bytes_like", side_effect=freeze_then_mutate
+    )
+    payload = backend.pop("jobs")
+    assert type(payload) is bytes
+    assert payload == b"payload"
+    freeze.assert_called_once()
+
+
+def test_mongodb_pop_rejects_conversion_failure_after_valid_metadata(
     mocker: Any,
 ) -> None:
     backend = _mongo_backend(mocker)
     queue = backend._queue_collection
     assert queue is not None
-    queue.find_one_and_delete.return_value = {"item": "not-bytes"}
-    mocker.patch.object(mongo_module, "_is_valid_queue_result", return_value=True)
+    queue.find_one_and_delete.return_value = {
+        "queue_name": "jobs",
+        "item": b"payload",
+        "priority": 0,
+        "created_at": datetime.now(tz=UTC),
+    }
+    convert = mocker.patch.object(
+        mongo_module, "_raw_bytes", side_effect=TypeError("private payload")
+    )
 
     with pytest.raises(QueueError) as exc_info:
         backend.pop("jobs")
 
+    convert.assert_called_once_with(b"payload")
+    assert exc_info.value.__context__ is None
     assert str(exc_info.value) == mongo_module._MONGODB_QUEUE_POP_ERROR
     assert exc_info.value.operation == "pop"
 

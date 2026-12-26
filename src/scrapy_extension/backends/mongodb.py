@@ -181,23 +181,10 @@ def _bson_payload(value: bytes) -> bytes:
 
 def _coerce_bytes_like(value: object) -> bytes | None:
     """Return an exact bytes copy for supported byte payloads, or None."""
-    value_type = type(value)
-    if value_type is bytes:
-        return cast(bytes, value)
-    if value_type is bytearray:
-        return bytes(cast(bytearray, value))
-    if _safe_issubclass(value_type, bytes):
-        try:
-            return bytes.__bytes__(cast(bytes, value))
-        except Exception:
-            return None
-    if _safe_issubclass(value_type, bytearray):
-        try:
-            segment = bytearray.__getitem__(cast(bytearray, value), slice(None))
-            return bytes(segment) if type(segment) is bytearray else None
-        except Exception:
-            return None
-    return None
+    try:
+        return _raw_bytes(value)
+    except TypeError:
+        return None
 
 
 def _deleted_one_result(result: object) -> bool | None:
@@ -337,41 +324,42 @@ def _active_queue_filter(queue_name: str) -> dict[str, Any]:
     }
 
 
-def _is_valid_queue_result(result: object, queue_name: str) -> bool:
-    """Defensively verify the driver's result obeys the server query schema."""
+def _queue_result_payload(result: object, queue_name: str) -> bytes | None:
+    """Validate a returned record and freeze its payload once; empty bytes are valid."""
     if not _is_mapping_like(result):
-        return False
-    payload = _mapping_get(result, "item")
-    priority = _mapping_get(result, "priority")
-    created_at = _mapping_get(result, "created_at")
-    result_queue_name = _mapping_get(result, "queue_name")
+        return None
+    owner = _mapping_get(result, "queue_name")
     if (
-        type(result_queue_name) is not str
-        or result_queue_name != queue_name
-        or _coerce_bytes_like(payload) is None
-        or type(created_at) is not datetime
+        type(owner) is not str
+        or owner != queue_name
+        or type(_mapping_get(result, "created_at")) is not datetime
+        or not _is_valid_queue_priority(_mapping_get(result, "priority"))
     ):
+        return None
+    return _coerce_bytes_like(_mapping_get(result, "item"))
+
+
+def _is_valid_queue_priority(priority: object) -> bool:
+    """Accept finite BSON numbers without consulting subclass conversion hooks."""
+    if type(priority) is bool:
         return False
-    priority_type = type(priority)
-    if priority_type is bool:
-        return False
-    if priority_type is int:
+    if type(priority) is int:
         return True
-    if priority_type is float:
+    if type(priority) is float:
         return math.isfinite(priority)
-    if priority_type is Decimal128:
+    if type(priority) is Decimal128:
         try:
             return Decimal128.to_decimal(priority).is_finite()
         except Exception:
             return False
-    if _safe_issubclass(priority_type, int):
+    if _safe_issubclass(type(priority), int):
         try:
-            return math.isfinite(int.__int__(priority))
+            return math.isfinite(int.__int__(cast(int, priority)))
         except Exception:
             return False
-    if _safe_issubclass(priority_type, float):
+    if _safe_issubclass(type(priority), float):
         try:
-            return math.isfinite(float.__float__(priority))
+            return math.isfinite(float.__float__(cast(float, priority)))
         except Exception:
             return False
     return False
@@ -1618,15 +1606,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 )
                 if result is None:
                     return None
-                if not _is_valid_queue_result(result, queue_name):
-                    # A conforming server cannot return a non-matching document. Treat
-                    # a driver/plugin contract violation as a static backend failure
-                    # rather than indexing malformed data or exposing its diagnostics.
-                    raise QueueError(
-                        "MongoDB returned a malformed queue record.", operation="pop"
-                    )
-                payload = _coerce_bytes_like(_mapping_get(result, "item"))
+                payload = _queue_result_payload(result, queue_name)
                 if payload is None:
+                    # A returned document that violates the query is a driver
+                    # failure, not an empty queue.
                     raise QueueError(
                         "MongoDB returned a malformed queue record.", operation="pop"
                     )
