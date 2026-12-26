@@ -1277,6 +1277,7 @@ def test_set_operation_return_contracts(mocker: Any, backend_name: str) -> None:
                 SimpleNamespace(deleted_count=0),
             ]
             member = {"set_name": "seen", "item_hash": _hash_item(b"item")}
+            collection.with_options.return_value.find_one.return_value = member
             collection.find_one.side_effect = [member, None]
             collection.count_documents.return_value = 3
             assert backend.add("seen", b"item") is True

@@ -1709,35 +1709,44 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             item: Item to add (bytes).
 
         Returns:
-            True if added, False if already existed.
+            True if added, False if the primary confirms the exact member.
 
         Raises:
             ValueError: If set_name contains invalid characters.
+            BackendConnectionError: If the insert fails or a conflict cannot be confirmed.
         """
         _validate_key_name(set_name, "set_name")
+        item_hash = _hash_item(item)
         doc = {
             "set_name": set_name,
-            "item_hash": _hash_item(item),
+            "item_hash": item_hash,
             "item": item,
             "created_at": datetime.now(tz=UTC),
         }
         try:
             with self._lease_generation("add to set") as generation:
-                generation.set_collection.insert_one(doc)
-        except DuplicateKeyError:
-            return False
+                collection = generation.set_collection
+                try:
+                    collection.insert_one(doc)
+                except DuplicateKeyError:
+                    pass
+                else:
+                    return True
+
+                # Any unique index can reject an insert. Do not suppress a
+                # request unless the primary confirms this exact member.
+                primary = collection.with_options(
+                    read_preference=ReadPreference.PRIMARY
+                )
+                if not _has_set_member(primary, set_name, item_hash):
+                    raise BackendConnectionError(
+                        _MONGODB_SET_ADD_ERROR, backend_type="mongodb"
+                    )
+                return False
         except (PyMongoError, BSONError) as e:
-            # R-dupe-1 (option b): wrap operational driver/encoding failures so
-            # BackendDupeFilter's graceful-degradation arm catches
-            # BackendConnectionError (degrade to not-seen) instead of crashing the
-            # crawl. DuplicateKeyError (the "already existed" signal) stays first
-            # so it still returns False. DocumentTooLarge is a BSONError, not a
-            # PyMongoError, so both families must be classified here.
             raise BackendConnectionError(
-                f"MongoDB set add failed for {set_name!r}: {e}", backend_type="mongodb"
+                _MONGODB_SET_ADD_ERROR, backend_type="mongodb"
             ) from e
-        else:
-            return True
 
     @set_operation_error_boundary(
         _MONGODB_SET_REMOVE_ERROR,

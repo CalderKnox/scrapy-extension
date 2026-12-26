@@ -1270,11 +1270,8 @@ def test_mongodb_backend_set_operations(mocker):
 
 
 def test_mongodb_set_add_wraps_pymongo_error(mocker):
-    """R-dupe-1 (option b): a transient PyMongoError during set add is wrapped as
-    BackendConnectionError so BackendDupeFilter degrades instead of crashing.
-    DuplicateKeyError (the 'already existed' signal) still returns False -- it's a
-    success signal, NOT wrapped."""
-    from pymongo.errors import DuplicateKeyError, PyMongoError
+    """Transient driver failures let BackendDupeFilter degrade rather than crash."""
+    from pymongo.errors import PyMongoError
 
     from scrapy_extension.exceptions import BackendConnectionError
 
@@ -1291,10 +1288,7 @@ def test_mongodb_set_add_wraps_pymongo_error(mocker):
         backend.add("test_set", b"item")
     assert exc_info.value.backend_type == "mongodb"
 
-    # DuplicateKeyError (the 'already existed' signal) still returns False,
-    # NOT wrapped — it is a success signal, not a transient error.
-    mock_collection.insert_one.side_effect = DuplicateKeyError("dup")
-    assert backend.add("test_set", b"item") is False
+    mock_collection.with_options.assert_not_called()
 
 
 def test_mongodb_backend_set_remove(mocker):
@@ -2043,8 +2037,10 @@ def test_mongodb_backend_pop_returns_none_when_empty(mocker):
 
 
 def test_mongodb_backend_add_returns_false_on_duplicate_key(mocker):
-    """Test add returns False when DuplicateKeyError is raised."""
+    """Only the matching member proves this conflict is a duplicate."""
     from pymongo.errors import DuplicateKeyError
+
+    from scrapy_extension.backends.base import _hash_item
 
     config = MongoDBSettings()
     backend = MongoDBBackend(config)
@@ -2054,6 +2050,11 @@ def test_mongodb_backend_add_returns_false_on_duplicate_key(mocker):
     mock_collection = mocker.MagicMock()
     backend._set_collection = mock_collection
     mock_collection.insert_one.side_effect = DuplicateKeyError("duplicate")
+    primary = mock_collection.with_options.return_value
+    primary.find_one.return_value = {
+        "set_name": "test_set",
+        "item_hash": _hash_item(b"duplicate_item"),
+    }
 
     result = backend.add("test_set", b"duplicate_item")
     assert result is False

@@ -55,6 +55,39 @@ def _assert_lifecycle_lock_free(backend: MongoDBBackend) -> None:
     assert not contender.is_alive()
 
 
+def test_duplicate_check_finishes_on_the_inserting_generation(mocker: Any) -> None:
+    from pymongo import ReadPreference
+    from pymongo.errors import DuplicateKeyError
+
+    backend, client, _queue, _storage = _injected_backend(mocker)
+    sets = backend._set_collection
+    primary = sets.with_options.return_value
+    inserted = threading.Event()
+    release = threading.Event()
+    results = []
+
+    def conflict(document):
+        primary.find_one.return_value = document
+        inserted.set()
+        assert release.wait(timeout=2)
+        raise DuplicateKeyError("conflict")
+
+    sets.insert_one.side_effect = conflict
+    adding = _thread(lambda: results.append(backend.add("seen", b"item")))
+    assert inserted.wait(timeout=2)
+    disconnecting = _thread(backend.disconnect)
+    _wait_for_disconnect_entry(backend)
+    client.close.assert_not_called()
+    release.set()
+    adding.join(timeout=2)
+    disconnecting.join(timeout=2)
+
+    assert results == [False]
+    sets.with_options.assert_called_once_with(read_preference=ReadPreference.PRIMARY)
+    primary.find_one.assert_called_once()
+    client.close.assert_called_once_with()
+
+
 def test_pop_delete_lease_keeps_pool_open_until_delete_finishes(mocker: Any) -> None:
     backend, client, queue_collection, _storage_collection = _injected_backend(mocker)
     delete_entered = threading.Event()

@@ -445,6 +445,7 @@ def test_set_operations_ignore_case_variants(mongo_backend, unique_prefix, opera
 @pytest.mark.parametrize("field", ["set_name", "item_hash"])
 def test_set_membership_requires_scalar_fields(mongo_backend, unique_prefix, field):
     from scrapy_extension.backends.base import _hash_item
+    from scrapy_extension.exceptions import BackendConnectionError
 
     name = f"{unique_prefix}:set"
     collection = mongo_backend._set_collection
@@ -453,6 +454,8 @@ def test_set_membership_requires_scalar_fields(mongo_backend, unique_prefix, fie
     identity = collection.insert_one(document).inserted_id
     try:
         assert not mongo_backend.contains(name, b"other")
+        with pytest.raises(BackendConnectionError, match="MongoDB set add failed"):
+            mongo_backend.add(name, b"other")
         assert not mongo_backend.remove(name, b"other")
         assert mongo_backend.set_len(name) == 0
         assert collection.count_documents({"_id": identity}) == 1
@@ -462,14 +465,27 @@ def test_set_membership_requires_scalar_fields(mongo_backend, unique_prefix, fie
         collection.delete_one({"_id": identity})
 
 
-def test_set_add_duplicate_contract(mongo_backend, unique_prefix):
-    """R31: add() True (new) then False (duplicate) via the unique (set_name, item_hash) index.
+@pytest.mark.parametrize("conflict", ["collation", "extra_index"])
+def test_set_conflict_does_not_prove_membership(mongo_backend, unique_prefix, conflict):
+    from scrapy_extension.exceptions import BackendConnectionError
 
-    The unique index is created in ``connect()._create_indexes`` (lines
-    317-319). Without it, ``DuplicateKeyError`` never fires and duplicates
-    would silently accumulate. This pins that the index exists and ``add``
-    honors the SetBackend contract.
-    """
+    with _collated_collection(mongo_backend, "set_collection") as (backend, collection):
+        name = f"{unique_prefix}:seen"
+        if conflict == "extra_index":
+            collection.create_index("item_hash", unique=True)
+            other = f"{unique_prefix}:another"
+        else:
+            other = f"{unique_prefix}:Seen"
+        assert backend.add(other, b"item")
+        assert not backend.add(other, b"item")
+        with pytest.raises(BackendConnectionError, match="MongoDB set add failed"):
+            backend.add(name, b"item")
+        assert not backend.contains(name, b"item")
+        assert backend.contains(other, b"item")
+
+
+def test_set_add_duplicate_contract(mongo_backend, unique_prefix):
+    """The unique compound index rejects a second insert of the same member."""
     key = f"{unique_prefix}:set"
     fingerprint = b"request-fingerprint-abc"
 

@@ -277,8 +277,30 @@ def test_direct_mongodb_disconnected_operation_rebuilds_private_error_graph(
 def test_direct_mongodb_set_duplicate_still_returns_false(mocker: Any) -> None:
     backend, _queue_collection, set_collection, _storage_collection = _backend(mocker)
     set_collection.insert_one.side_effect = DuplicateKeyError(_MARKER)
+    primary = set_collection.with_options.return_value
+    primary.find_one.side_effect = lambda *_args, **_kwargs: (
+        set_collection.insert_one.call_args.args[0]
+    )
 
     assert backend.add(_MARKER, _MARKER.encode()) is False
+
+
+@pytest.mark.parametrize("reply", [None, {"item_hash": _MARKER}, PyMongoError(_MARKER)])
+def test_unconfirmed_set_collision_is_a_redacted_add_failure(
+    mocker: Any, reply
+) -> None:
+    backend, _queue, sets, _storage = _backend(mocker)
+    sets.insert_one.side_effect = DuplicateKeyError(_MARKER)
+    primary = sets.with_options.return_value
+    primary.find_one.side_effect = [reply]
+
+    with pytest.raises(BackendConnectionError) as caught:
+        backend.add(_MARKER, _MARKER.encode())
+
+    assert str(caught.value) == "MongoDB set add failed."
+    _assert_terminal_error_is_redacted(caught.value, _MARKER)
+    sets.insert_one.assert_called_once()
+    primary.find_one.assert_called_once()
 
 
 @pytest.mark.parametrize("operation_kind", ["queue", "set", "storage"])
