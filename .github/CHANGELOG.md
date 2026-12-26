@@ -18,7 +18,7 @@ successfully can still miss the existing backlog if its queue names changed.
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
 | MongoDB operators | Use consistent case for set names and storage keys. Check unique indexes before relying on two spellings. | [Diagnose write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) |
-| Direct backend callers | Use built-in `bytes` for queue items, set members and stored values. Review custom buffer exporters before rollout. | [Which payloads need attention?](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads) |
+| Direct backend callers | Keep existing built-in `bytes`. If a subclass supplies different content, serialize that content explicitly before the call. | [Which payloads need attention?](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
@@ -1131,6 +1131,15 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Direct backend calls use the underlying bytes.** Redis, Kafka, Pulsar,
+  RabbitMQ and MongoDB now normalize ordinary `bytes` subclasses before
+  publishing. A custom length could break Redis command framing, and a custom
+  type marker could cause MongoDB to reject a binary value.
+  - Redis uses the same bytes for set membership and for both permanent and
+    expiring storage writes.
+  - MongoDB applies it to storage too. Explicit `bson.binary.Binary` values
+    retain their subtype on write. Atomic pops now validate and return one
+    immutable payload instead of converting the same field twice.
 - **Queue and pipeline limits apply to the exact bytes used.** A custom
   `bytes` or `bytearray` subclass can no longer hide an oversized payload by
   reporting a shorter length. If monitoring interrupts an atomic pop, the queue

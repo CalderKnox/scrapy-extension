@@ -734,16 +734,21 @@ for failure handling and counters.
 
 ## Direct backend payloads
 
-**Keep records written from built-in `bytes`.** These input checks do not
-change queue names, member ID formats or stored value formats. Review only
-callers that relied on implicit conversion, custom buffer exports or mutation
-during a write.
+**No rewrite is needed for built-in `bytes`.** Queue names, member IDs and
+stored value formats are unchanged by these payload checks. If you call a
+backend directly, check what your writer passes:
 
-On Python 3.12 and later, a `bytes` or `bytearray` subclass can export different
-contents through `__buffer__`. Elasticsearch, Memcached and DynamoDB now use
-the underlying bytes instead. If the exported value was intentional, serialize
-it explicitly to plain `bytes` before the call. Compare earlier writes with
-the source of truth before deciding what to repair.
+| Input | What to do |
+|---|---|
+| A `bytes` subclass that changes its length or exported content | Serialize the intended value to plain `bytes` yourself. Bundled queues and storage backends use the underlying bytes, as do Redis set operations. |
+| A MongoDB value with a BSON subtype | Keep passing `bson.binary.Binary` to `push()` or `store()`. The subtype is preserved in MongoDB. `pop()` and `retrieve()` return plain `bytes`; set members still require built-in `bytes`. |
+| Text, structured data or a mutable buffer | Check the [queue](#direct-queue-payloads), [set](#set-members) or [storage](#storage-payloads) rules below. |
+
+**Check earlier writes only for affected callers.** For example, a custom
+length could prevent Redis from sending a command, while an alternate buffer
+export could change the bytes a driver received. Compare records with a trusted
+source before repairing them. Confirm whether a message was delivered before
+replaying it to avoid duplicates.
 
 ### Direct queue payloads
 
@@ -766,6 +771,7 @@ subclass reports a different length.
 ### Set members
 
 **Use the same serialized bytes for `add()`, `contains()` and `remove()`.**
+Redis treats a `bytes` subclass and its underlying bytes as the same member.
 MongoDB requires built-in `bytes`. If a disconnected client raises
 `TypeError("item must be bytes")`, fix the argument before reconnecting.
 
@@ -782,6 +788,11 @@ example, `store(key, text.encode("utf-8"))`) or use the serializer that matches
 your reader. Direct Memcached and DynamoDB writes still accept `bytearray`
 and `memoryview`, including slices. Other nonbinary inputs raise `TypeError`
 before either backend can replace a value.
+
+**Custom buffer exporters:** on Python 3.12 and later, a subclass can export
+alternate contents through `__buffer__`. Elasticsearch, Memcached and DynamoDB
+use the underlying contents of `bytes` and `bytearray` subclasses. If you want
+an alternate representation, pass it explicitly as plain `bytes`.
 
 **Check only entries written by affected callers.** Memcached may have stored
 an object's text representation. DynamoDB may contain a nonbinary `value`

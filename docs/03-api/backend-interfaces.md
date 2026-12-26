@@ -11,9 +11,12 @@
 - **Contract:** four **Stable** abstract base classes in
   `scrapy_extension.backends.base`, re-exported from the package root —
   `Backend` lifecycle, `QueueBackend`, `SetBackend`, and `StorageBackend`.
-  Queue and set payloads are already serialized `bytes`; genuine misses return
-  the documented `None`/`False` sentinel; SDK or transport failures raise typed
-  backend errors.
+  Genuine misses return the documented `None`/`False` sentinel; SDK or transport
+  failures raise typed backend errors.
+- **Payloads:** pass serialized built-in `bytes` for portable queue, set and
+  storage calls. To send a custom representation, produce it before the call.
+  See [direct backend payloads](../06-guides/user-guides/migration-guide.md#direct-backend-payloads)
+  for conversion examples and MongoDB's BSON subtype rules.
 - **Key limits:** logical queue, set, storage, and clear-prefix names must be
   exact built-in strings within each backend's grammar, anchored at the
   absolute end of the string (a trailing newline is rejected). Elasticsearch
@@ -87,17 +90,15 @@ Every backend inherits `Backend` and implements all of:
 
 **Pass serialized `bytes` to `push()`.** All eight bundled queues reject
 other types with `TypeError("item must be bytes")` before broker setup or I/O.
-A valid type does not guarantee a valid size:
+For ordinary `bytes` subclasses, they send or encode the underlying content,
+not a replacement from `__bytes__` or `__buffer__`. MongoDB also preserves
+[explicit BSON subtypes](#mongodb-direct-callers).
+
+**Check size separately.** Both limits below apply to the actual bytes, not
+the length reported by a subclass. A violation raises `QueueError` before sending:
 
 - **SQS:** send 1–786,432 raw bytes. The backend handles base64 encoding.
 - **RocketMQ:** stay within the `max_message_size` in effect when the connection opened.
-
-Both limits apply to the actual bytes, not the length reported by a subclass.
-A size violation raises `QueueError` before sending. Elasticsearch, SQS and
-RocketMQ also encode or send the underlying bytes of a `bytes` subclass, not
-a replacement supplied by a conversion hook. See
-[direct queue payloads](../06-guides/user-guides/migration-guide.md#direct-queue-payloads)
-for conversion examples.
 
 Every queue plugin implements the four abstract queue methods. **Atomic-pop
 plugins** (`requires_ack=False`) may inherit the acknowledgement defaults.
@@ -175,8 +176,11 @@ selection and deletion. It validates `timeout` but does not wait for arrivals,
 even with a positive value. `pop_with_ack()` returns `(item, None)`; `b""`
 is a delivery. Driver latency still applies.
 
-- **Push:** pass bytes. Other payload types raise `TypeError` before insertion.
-  Higher priority wins, then earlier creation time. Equal priorities and
+- **BSON subtypes:** `push()` and `store()` pass `bson.binary.Binary` values
+  through to PyMongo so it can write the subtype. Other `bytes` subclasses
+  become plain bytes before BSON encoding. `pop()` and `retrieve()` return the
+  payload as plain `bytes`, not the subtype.
+- **Push:** higher priority wins, then earlier creation time. Equal priorities and
   timestamps in the same BSON millisecond have no guaranteed order.
 - **Depth:** `queue_len()` uses the same eligibility rules as pop. A result of
   `100000` means **at least** that many eligible documents.
@@ -213,8 +217,12 @@ argument does not select a delivery.
 
 **Use built-in `bytes` for portable set membership.** All three bundled set
 backends reject text, numbers and `None` with `TypeError` before checking the
-connection. Fix the argument rather than retrying the connection. MongoDB
-requires the exact `bytes` type, not a subclass, `bytearray` or `memoryview`.
+connection. Fix the argument rather than retrying the connection.
+
+- **Redis** uses the underlying bytes for `add()`, `contains()` and `remove()`.
+  A subclass and plain `bytes` with the same contents identify one member.
+- **MongoDB** requires the exact `bytes` type, not a subclass, `bytearray` or
+  `memoryview`. This also excludes BSON `Binary` values.
 
 **Elasticsearch hashes and stores the same bytes.** `add()` takes one snapshot
 of the member for both the stored body and the SHA-256 digest. `contains()` and
@@ -247,16 +255,19 @@ malformed members with that scalar name, but leaves array-valued names alone.
 | `list_storage_keys` | `(prefix: str = "", *, limit: int = 1_000) -> list[str]` | Optional maintenance capability; the default raises `NotImplementedError`. No bundled backend currently implements it; only a third-party storage backend that provides bounded listing can support snapshot GC. |
 
 **Pass `bytes` to `store()` when targeting the shared interface.** On a hit,
-`retrieve()` returns `bytes`. Direct callers have these additional options:
+`retrieve()` returns `bytes`. All five bundled storage backends use the
+underlying contents of ordinary `bytes` subclasses. The differences are:
 
+- **Redis and MongoDB** require `bytes` with or without a TTL. MongoDB
+  preserves [explicit BSON subtypes](#mongodb-direct-callers) on write.
 - **Memcached and DynamoDB** also accept `bytearray` and `memoryview`, including
   strided views. They copy only the selected bytes. Other types raise `TypeError`
   before I/O.
 - **Elasticsearch** accepts C-contiguous buffers for direct storage writes, as
   it does for set members. This does not relax the `push()` contract.
 
-These three backends read the underlying contents of `bytes` and `bytearray`
-subclasses, ignoring custom `__bytes__` and `__buffer__` methods. See
+When `bytearray` is accepted, its underlying contents also take precedence over
+custom `__bytes__` and `__buffer__` methods. See
 [Direct backend payloads](../06-guides/user-guides/migration-guide.md#direct-backend-payloads)
 if your application relied on those conversions.
 
