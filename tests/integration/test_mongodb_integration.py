@@ -138,23 +138,27 @@ def test_byte_subclass_is_data_not_bson_metadata(mongo_backend, unique_prefix):
         mongo_backend.delete(key)
 
 
+@pytest.mark.parametrize("subtype", [3, 4, 128])
 def test_bson_subtype_survives_writes_but_reads_return_bytes(
-    mongo_backend, unique_prefix
+    mongo_backend, unique_prefix, subtype
 ):
     from bson.binary import Binary
 
     key = f"{unique_prefix}:subtype"
-    value = b"\x00raw\xff"
-    payload = Binary(value, subtype=128)
+    value = bytes(range(16)) if subtype in (3, 4) else b"\x00raw\xff"
+    payload = Binary(value, subtype=subtype)
     try:
         mongo_backend.push(key, payload)
         mongo_backend.store(key, payload)
         queued = mongo_backend._queue_collection.find_one({"queue_name": key})
         stored = mongo_backend._storage_collection.find_one({"key": key})
-        assert queued["item"].subtype == 128
-        assert stored["data"].subtype == 128
-        assert mongo_backend.pop(key) == value
-        assert mongo_backend.retrieve(key) == value
+        popped = mongo_backend.pop(key)
+        assert mongo_backend.pop(key) is None
+        for result in (popped, mongo_backend.retrieve(key)):
+            assert type(result) is bytes
+            assert result == value
+        assert queued["item"] == payload
+        assert stored["data"] == payload
     finally:
         mongo_backend.clear_queue(key)
         mongo_backend.delete(key)

@@ -1683,6 +1683,24 @@ def test_mongodb_backend_connect_generic_exception(mocker):
     assert exc_info.value.backend_type == "mongodb"
 
 
+@pytest.mark.parametrize(
+    ("representation", "subtype"),
+    [("standard", 4), ("pythonLegacy", 3), ("javaLegacy", 3), ("csharpLegacy", 3)],
+)
+def test_mongodb_uri_cannot_convert_binary_payloads_to_uuid(representation, subtype):
+    """Exercise the real URI/keyword merge and BSON codec without opening a socket."""
+    from bson import BSON, Binary
+    from pymongo import MongoClient
+
+    uri = f"mongodb://127.0.0.1:27017/?uuidRepresentation={representation}"
+    backend = MongoDBBackend(MongoDBSettings(uri=uri))
+    payload = Binary(bytes(range(16)), subtype=subtype)
+    with MongoClient(uri, connect=False, **backend._build_client_kwargs()) as client:
+        encoded = BSON.encode({"item": payload})
+        decoded = encoded.decode(codec_options=client.codec_options)
+    assert decoded["item"] == payload
+
+
 def test_mongodb_backend_build_client_kwargs_cached(mocker):
     """Test _build_client_kwargs returns cached copy on second call."""
     config = MongoDBSettings()

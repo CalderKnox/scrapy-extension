@@ -1005,6 +1005,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             "waitQueueTimeoutMS": snapshot.wait_queue_timeout_ms,
             "serverSelectionTimeoutMS": snapshot.server_selection_timeout_ms,
             "heartbeatFrequencyMS": snapshot.heartbeat_frequency_ms,
+            # Payloads are opaque bytes. Override URI UUID conversion before
+            # find_one_and_delete can return a UUID for an already-removed item.
+            "uuidRepresentation": "unspecified",
         }
 
         kwargs.update(self._write_concern_kwargs(snapshot))
