@@ -181,6 +181,8 @@ def test_set_add_duplicate_contract(es_backend, unique_prefix, refresh):
         assert es_backend.add(key, fingerprint) is False  # duplicate
         refresh()
         assert es_backend.set_len(key) == 1
+        assert es_backend.remove(key, fingerprint) is True
+        assert es_backend.contains(key, fingerprint) is False
     finally:
         es_backend.clear_set(key)
 

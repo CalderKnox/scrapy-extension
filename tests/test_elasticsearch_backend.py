@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import traceback
 from datetime import UTC, datetime, timedelta
 
@@ -742,6 +743,33 @@ class TestQueue:
 
 
 class TestSetCore:
+    @pytest.mark.parametrize("method", ["add", "contains", "remove"])
+    @pytest.mark.parametrize("item", ["text", 1, None])
+    def test_invalid_member_does_not_start_lazy_connection(self, mocker, method, item):
+        backend = ElasticSearchBackend(ElasticSearchSettings())
+        connect = mocker.patch.object(backend, "connect")
+
+        with pytest.raises(TypeError):
+            getattr(backend, method)(set_name="s", item=item)
+
+        connect.assert_not_called()
+
+    @pytest.mark.parametrize("item", [b"", b"\x00\xff"])
+    def test_member_identity_matches_existing_documents(self, mocker, item):
+        backend = _mock_backend(mocker)
+        backend._client.exists.return_value = True
+        digest = hashlib.sha256(item).hexdigest()
+        doc_id = f"s:{digest}"
+
+        assert backend.add("s", item) is True
+        indexed = backend._client.index.call_args.kwargs
+        assert indexed["id"] == doc_id
+        assert indexed["document"]["item_hash"] == digest
+        assert backend.contains("s", item) is True
+        assert backend._client.exists.call_args.kwargs["id"] == doc_id
+        assert backend.remove("s", item) is True
+        assert backend._client.delete.call_args.kwargs["id"] == doc_id
+
     def test_add_new(self, mocker):
         b = _mock_backend(mocker)
         assert b.add("s", b"item") is True

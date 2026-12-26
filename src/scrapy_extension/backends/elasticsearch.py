@@ -1928,17 +1928,11 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
 
     # ---- Set ----
 
-    def _set_doc_id(self, set_name: str, item: bytes) -> str:
-        """Generate document ID for set member.
-
-        Args:
-            set_name: Name of the set.
-            item: Item bytes.
-
-        Returns:
-            Document ID string.
-        """
-        return f"{set_name}:{hashlib.sha256(item).hexdigest()}"
+    @staticmethod
+    def _set_member_identity(set_name: str, item: bytes) -> tuple[str, str]:
+        """Derive the document ID and stored hash before a lease can connect."""
+        item_hash = hashlib.sha256(item).hexdigest()
+        return f"{set_name}:{item_hash}", item_hash
 
     @configuration_error_boundary(
         _ELASTICSEARCH_SET_REQUEST_ERROR,
@@ -1963,13 +1957,13 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if added, False if already existed.
 
         Raises:
+            TypeError: If item does not support the buffer protocol.
             ValueError: If set_name contains invalid characters.
         """
-        _validate_elasticsearch_name(set_name, "set_name")
-        doc_id = self._set_doc_id(set_name, item)
+        doc_id, item_hash = self._set_member_identity(set_name, item)
         doc = {
             "set_name": set_name,
-            "item_hash": hashlib.sha256(item).hexdigest(),
+            "item_hash": item_hash,
             "item": _b64encode(item),
             "created_at": datetime.now(tz=UTC).isoformat(),
         }
@@ -2033,15 +2027,14 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if removed, False if didn't exist.
 
         Raises:
+            TypeError: If item does not support the buffer protocol.
             ValueError: If set_name contains invalid characters.
         """
-        _validate_elasticsearch_name(set_name, "set_name")
+        doc_id, _ = self._set_member_identity(set_name, item)
         try:
             with self._lease_generation("remove") as generation:
                 return self._delete_by_id_on_generation(
-                    generation,
-                    generation.snapshot.set_index,
-                    self._set_doc_id(set_name, item),
+                    generation, generation.snapshot.set_index, doc_id
                 )
         except (TransportError, _ElasticSearchResponseError):
             raise SetOutcomeIndeterminateError(
@@ -2076,14 +2069,14 @@ class ElasticSearchBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             True if item exists in the set.
 
         Raises:
+            TypeError: If item does not support the buffer protocol.
             ValueError: If set_name contains invalid characters.
         """
-        _validate_elasticsearch_name(set_name, "set_name")
+        doc_id, _ = self._set_member_identity(set_name, item)
         try:
             with self._lease_generation("contains") as generation:
                 response = generation.client.exists(
-                    index=generation.snapshot.set_index,
-                    id=self._set_doc_id(set_name, item),
+                    index=generation.snapshot.set_index, id=doc_id
                 )
                 return _normalize_exists_response(response)
         except TransportError as e:
