@@ -39,6 +39,9 @@ from scrapy_extension.backends._untrusted import (
 from scrapy_extension.backends._untrusted import (
     safe_issubclass as _safe_issubclass,
 )
+from scrapy_extension.core.types import (
+    ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES as _ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES,
+)
 from scrapy_extension.core.types import normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
@@ -139,14 +142,6 @@ _ELASTICSEARCH_MUTATION_VIEW_ERROR = (
 )
 _ELASTICSEARCH_QUEUE_POP_MAX_ATTEMPTS = 3
 _ELASTICSEARCH_QUEUE_POISON_QUARANTINE_LIMIT = 32
-# Elasticsearch dynamically maps strings as ``text`` with a ``keyword``
-# subfield whose default ``ignore_above`` is 256. Longer values are absent from
-# the keyword index, so term/prefix queries on queue_name/set_name/key silently
-# stop matching. Storage keys are also used directly as ``_id`` (512-byte
-# limit), and set document IDs embed set_name plus a 64-character digest.
-# Reject oversize logical names before I/O with a static diagnostic instead of
-# accepting writes that later become invisible or unqueryable.
-_ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES = 256
 _MISSING = object()
 _MALFORMED = object()
 

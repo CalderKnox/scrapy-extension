@@ -19,7 +19,10 @@ from scrapy_extension.exceptions.base import _looks_sensitive_text
 
 __all__ = [
     "CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S",
+    "DYNAMODB_MAX_PARTITION_KEY_BYTES",
+    "ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES",
     "KEY_NAME_PATTERN",
+    "MEMCACHED_MAX_KEY_BYTES",
     "BackendType",
     "normalize_pop_timeout",
     "validate_key_name",
@@ -162,6 +165,14 @@ CIRCUIT_BREAKER_MAX_RESET_TIMEOUT_S: float = 3600.0
 # scheduler, dupefilter, pipeline, and snapshot layers validate through the
 # public leaf instead of reaching into ``backends.base`` privates.
 KEY_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
+
+# Snapshot manifests must fit the same logical key as a direct storage write.
+# Check this before writing any chunks, without importing optional drivers.
+DYNAMODB_MAX_PARTITION_KEY_BYTES = 2_048
+MEMCACHED_MAX_KEY_BYTES = 250
+# Elasticsearch uses logical names in keyword fields (ignore_above: 256).
+# The 512-byte document ID ceiling alone would allow unqueryable names.
+ELASTICSEARCH_MAX_LOGICAL_NAME_BYTES = 256
 
 _SAFE_DIAGNOSTIC_LABEL = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*\Z")
 

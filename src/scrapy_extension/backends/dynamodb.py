@@ -43,6 +43,9 @@ from scrapy_extension.backends._untrusted import (
     is_mapping_like as _is_mapping_like,
 )
 from scrapy_extension.backends._untrusted import mapping_get as _mapping_get_impl
+from scrapy_extension.core.types import (
+    DYNAMODB_MAX_PARTITION_KEY_BYTES as _DDB_MAX_PARTITION_KEY_BYTES,
+)
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
 try:
@@ -116,7 +119,6 @@ _DYNAMODB_STORAGE_CLEAR_ERROR = "DynamoDB storage clear failed."
 _DDB_NOT_FOUND_CODES = frozenset({"ResourceNotFoundException"})
 _DDB_INUSE_CODES = frozenset({"ResourceInUseException"})
 _DDB_CONDITION_FAILED_CODES = frozenset({"ConditionalCheckFailedException"})
-_DDB_MAX_PARTITION_KEY_BYTES = 2_048
 _DDB_MAX_ITEM_BYTES = 400 * 1_024
 _DDB_REVISION_ATTRIBUTE = "_scrapy_revision"
 _DDB_REVISION_BYTES = 32

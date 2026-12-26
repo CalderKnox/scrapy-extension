@@ -34,6 +34,9 @@ from scrapy_extension.backends._optional import (
     _is_missing_optional_dependency,
     _optional_dependency_install_hint,
 )
+from scrapy_extension.core.types import (
+    MEMCACHED_MAX_KEY_BYTES as _MEMCACHED_MAX_KEY_LENGTH_BYTES,
+)
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
 
 try:
@@ -162,11 +165,6 @@ def _validate_delete_response(response: object) -> bool:
     if type(response) is not bool:
         raise TypeError("Memcached delete returned a malformed response.")
     return response
-
-
-# Memcached rejects keys longer than 250 bytes server-side; fail fast on the
-# logical name instead of surfacing a driver error after the write is lost.
-_MEMCACHED_MAX_KEY_LENGTH_BYTES = 250
 
 
 def _validate_memcached_key(name: str, field_name: str = "key") -> None:

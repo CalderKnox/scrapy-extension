@@ -207,6 +207,20 @@ def test_storage_contract(es_backend, unique_prefix, refresh):
         es_backend.delete(key)
 
 
+def test_snapshot_at_logical_key_limit(es_backend, unique_prefix, refresh):
+    """The longest allowed manifest key supports a present, empty checkpoint."""
+    from scrapy_extension.queue.snapshot import SnapshotRepository
+
+    repository = SnapshotRepository(es_backend)
+    key = f"{unique_prefix}:snapshot:".ljust(256, "x")
+    try:
+        repository.commit(key, b"")
+        refresh()
+        assert repository.read(key).state == b""
+    finally:
+        es_backend.delete(key)
+
+
 def test_ttl_contract(es_backend, unique_prefix, refresh):
     """R5/R48: ttl() returns a positive int with TTL, None without / missing.
 

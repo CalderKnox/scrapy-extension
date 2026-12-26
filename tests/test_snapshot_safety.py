@@ -561,21 +561,27 @@ def test_legacy_read_logs_have_no_backend_exception_context(
     ("backend_type", "maximum_key_bytes"),
     [
         (BackendType.MEMCACHED, 250),
-        (BackendType.ELASTICSEARCH, 512),
+        (BackendType.ELASTICSEARCH, 256),
         (BackendType.DYNAMODB, 2_048),
     ],
 )
-def test_manifest_key_backend_limit_is_rejected_before_any_chunk_write(
+def test_manifest_key_backend_limit_is_rejected_before_storage_io(
     backend_type: BackendType, maximum_key_bytes: int
 ) -> None:
     storage = MagicMock()
     storage.backend_type = backend_type
     repository = SnapshotRepository(storage, max_bytes=64, chunk_bytes=4)
+    key = _SENSITIVE_VALID_KEY.ljust(maximum_key_bytes + 1, "k")
 
+    with pytest.raises(SnapshotRepositoryError, match="storage backend limit") as error:
+        repository.commit(key, b"state")
+    _assert_public_error_graph_isolated(error.value)
     with pytest.raises(SnapshotRepositoryError, match="storage backend limit"):
-        repository.commit("k" * (maximum_key_bytes + 1), b"state")
+        repository.read(key)
+    with pytest.raises(SnapshotRepositoryError, match="storage backend limit"):
+        repository.gc(key, quiescent=True)
 
-    storage.store.assert_not_called()
+    assert storage.method_calls == []
 
 
 def test_unknown_custom_backend_does_not_inherit_a_bundled_key_limit() -> None:
@@ -635,7 +641,7 @@ def test_dynamodb_contract_accepts_maximum_snapshot_chunk(mocker: Any) -> None:
     assert all(len(item["pk"].encode("utf-8")) <= 2_048 for item in items)
 
 
-def test_elasticsearch_contract_accepts_maximum_snapshot_chunk() -> None:
+def test_elasticsearch_snapshot_checks_manifest_key_before_indexing_chunks() -> None:
     backend = ElasticSearchBackend(ElasticSearchSettings())
     client = MagicMock()
     client.options.return_value = client
@@ -648,8 +654,13 @@ def test_elasticsearch_contract_accepts_maximum_snapshot_chunk() -> None:
     backend._client = client
     backend._connection_snapshot = backend._capture_connection_snapshot()
 
-    SnapshotRepository(backend).commit(_KEY, b"x" * MAX_SNAPSHOT_CHUNK_BYTES)
+    repository = SnapshotRepository(backend)
+    key = "queue:snapshot:v2:1:o:0::".ljust(256, "q")
+    with pytest.raises(SnapshotRepositoryError, match="storage backend limit"):
+        repository.commit(key + "q", b"state")
+    client.index.assert_not_called()
 
-    assert client.index.call_count == 2
-    ids = [call.kwargs["id"] for call in client.index.call_args_list]
-    assert all(len(document_id.encode("utf-8")) <= 512 for document_id in ids)
+    repository.commit(key, b"x" * MAX_SNAPSHOT_CHUNK_BYTES)
+    chunk_id, manifest_id = [call.kwargs["id"] for call in client.index.call_args_list]
+    assert len(chunk_id.encode("utf-8")) <= 256
+    assert manifest_id == key
