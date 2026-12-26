@@ -17,10 +17,11 @@ import warnings
 from collections import deque
 from collections.abc import Callable
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Never, cast
 
 from scrapy.http import FormRequest, JsonRequest, Request, XmlRpcRequest
 
+from scrapy_extension.backends._untrusted import bounded_bytes
 from scrapy_extension.backends.base import JSONSerializer, QueueBackend
 from scrapy_extension.core.types import (
     _safe_class_name,
@@ -71,7 +72,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: Default per-item serialized-byte cap (1 MiB — matches Memcached's 1 MB ceiling).
+#: Default serialized request limit for both push and pop (1 MiB).
 DEFAULT_QUEUE_MAX_ITEM_BYTES = 1_048_576
 
 _QUEUE_PUSH_SERIALIZATION_FAILURE = "Failed to serialize request."
@@ -783,7 +784,9 @@ class BackendQueue:
             serialization_failed = False
             try:
                 request_dict = self._request_to_dict(request)
-                data = self._serializer.serialize(request_dict)
+                data = bounded_bytes(
+                    self._serializer.serialize(request_dict), self.max_item_bytes
+                )
             except Exception:
                 # Do not terminate a replacement from this suite. Acknowledgement and
                 # stats hooks are externally extensible and would otherwise receive the
@@ -796,7 +799,7 @@ class BackendQueue:
                     serializer="json",
                 ) from None
 
-            if len(data) > self.max_item_bytes:
+            if data is None:
                 self._inc_stat("scheduler/queue/oversize_dropped")
                 self._terminate_invalid_replacement(request, replacement_ack_token)
                 raise SerializationError(
@@ -982,7 +985,7 @@ class BackendQueue:
         )
 
     def _read_pop(self, timeout: float) -> tuple[bytes | None, Any | None]:
-        """Read one committed payload and validate its acknowledgement token."""
+        """Validate the delivery token, then freeze a bounded payload for decode and recovery."""
         data, ack_token = self._pop_with_ack(timeout)
         if ack_token is not None and not isinstance(ack_token, _BoundQueueAckToken):
             # A custom strategy that consumes a deferred-ack backend but returns the
@@ -1006,7 +1009,42 @@ class BackendQueue:
                     queue_name=self.queue_name,
                     operation="pop",
                 )
-        return data, ack_token
+        if data is None:
+            return None, ack_token
+
+        # Freeze before either pop path retains the payload for recovery. An
+        # interrupted monitor must return exactly the bytes the decoder saw.
+        try:
+            data = bounded_bytes(data, self.max_item_bytes)
+        except TypeError:
+            # An unsupported delivery type is malformed, not an oversize item.
+            # Release it and unwind the failure before invoking settlement hooks.
+            data = None
+        else:
+            if data is not None:
+                return data, ack_token
+            self._inc_stat("scheduler/queue/oversize_dropped")
+        self._reject_malformed_delivery(ack_token)
+
+    def _reject_malformed_delivery(self, ack_token: Any | None) -> Never:
+        """Terminate deterministic poison once, while the pop lease is held."""
+        terminated = True
+        if ack_token is not None:
+            try:
+                # Nacking the same bytes indefinitely can pin a partition.
+                self._ack(token=ack_token)
+            except Exception:
+                terminated = False
+        if terminated:
+            self._inc_stat("scheduler/queue/poison_dropped")
+        else:
+            try:
+                logger.error("Failed to acknowledge malformed payload")
+            except BaseException:
+                pass
+        raise SerializationError(
+            _QUEUE_POP_MONITOR_FAILURE, serializer="json"
+        ) from None
 
     def _emit_pop_monitor(self) -> None:
         """Observe a pop attempt after releasing the operation gate."""
@@ -1156,7 +1194,7 @@ class BackendQueue:
         return result
 
     def _process_pop(self, data: bytes | None, ack_token: Any | None) -> Request | None:
-        """Process a committed pop while its operation lease is held."""
+        """Process a bounded payload or empty poll/delivery from ``_read_pop``."""
         if data is None:
             if ack_token is not None:
                 try:
@@ -1181,12 +1219,6 @@ class BackendQueue:
 
         deserialization_failed = False
         try:
-            if len(data) > self.max_item_bytes:
-                self._inc_stat("scheduler/queue/oversize_dropped")
-                raise ValueError(
-                    f"Queued payload ({len(data)} bytes) exceeds max_item_bytes "
-                    f"({self.max_item_bytes})"
-                )
             decoded = self._serializer.deserialize(data)
             if not isinstance(decoded, dict):
                 raise TypeError(
@@ -1254,30 +1286,7 @@ class BackendQueue:
             # broker payload from the caught parser error.
             deserialization_failed = True
         if deserialization_failed:
-            poison_terminated = ack_token is None
-            malformed_ack_failed = False
-            if ack_token is not None:
-                try:
-                    # Deserialization failures are deterministic for the same bytes. A
-                    # nack would redeliver the identical corrupt payload forever and can
-                    # pin Kafka partition progress or keep a broker queue permanently
-                    # hot. The pop already owns an operation lease, so terminate the
-                    # unrecoverable delivery inside that lease.
-                    self._ack(token=ack_token)
-                    poison_terminated = True
-                except Exception:  # noqa: BLE001 - preserve the deserialize failure
-                    malformed_ack_failed = True
-            if malformed_ack_failed:
-                try:
-                    logger.error("Failed to acknowledge malformed payload")
-                except BaseException:
-                    pass
-            if poison_terminated:
-                self._inc_stat("scheduler/queue/poison_dropped")
-            raise SerializationError(
-                _QUEUE_POP_MONITOR_FAILURE,
-                serializer="json",
-            ) from None
+            self._reject_malformed_delivery(ack_token)
         # Carry the backend ack token through the request so the scheduler can
         # correlate ack/nack back to the specific message that was popped.
         # Wire payloads (including legacy items written before routing controls

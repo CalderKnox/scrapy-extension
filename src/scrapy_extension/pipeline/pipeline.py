@@ -18,6 +18,7 @@ from twisted.internet.defer import Deferred, succeed
 from twisted.internet.threads import deferToThread
 from twisted.python.failure import Failure as TwistedFailure
 
+from scrapy_extension.backends._untrusted import bounded_bytes
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.core.types import _safe_class_name as _safe_class_name
 from scrapy_extension.core.types import _safe_type_name, validate_item_byte_limit
@@ -76,7 +77,7 @@ def _submit_thread(
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
-#: Default per-item serialized-byte cap (1 MiB — matches Memcached's 1 MB ceiling).
+#: Default serialized item limit before storage or batching (1 MiB).
 DEFAULT_PIPELINE_MAX_ITEM_BYTES = 1_048_576
 
 #: Risk 5 — default ceiling on consecutive storage errors before the pipeline
@@ -1738,17 +1739,18 @@ class BackendPipeline:
     def _process_item_unlocked(self, item: Any, spider: Spider) -> Any:
         """Process and store an item.
 
-        Best-effort: catches storage errors so a temporary backend failure
-        doesn't kill the spider. The item is returned unchanged either way
-        so downstream pipelines continue. Storage errors are logged and
-        counted in spider stats.
+        Reject invalid or oversized items before storage. Only operational
+        storage failures follow the configured failure policy.
 
         Args:
             item: The item to process.
             spider: The spider instance.
 
         Returns:
-            The processed item (always).
+            The original item on success, skipped storage or best-effort failure.
+
+        Raises:
+            SerializationError: If serialization fails or exceeds the byte cap.
         """
         try:
             if self._storage_supported is False:
@@ -1758,7 +1760,7 @@ class BackendPipeline:
             key = self._generate_item_key(spider)
             serialization_failed = False
             try:
-                data = self._serialize_item(item)
+                data = bounded_bytes(self._serialize_item(item), self.max_item_bytes)
             except SerializationError:
                 raise
             except Exception:
@@ -1773,12 +1775,9 @@ class BackendPipeline:
                     serializer="json",
                 ) from None
 
-            # D2: reject oversize payloads loudly (DoS guard). Unlike a transient
-            # storage error (swallowed below to keep the spider alive), this is a
-            # deterministic validation failure — surfacing it prevents the silent
-            # drop that capped storage backends (Memcached 1 MB, DynamoDB 400 KB)
-            # would otherwise cause.
-            if len(data) > self.max_item_bytes:
+            # An oversize item was never admitted to the storage strategy.
+            # Report it separately from transient backend failures.
+            if data is None:
                 # Risk 5: renamed ``oversize_dropped`` → ``oversize_rejected`` (the item
                 # is rejected+raised, not silently dropped — the old name misled). The
                 # legacy key is still incremented for one release so existing dashboards

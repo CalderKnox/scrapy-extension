@@ -4,7 +4,32 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-__all__ = ["is_mapping_like", "mapping_get", "raw_bytes", "safe_issubclass"]
+__all__ = [
+    "bounded_bytes",
+    "is_mapping_like",
+    "mapping_get",
+    "raw_bytes",
+    "safe_issubclass",
+]
+
+
+def bounded_bytes(value: object, maximum: int) -> bytes | None:
+    """Freeze one serialized payload, returning None only if it exceeds the cap."""
+    if type(value) is bytes:
+        return value if len(value) <= maximum else None
+    if issubclass(type(value), bytes):
+        if bytes.__len__(cast(bytes, value)) > maximum:
+            return None
+        return raw_bytes(value)
+    if issubclass(type(value), bytearray):
+        source = cast(bytearray, value)
+        if bytearray.__len__(source) > maximum:
+            return None
+        # A mutable reply can grow after the check. Bound the copy too, with
+        # one extra byte to distinguish growth from an exact fit, never truncate.
+        snapshot = bytearray.__getitem__(source, slice(maximum + 1))
+        return bytes(snapshot) if len(snapshot) <= maximum else None
+    raise TypeError("Unsupported bytes value")
 
 
 def raw_bytes(value: object) -> bytes:
