@@ -930,9 +930,9 @@ fails, verify what remains before trying again.
 - [Redis](#clear-redis-data) scans only for storage clears. Queue and set
   clears target named keys directly. The backend never issues `FLUSHDB` or
   `FLUSHALL`.
-- MongoDB prefix clears match a literal, case-sensitive prefix on scalar
-  keys only. `clear_storage(None)` also deletes malformed records, including
-  array keys. It preserves the capability-domain marker.
+- [MongoDB](#verify-mongodb-deletions) clears can remove records that normal
+  reads skip. The 100,000-document limit on length queries does not limit
+  what a clear can delete.
 - ElasticSearch and DynamoDB honor a validated logical prefix.
 - Memcached cannot enumerate or prefix-delete keys. Any non-`None` prefix raises
   `NotImplementedError`; `clear_storage(None)` also raises unless
@@ -956,6 +956,26 @@ fails, verify what remains before trying again.
   no-replay client view. A timed-out, malformed, or partially failed response
   raises the corresponding `*OutcomeIndeterminateError`; reconcile counts or
   documents before retrying, because a clear may have committed partially.
+
+### Verify MongoDB deletions
+
+**A failed delete may have taken effect.** Keep writers paused and inspect
+matching documents on the primary before retrying. An acknowledged zero is
+normal when nothing matched. An absent or invalid count tells you nothing
+about how many documents remain.
+
+| Operation | What to check on the primary |
+|---|---|
+| `remove()` or `delete()` | The exact set name and member hash, or the exact storage key. Check for a replacement before deleting again. |
+| `clear_queue()` or `clear_set()` | All records with that exact scalar name, including malformed records. Array-valued names do not match. |
+| `clear_storage(prefix)` | Scalar string keys with that literal, case-sensitive prefix. Array keys do not match. |
+| `clear_storage(None)` | Only the capability-domain marker should remain. This operation also deletes malformed records, including array keys. |
+
+Do not use `queue_len()` or `set_len()` alone to verify a clear. In addition
+to the count cap, their filters can exclude records the clear would remove.
+If the only symptom is `Failed to reap expired MongoDB storage key`, the
+expired value is already logically absent. Check TTL cleanup rather than
+issuing an unconditional delete that could remove a fresh value.
 
 ### Clear Redis data
 

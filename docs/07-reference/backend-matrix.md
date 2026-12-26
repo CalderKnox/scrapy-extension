@@ -52,7 +52,7 @@ All bundled queue backends declare concurrent-ack support. A third-party deferre
 | Backend | What to check |
 |---|---|
 | Redis | [Confirm the connected namespace and prefix](../05-runbooks/runbook.md#clear-redis-data). A storage clear stops at an unexpected key without undoing earlier deletions. |
-| MongoDB | [Inspect skipped queue records](../05-runbooks/runbook.md#diagnose-mongodb-pops). Queue and set clears remove even malformed records with the exact scalar name. Storage prefix clears skip array keys; `clear_storage(None)` removes every non-marker document. |
+| MongoDB | [Inspect skipped queue records](../05-runbooks/runbook.md#diagnose-mongodb-pops). Clears can delete more than the reported length. [Verify the target after a failed delete](../05-runbooks/runbook.md#verify-mongodb-deletions); `clear_storage(None)` removes every non-marker document. |
 | Kafka, Pulsar, RocketMQ | `clear_queue()` raises `QueueError`. Use broker administration or drain the queue. |
 | RabbitMQ | [Settle deliveries before clearing](../05-runbooks/runbook.md#clear-a-rabbitmq-queue). Purge removes only ready messages. This backend refuses while any local delivery on the target queue remains unsettled. |
 | Amazon SQS | [Pause writers and drain needed work](../05-runbooks/runbook.md#clear-an-sqs-queue). Purge includes in-flight messages. Run off the reactor and allow 60 seconds after the request. |

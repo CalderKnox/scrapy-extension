@@ -17,7 +17,7 @@ successfully can still miss the existing backlog if its queue names changed.
 |---|---|---|
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
-| MongoDB operators | Use consistent case for set names and storage keys. Check unique indexes before relying on two spellings. | [Diagnose write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) |
+| MongoDB operators | Check spelling and unique indexes. If a delete fails, verify what remains before retrying. A missing count no longer means zero. | [Write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) · [Deletion outcomes](../docs/05-runbooks/runbook.md#verify-mongodb-deletions) |
 | Direct backend callers | Keep existing built-in `bytes`. If a subclass supplies different content, serialize that content explicitly before the call. | [Which payloads need attention?](../docs/06-guides/user-guides/migration-guide.md#direct-backend-payloads) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
@@ -1135,6 +1135,15 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **MongoDB no longer treats an unconfirmed deletion as a miss or a successful
+  clear.** `remove()`, `delete()` and all three clear methods require an
+  acknowledged count. A confirmed zero is still valid. Unconfirmed cleanup of
+  an expired document logs a warning without making the document visible.
+  - Queue and set lengths accept BSON `Int64` counts and reject replies above
+    the 100,000-document query limit. The limit does not apply to clears.
+  - Count and delete operations now translate BSON decoding failures into
+    the same public errors as driver failures, without formatting private
+    exception details.
 - **Redis checks each storage key before deleting it.** `clear_storage()`
   now stops if a scanned key has an invalid logical name or falls outside
   the connected namespace, storage domain or requested prefix. It leaves

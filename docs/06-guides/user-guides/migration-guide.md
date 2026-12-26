@@ -1334,6 +1334,13 @@ restarting writers.** If the collections use simple collation and callers
 already use consistent names and binary payloads, these identity checks
 require no data rewrite.
 
+**Review automatic retries after deletion errors.** The new reply checks do
+not change the schema, indexes or deletion scope. `remove()` and `delete()`
+no longer treat a missing count as a miss. Clear methods also require an
+acknowledged count. [Check what remains](../../05-runbooks/runbook.md#verify-mongodb-deletions)
+before retrying: a second delete can remove documents created after the
+first attempt.
+
 **Sets and storage:** check both the application and the database.
 
 1. Compare the exact `set_name` and `key` strings used by all workers with

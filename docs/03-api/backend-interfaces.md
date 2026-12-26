@@ -183,10 +183,19 @@ is a delivery. Driver latency still applies.
 - **Push:** higher priority wins, then earlier creation time. Equal priorities and
   timestamps in the same BSON millisecond have no guaranteed order.
 - **Depth:** `queue_len()` uses the same eligibility rules as pop. A result of
-  `100000` means **at least** that many eligible documents.
+  `100000` means **at least** that many eligible documents. Both `queue_len()`
+  and `set_len()` return a plain `int`, including for BSON `Int64` replies.
+  Negative counts and counts above the requested limit raise an error.
 - **Clear:** `clear_queue()` removes all records with the exact scalar queue
   name, including those skipped by pop. An array containing the name does not
   belong to the queue. See [MongoDB pop diagnostics](../05-runbooks/runbook.md#diagnose-mongodb-pops).
+
+**A missing deletion count is not zero.** MongoDB `remove()` and `delete()`
+return `False` for an acknowledged zero and `True` for one. Clears return
+`None` for any confirmed nonnegative count, including zero. An unconfirmed
+or impossible count raises `QueueError` for queues, `BackendConnectionError`
+for sets or `StorageError` for storage. [Verify the target](../05-runbooks/runbook.md#verify-mongodb-deletions)
+before retrying.
 
 ### RabbitMQ direct callers
 
