@@ -33,6 +33,7 @@ from scrapy_extension.backends._optional import (
     _optional_dependency_install_hint,
 )
 from scrapy_extension.backends._redaction import _redact
+from scrapy_extension.backends._untrusted import raw_bytes as _raw_bytes
 from scrapy_extension.core._pop_budget import _PopBudget
 from scrapy_extension.core.types import normalize_pop_timeout as _normalize_pop_timeout
 from scrapy_extension.core.types import validate_key_name as _validate_key_name
@@ -1270,6 +1271,9 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If queue_name contains invalid characters.
         """
         _validate_key_name(queue_name, "queue_name")
+        # The Redis client frames each argument using its length. Never pass
+        # it a subclass whose length and exported contents can disagree.
+        item = _raw_bytes(item)
         member_uuid = uuid.uuid4().hex
         with self._lease_generation("push to a queue") as generation:
             namespace = generation.snapshot.namespace
@@ -1563,6 +1567,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             ValueError: If set_name contains invalid characters.
         """
         _validate_key_name(set_name, "set_name")
+        item = _raw_bytes(item)
         with self._lease_generation("add to a set") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
@@ -1600,6 +1605,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             BackendConnectionError: If Redis cannot remove the item.
         """
         _validate_key_name(set_name, "set_name")
+        item = _raw_bytes(item)
         with self._lease_generation("remove from a set") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
@@ -1638,6 +1644,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             BackendConnectionError: If Redis cannot check membership.
         """
         _validate_key_name(set_name, "set_name")
+        item = _raw_bytes(item)
         with self._lease_generation("check set membership") as generation:
             set_key = self._set_key(set_name, namespace=generation.snapshot.namespace)
             try:
@@ -1750,6 +1757,7 @@ class RedisBackend(Backend, QueueBackend, SetBackend, StorageBackend):
         """
         _validate_key_name(key, "key")
         _validate_ttl(ttl)
+        data = _raw_bytes(data)
         with self._lease_generation("store a value") as generation:
             storage_key = self._storage_key(
                 key, namespace=generation.snapshot.namespace

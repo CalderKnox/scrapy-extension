@@ -681,6 +681,46 @@ def test_push_rejects_nonbytes_before_backend_work(
     lease.assert_not_called()
 
 
+class _MisleadingBytes(bytes):
+    def __len__(self) -> int:
+        return 1
+
+    def __bytes__(self) -> bytes:
+        return b"alias"
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(b"alias")
+
+
+def test_redis_uses_the_same_binary_value_across_commands(mocker: Any) -> None:
+    connected = _connect_with_mocks(mocker, "redis")
+    backend, client = connected.backend, connected.client
+    client.sadd.return_value = client.srem.return_value = 1
+    client.sismember.return_value = True
+    client.set.return_value = client.setex.return_value = True
+    payload = _MisleadingBytes(b"\x00member\xff")
+    try:
+        backend.push("jobs", item=payload)
+        assert backend.add("seen", payload)
+        assert backend.contains("seen", payload)
+        assert backend.remove("seen", payload)
+        backend.store("permanent", data=payload)
+        backend.store("temporary", data=payload, ttl=30)
+
+        for sent in (
+            connected.handles["script"].call_args.kwargs["args"][-1],
+            client.sadd.call_args.args[-1],
+            client.sismember.call_args.args[-1],
+            client.srem.call_args.args[-1],
+            client.set.call_args.args[-1],
+            client.setex.call_args.args[-1],
+        ):
+            assert type(sent) is bytes
+            assert sent == b"\x00member\xff"
+    finally:
+        _disconnect_quietly(backend)
+
+
 @queue_backends
 @pytest.mark.parametrize("timeout", _BAD_TIMEOUTS)
 def test_pop_rejects_invalid_timeout(backend_name: str, timeout: object) -> None:

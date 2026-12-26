@@ -303,6 +303,35 @@ def test_same_logical_name_coexists_across_domains(redis_backend, unique_prefix)
         redis_backend.delete(logical_name)
 
 
+def test_binary_subclass_round_trip_across_domains(redis_backend, unique_prefix):
+    """Driver framing and membership must use the bytes, not subclass hooks."""
+
+    class Payload(bytes):
+        def __len__(self):
+            raise AssertionError("driver measured a subclass")
+
+        def __buffer__(self, flags):
+            return memoryview(b"alias")
+
+    value = b"\x00raw\xff"
+    payload = Payload(value)
+    key = f"{unique_prefix}:binary"
+    try:
+        redis_backend.push(key, payload)
+        assert redis_backend.pop(key) == value
+        assert redis_backend.add(key, payload)
+        assert not redis_backend.add(key, value)
+        assert redis_backend.contains(key, payload)
+        assert redis_backend.remove(key, payload)
+        assert not redis_backend.contains(key, value)
+        redis_backend.store(key, payload, ttl=60)
+        assert redis_backend.retrieve(key) == value
+    finally:
+        redis_backend.clear_queue(key)
+        redis_backend.clear_set(key)
+        redis_backend.delete(key)
+
+
 def test_blocking_pop_waits_for_delayed_atomic_push(redis_backend, unique_prefix):
     """The deadline-polling path observes an item produced after pop starts."""
     queue = f"{unique_prefix}:blocking"
