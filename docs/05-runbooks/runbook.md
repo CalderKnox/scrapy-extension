@@ -549,6 +549,17 @@ each touched slot's minimum deadline once per batch, even on failure.
 
 ### Snapshot ownership
 
+**If a snapshot fails, preserve the last committed manifest.** Check the
+failure before retrying close:
+
+| Symptom | What to check first |
+|---|---|
+| Logical key exceeds the backend limit | Count the [full key](../06-guides/user-guides/migration-guide.md#check-storage-and-identity), including the prefix and length fields. Changing chunk size won't help. Stop workers and account for existing state before changing identity. |
+| Mutable or noncontiguous storage reply | Have the plugin return immutable `bytes`. A read-only view over a `bytearray` still aliases mutable data. |
+| Persistence fenced after startup | Verify the stored checkpoint and the in-memory replacement separately. Restoring connectivity alone does not lift the fence. |
+
+#### Configure each worker
+
 `delay`, `round_robin`, `time_wheel`, and `ring_buffer` snapshot local state on
 a clean close. The checkpoint is a teardown transaction gate: failure is
 surfaced and a later close retries while strategy state and managers remain live.
@@ -573,7 +584,10 @@ An owner selects a length-prefixed v2 storage key and prevents workers from
 overwriting one another. Without an owner, the v3 spider+queue key is still
 injective, while only the explicitly documented unscoped raw legacy key is
 considered for migration. A restored checkpoint remains stored until the next
-clean close replaces it with current state or deletes it after a clean drain.
+clean close publishes the current state or a clean checkpoint.
+
+#### Recover without overwriting held work
+
 During a legacy-to-v7 empty migration, a separate tombstone is written
 before the empty manifest and retained until legacy cleanup completes, so a
 stale legacy value is never replayed. Legacy cleanup is delete-confirmed: every
@@ -590,13 +604,19 @@ manifest-shaped values are also fenced as invalid manifests rather than
 restored as legacy raw state. If startup could not read an eligible legacy
 checkpoint and no replacement state exists, close removes only the empty-state
 tombstone so the legacy value stays reachable; an unconfirmed tombstone delete
-or unavailable storage keeps close retryable without strategy cleanup. Repair storage and
-retry when possible; to explicitly replace that unreadable checkpoint, call
-`BackendQueue.reset_snapshot()` before retrying close, or choose the lossy abort
-path when discarding held state is acceptable. `BackendSpiderMixin.close_backend()`
+or unavailable storage keeps close retryable without strategy cleanup.
+
+Retry ordinary write or cleanup failures after repairing storage. If startup
+fenced persistence, a retry alone cannot authorize replacement. Call
+`BackendQueue.reset_snapshot()` only after confirming that the in-memory
+state should replace the unreadable checkpoint on the next close. Use the
+lossy abort path only when discarding held state is acceptable.
+`BackendSpiderMixin.close_backend()`
 uses the same retryable ownership rule: it retains a failed component, snapshot
 lease, or manager and raises the failure; call `close_backend()` again after the
 provider is healthy. The mixin itself does not add a lossy abort API.
+
+#### Verify which generation committed
 
 Snapshots use a v7 manifest-last repository. Each generation is written as
 immutable chunks (256 KiB by default) under bounded
@@ -618,21 +638,24 @@ escaped strings; oversized schema-only objects are rejected as invalid
 manifests rather than restored. The next successful close rewrites an old
 format as v7.
 
-Orphan collection is deliberately offline and never automatic. Stop every
-writer that shares the storage namespace, verify the logical manifest, then use
-`SnapshotRepository.gc(..., quiescent=True)` only with a backend/plugin that
-implements bounded `list_storage_keys`. Unsupported backends surface a
-maintenance-unavailable error. The flag is an operator attestation, not a
-distributed lock: the repository's local lease cannot fence another process.
-Collection never falls back to broad clear/key guessing and never touches
-legacy v6/v5/v4 chunk namespaces. No bundled backend currently implements the
-optional `list_storage_keys()` capability, so this maintenance path requires a
-third-party storage backend or plugin that advertises bounded listing. Each
-maintenance delete is confirmed by one
-read-back: an existing value or unreadable read-back raises a
-maintenance-indeterminate error and is not counted as deleted; a confirmed
-already-absent `False` result is not counted either, and a truthy delete result
-is still counted only after the absent read-back.
+#### Inspect orphan chunks
+
+**No bundled backend currently implements bounded `list_storage_keys()`.**
+Without that capability, collection can report maintenance unavailable. Never
+clear a namespace or guess keys to work around it.
+
+1. Stop every writer sharing the storage namespace and verify the current
+   manifest. The repository's local lease cannot stop another process.
+2. With a plugin that supports bounded listing, call
+   `SnapshotRepository.gc(..., quiescent=True)`. The flag confirms that you
+   stopped writers. Collection skips the current generation, malformed entries
+   and legacy v6/v5/v4 chunk namespaces.
+3. Check deletion results. The repository reads each key back once, even
+   after a truthy delete reply. A remaining value means deletion was not
+   confirmed; a failed read makes the outcome indeterminate. Neither counts
+   as a deletion. A `False` reply confirmed as already absent also adds zero.
+
+#### Size checkpoints for restore
 
 The logical cap is **128 MiB** by default and is enforced symmetrically before
 any write and before restore allocation. Configure

@@ -24,6 +24,10 @@ successfully can still miss the existing backlog if its queue names changed.
 
 **What changes without a data migration:**
 
+- **[Strategy snapshots](../docs/06-guides/user-guides/migration-guide.md#strategy-snapshots):**
+  keep working checkpoints. For Elasticsearch, check the **whole manifest key**
+  against the 256-byte limit, not just the queue name. Smaller chunks won't
+  shorten the key.
 - **[Queue timeouts](../docs/05-runbooks/runbook.md#timeout-ownership):** backend
   setup and lock waits now count against timed work-stealing, throttled and SQS
   pops. Priority scans and delayed publication also reduce the remaining wait.
@@ -1118,6 +1122,14 @@ before allowing a new worker to consume the backlog.
 
 ### Fixed
 
+- **Strategy checkpoints use the same validation on commit and recovery.**
+  - Elasticsearch manifest keys of 257–512 bytes now fail before storage I/O,
+    not after writing chunks that cannot be published. Snapshot and direct
+    storage checks share the same limits for Elasticsearch, Memcached and DynamoDB.
+  - The repository checks the actual size and contents of `bytes` subclasses
+    without invoking custom buffer exporters. This also applies when verifying
+    a write after a lost reply. Read-only views must still be contiguous and
+    backed by immutable bytes.
 - **Delayed queues keep the original pop deadline.** No request or snapshot
   format changes are required.
   - `delay` and `time_wheel` now subtract time spent publishing ready items

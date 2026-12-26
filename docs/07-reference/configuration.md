@@ -90,7 +90,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_QUEUE_WORKER_ID` / `SCRAPY_QUEUE_PEER_IDS` | unset / empty | Work-stealing identity (auto UUID with a warning if unset) and comma-separated or list peer IDs (at most 256). |
 | `SCRAPY_QUEUE_RING_BUFFER_CAPACITY` / `SCRAPY_QUEUE_RING_BUFFER_FULL_POLICY` | `1024` / `reject` | Slot count (`>= 1`) and overflow policy (`reject`, `drop_oldest`, `block`). `block` is rejected by `BackendScheduler`; direct pushes on the reactor thread degrade to rejection, while worker threads keep true blocking. |
 | `SCRAPY_QUEUE_NAME_GENERATION` | `v2` | Fan-out physical-name generation (`v2` or migration-only `legacy_v1`). |
-| `SCRAPY_QUEUE_SNAPSHOT_OWNER` | unset (`SCRAPY_QUEUE_WORKER_ID` fallback) | Per-worker snapshot key isolation. |
+| `SCRAPY_QUEUE_SNAPSHOT_OWNER` | unset (`SCRAPY_QUEUE_WORKER_ID` fallback) | Stable, unique per-worker identity. Check the [complete snapshot key](../06-guides/user-guides/migration-guide.md#check-storage-and-identity) against the storage backend's byte limit. |
 | `SCRAPY_QUEUE_SNAPSHOT_MAX_BYTES` / `SCRAPY_QUEUE_SNAPSHOT_CHUNK_BYTES` | `134217728` / `262144` | Logical snapshot cap (128 MiB) and immutable chunk size (256 KiB; bounded between `max(1, ceil(max_bytes/4096))` and `min(max_bytes, 262144)`). |
 | `SCRAPY_PIPELINE_KEY_PREFIX` | `items` | Item storage key prefix. |
 | `SCRAPY_PIPELINE_TTL` | unset (`None`) | Item TTL seconds (`>= 0`; `0` normalizes to `None`). |

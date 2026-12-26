@@ -945,6 +945,21 @@ surfaces are excluded and need explicit operator action:
 
 ## Strategy Snapshots
 
+**Keep readable checkpoints at their existing keys.** No offline rewrite is
+needed. Before replacing workers, check that each worker can still reach the
+same storage and that its complete snapshot key fits. A new owner, spider name
+or queue name selects a different checkpoint.
+
+- **Elasticsearch:** the repository now rejects keys over 256 UTF-8 bytes
+  before writing any chunks. Prior attempts with 257–512 bytes could leave
+  chunks without a manifest. Those chunks alone do not prove a commit.
+- **Custom strategies and storage plugins:** return built-in `bytes` for
+  binary state. The repository uses a `bytes` subclass's underlying contents,
+  not a replacement from `__bytes__` or `__buffer__`. Serialize explicitly if
+  the replacement was intentional. Mutable storage replies remain invalid.
+
+### Check storage and identity
+
 Only strategies with in-process state produce snapshots. Redis, MongoDB, and
 Elasticsearch queues use their own storage capability. A Kafka, RabbitMQ,
 Pulsar, SQS, or RocketMQ queue can instead use the configured
@@ -968,6 +983,19 @@ v2 identity:
 ```text
 queue:snapshot:v2:<owner-length>:<owner>:<spider-length>:<spider>:<queue>
 ```
+
+Count the entire UTF-8 key, including separators and decimal length fields.
+The limits are **250 bytes for Memcached**, **256 for Elasticsearch** and
+**2,048 for DynamoDB**. These limits are independent of the payload and chunk
+sizes. For legacy migration without an owner or spider and with no `:` in the
+queue name, also allow for the `queue:snapshot-tombstone:` prefix: it adds
+10 bytes compared with `queue:snapshot:`.
+
+Every worker using a stateful queue strategy should have a stable, unique owner.
+Enabling an owner does not consume an old unowned snapshot automatically; decide
+while workers are stopped whether to drain, transform, or discard that state.
+
+### Recognize a committed checkpoint
 
 The v3/v2 strings above remain the logical keys. New writes place a v7
 manifest at that key and immutable generation chunks under the bounded
@@ -1010,9 +1038,7 @@ queue's checkpoint, the upgrade deliberately leaves those ambiguous keys
 untouched. While all workers are stopped, drain them with the old package or
 perform an explicit, operator-verified migration to the intended v3/v2 key.
 
-Every worker using a stateful queue strategy should have a stable, unique owner.
-Enabling an owner does not consume an old unowned snapshot automatically; decide
-while workers are stopped whether to drain, transform, or discard that state.
+### Handle a failed restore or close
 
 A successful restore retains its committed manifest until a later clean close
 publishes the current or empty generation. A crash during that interval replays
@@ -1029,24 +1055,15 @@ truncated `"schema` key) are fenced as invalid manifests rather than
 restored as legacy raw state. If startup could not read an eligible legacy
 checkpoint and no replacement state exists, close removes only the empty-state
 tombstone so the legacy value remains reachable; an unconfirmed tombstone delete
-or unavailable storage leaves close retryable. If a current-format manifest or chunk read fails,
-persistence is fenced and normal close cannot overwrite the authoritative
-checkpoint. Repair storage and invoke close again; to explicitly replace the
-unreadable checkpoint, call `BackendQueue.reset_snapshot()` first. Use lossy abort
-only when discarding held state is acceptable. Old unreferenced v7 generation chunks are not collected automatically. They
-may be collected only after **all** writers for the storage namespace are
-stopped. `SnapshotRepository.gc(..., quiescent=True)` requires that explicit
-operator attestation and a storage backend/plugin that implements bounded
-`list_storage_keys`; unsupported backends surface a maintenance-unavailable
-error. It never falls back to broad clear or key guessing, never touches legacy
-v6/v5/v4 chunk namespaces, and leaves malformed listing entries alone. Each GC
-delete is confirmed by one read-back; an existing value or unreadable read-back
-is reported as indeterminate rather than counted as deleted.
-The in-process lease cannot fence another repository instance or worker, so
-`quiescent=True` is not a lock. Verify the currently referenced generation and
-never delete the logical manifest first.
+or unavailable storage leaves close retryable.
 
-`BackendSpiderMixin.close_backend()` now follows the same retryable ownership
+If a current-format manifest or chunk read fails at startup, persistence is
+fenced. Normal close cannot overwrite the authoritative checkpoint. Repairing
+storage alone does not lift that fence. Call `BackendQueue.reset_snapshot()`
+only if you have verified that the in-memory state should replace the stored
+checkpoint. Use lossy abort only when discarding held state is acceptable.
+
+`BackendSpiderMixin.close_backend()` follows the same retryable ownership
 contract. Direct callers must handle a surfaced component, snapshot-lease, or
 manager close error and invoke `close_backend()` again after the provider is
 healthy; the failed reference remains owned and the manager is not released
@@ -1055,6 +1072,19 @@ errors so Scrapy's remaining `spider_closed` handlers run. The mixin has no
 lossy abort method; use `BackendQueue.close(lossy=True)` or
 `BackendScheduler.abort(reason)` only when those lower-level objects are owned
 by the caller.
+
+### Inspect unreferenced chunks offline
+
+**Do not clear an Elasticsearch index to remove suspected orphan chunks.**
+The repository never collects old generations automatically. Stop **all**
+writers sharing the namespace and verify the generation referenced by the
+manifest. Never delete the manifest first.
+
+`SnapshotRepository.gc(..., quiescent=True)` requires a plugin with bounded
+`list_storage_keys`. No bundled backend provides it. The flag confirms you
+stopped writers; it does not lock out another worker. See the
+[offline maintenance procedure](../../05-runbooks/runbook.md#inspect-orphan-chunks)
+for eligibility and deletion checks.
 
 ## TTL Contract
 
