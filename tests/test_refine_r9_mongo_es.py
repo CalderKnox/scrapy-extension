@@ -20,6 +20,7 @@ from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
 from elasticsearch import RequestError
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from pymongo.results import DeleteResult
 
 from scrapy_extension.backends import elasticsearch as es_module
 from scrapy_extension.backends import mongodb as mongo_module
@@ -343,141 +344,76 @@ def test_mongodb_length_operations_do_not_dispatch_hostile_replies(
     assert type(queue_reply).__name__ == "_HostileReply"
 
 
+_INVALID_DELETE_RESULTS = [
+    pytest.param(None, id="no-result"),
+    pytest.param(SimpleNamespace(deleted_count=0), id="unverified-count"),
+    pytest.param(DeleteResult({"n": 1}, acknowledged=False), id="unacknowledged"),
+    # PyMongo's deleted_count defaults to zero when the response omits n.
+    pytest.param(DeleteResult({"ok": 1.0}, acknowledged=True), id="missing-count"),
+    *[
+        pytest.param(DeleteResult({"n": count}, acknowledged=True), id=label)
+        for label, count in (
+            ("true", True),
+            ("false", False),
+            ("negative", -1),
+            ("float", 1.0),
+            ("string", "1"),
+            ("null", None),
+            ("overflow", 2**63),
+        )
+    ],
+]
+
+
 @pytest.mark.parametrize(
     "reply",
-    [
-        None,
-        SimpleNamespace(),
-        SimpleNamespace(deleted_count=True),
-        SimpleNamespace(deleted_count=False),
-        SimpleNamespace(deleted_count=-1),
-        SimpleNamespace(deleted_count=2),
-        SimpleNamespace(deleted_count=1.0),
-        SimpleNamespace(deleted_count="1"),
-        SimpleNamespace(deleted_count=None),
-        SimpleNamespace(deleted_count=_HOSTILE),
-        _HOSTILE,
-    ],
-    ids=[
-        "none",
-        "missing-field",
-        "bool-true",
-        "bool-false",
-        "negative",
-        "two",
-        "float",
-        "string",
-        "null",
-        "hostile-field",
-        "hostile-result",
-    ],
+    [*_INVALID_DELETE_RESULTS, pytest.param(DeleteResult({"n": 2}, True), id="two")],
 )
-def test_mongodb_remove_rejects_malformed_delete_one_results(
+def test_mongodb_single_deletes_require_confirmed_zero_or_one(
     mocker: Any, reply: object
 ) -> None:
-    backend, _client, _queue, sets, _storage = _mongo_backend(mocker)
-    reply, hostile = _resolve_hostile(reply)
-    hostile_fields: list[_HostileReply] = []
-    if (
-        type(reply) is SimpleNamespace
-        and getattr(reply, "deleted_count", None) is _HOSTILE
-    ):
-        hostile_field = _HostileReply()
-        hostile_fields.append(hostile_field)
-        reply = SimpleNamespace(deleted_count=hostile_field)
-    sets.delete_one.side_effect = lambda *_args, **_kwargs: reply
+    backend, _client, _queue, sets, storage = _mongo_backend(mocker)
+    sets.delete_one.return_value = storage.delete_one.return_value = reply
 
-    with pytest.raises(BackendConnectionError) as exc_info:
+    with pytest.raises(BackendConnectionError) as removed:
         backend.remove("seen", b"item")
-
-    error = exc_info.value
-    assert str(error) == mongo_module._MONGODB_SET_REMOVE_ERROR
-    assert error.backend_type == "mongodb"
-    assert error.__cause__ is None
-    assert error.__context__ is None
-    if hostile is not None:
-        assert hostile.calls == []
-    for hostile_field in hostile_fields:
-        assert hostile_field.calls == []
-
-
-def test_mongodb_remove_accepts_exact_delete_counts(mocker: Any) -> None:
-    backend, _client, _queue, sets, _storage = _mongo_backend(mocker)
-    sets.delete_one.side_effect = lambda *_args, **_kwargs: SimpleNamespace(
-        deleted_count=1
-    )
-    assert backend.remove("seen", b"item") is True
-    sets.delete_one.side_effect = lambda *_args, **_kwargs: SimpleNamespace(
-        deleted_count=0
-    )
-    assert backend.remove("seen", b"item") is False
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
-        None,
-        SimpleNamespace(),
-        SimpleNamespace(deleted_count=True),
-        SimpleNamespace(deleted_count=-1),
-        SimpleNamespace(deleted_count=2),
-        SimpleNamespace(deleted_count=1.0),
-        SimpleNamespace(deleted_count="1"),
-        SimpleNamespace(deleted_count=_HOSTILE),
-        _HOSTILE,
-    ],
-    ids=[
-        "none",
-        "missing-field",
-        "bool",
-        "negative",
-        "two",
-        "float",
-        "string",
-        "hostile-field",
-        "hostile-result",
-    ],
-)
-def test_mongodb_storage_delete_rejects_malformed_delete_one_results(
-    mocker: Any, reply: object
-) -> None:
-    backend, _client, _queue, _sets, storage = _mongo_backend(mocker)
-    reply, hostile = _resolve_hostile(reply)
-    hostile_fields: list[_HostileReply] = []
-    if (
-        type(reply) is SimpleNamespace
-        and getattr(reply, "deleted_count", None) is _HOSTILE
-    ):
-        hostile_field = _HostileReply()
-        hostile_fields.append(hostile_field)
-        reply = SimpleNamespace(deleted_count=hostile_field)
-    storage.delete_one.side_effect = lambda *_args, **_kwargs: reply
-
-    with pytest.raises(StorageError) as exc_info:
+    assert str(removed.value) == mongo_module._MONGODB_SET_REMOVE_ERROR
+    assert removed.value.backend_type == "mongodb"
+    with pytest.raises(StorageError) as deleted:
         backend.delete("key")
-
-    error = exc_info.value
-    assert str(error) == mongo_module._MONGODB_STORAGE_DELETE_ERROR
-    assert error.operation == "delete"
-    assert error.key is None
-    assert error.__cause__ is None
-    assert error.__context__ is None
-    if hostile is not None:
-        assert hostile.calls == []
-    for hostile_field in hostile_fields:
-        assert hostile_field.calls == []
+    assert str(deleted.value) == mongo_module._MONGODB_STORAGE_DELETE_ERROR
+    assert deleted.value.operation == "delete"
+    assert deleted.value.key is None
+    for error in (removed.value, deleted.value):
+        assert error.__cause__ is None
+        assert error.__context__ is None
+    sets.delete_one.assert_called_once()
+    storage.delete_one.assert_called_once()
 
 
-def test_mongodb_storage_delete_accepts_exact_delete_counts(mocker: Any) -> None:
-    backend, _client, _queue, _sets, storage = _mongo_backend(mocker)
-    storage.delete_one.side_effect = lambda *_args, **_kwargs: SimpleNamespace(
-        deleted_count=1
-    )
-    assert backend.delete("key") is True
-    storage.delete_one.side_effect = lambda *_args, **_kwargs: SimpleNamespace(
-        deleted_count=0
-    )
-    assert backend.delete("key") is False
+@pytest.mark.parametrize("count", [0, 1, Int64(0), Int64(1)])
+def test_mongodb_single_deletes_return_exact_booleans(mocker: Any, count: int) -> None:
+    backend, _client, _queue, sets, storage = _mongo_backend(mocker)
+    reply = DeleteResult({"n": count}, acknowledged=True)
+    sets.delete_one.return_value = storage.delete_one.return_value = reply
+    assert backend.remove("seen", b"item") is (count == 1)
+    assert backend.delete("key") is (count == 1)
+
+
+def test_mongodb_single_deletes_ignore_foreign_reply_hooks(mocker: Any) -> None:
+    backend, _client, _queue, sets, storage = _mongo_backend(mocker)
+    hostile = _HostileReply()
+    raw = _HostileDict(n=hostile)
+    for reply in (hostile, DeleteResult(raw, acknowledged=True)):
+        sets.delete_one.side_effect = storage.delete_one.side_effect = (
+            lambda *_args, value=reply, **_kwargs: value
+        )
+        with pytest.raises(BackendConnectionError):
+            backend.remove("seen", b"item")
+        with pytest.raises(StorageError):
+            backend.delete("key")
+    assert raw.calls == []
+    assert hostile.calls == []
 
 
 @pytest.mark.parametrize(
@@ -914,14 +850,13 @@ def test_mongodb_remove_waits_for_reply_processing_lease_before_close(
     release = threading.Event()
     closed = threading.Event()
 
-    class _BlockingDeleteResult:
-        @property
-        def deleted_count(self) -> int:
-            entered.set()
-            assert release.wait(5.0)
-            return 1
+    def blocking_reply(_result: DeleteResult) -> dict[str, int]:
+        entered.set()
+        assert release.wait(5.0)
+        return {"n": 1}
 
-    sets.delete_one.side_effect = lambda *_args, **_kwargs: _BlockingDeleteResult()
+    mocker.patch.object(DeleteResult, "raw_result", property(blocking_reply))
+    sets.delete_one.return_value = DeleteResult({"n": 1}, acknowledged=True)
     client.close.side_effect = lambda: closed.set()
 
     failures: list[BaseException] = []

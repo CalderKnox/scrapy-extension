@@ -28,6 +28,7 @@ from kafka import TopicPartition
 from kafka.errors import KafkaError
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from pymongo.results import DeleteResult
 from redis.exceptions import RedisError
 
 import scrapy_extension.backends.memcached as memcached_mod
@@ -1392,8 +1393,8 @@ def test_set_operation_return_contracts(mocker: Any, backend_name: str) -> None:
             collection = connected.handles["set_collection"]
             collection.insert_one.side_effect = [None, DuplicateKeyError("dup")]
             collection.delete_one.side_effect = [
-                SimpleNamespace(deleted_count=1),
-                SimpleNamespace(deleted_count=0),
+                DeleteResult({"n": 1}, acknowledged=True),
+                DeleteResult({"n": 0}, acknowledged=True),
             ]
             member = {"set_name": "seen", "item_hash": _hash_item(b"item")}
             collection.with_options.return_value.find_one.return_value = member
@@ -1686,19 +1687,19 @@ class _FakeMongoCollection:
 
     def delete_one(
         self, filter_dict: dict[str, Any], *, collation: Collation
-    ) -> SimpleNamespace:
+    ) -> DeleteResult:
         assert collation == Collation(locale="simple")
         key = filter_dict["key"]["$eq"]
         doc = self.docs.get(key)
         if doc is None:
-            return SimpleNamespace(deleted_count=0)
+            return DeleteResult({"n": 0}, acknowledged=True)
         if (
             "expireAt" in filter_dict
             and doc.get("expireAt") != filter_dict["expireAt"]["$eq"]
         ):
-            return SimpleNamespace(deleted_count=0)
+            return DeleteResult({"n": 0}, acknowledged=True)
         del self.docs[key]
-        return SimpleNamespace(deleted_count=1)
+        return DeleteResult({"n": 1}, acknowledged=True)
 
     def delete_many(
         self, filter_dict: dict[str, Any], *, collation: Collation | None = None

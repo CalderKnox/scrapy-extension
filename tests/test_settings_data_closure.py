@@ -19,6 +19,7 @@ from elasticsearch import (
     TransportError,
 )
 from pydantic import SecretStr
+from pymongo.results import DeleteResult
 
 from scrapy_extension.backends import dynamodb as dynamodb_mod
 from scrapy_extension.backends import elasticsearch as es_mod
@@ -618,11 +619,11 @@ def test_mongodb_indexes_and_public_operations_keep_domains_and_cleanup(mocker) 
         "created_at": datetime.now(UTC),
     }
     sets.insert_one.return_value = None
-    sets.delete_one.return_value.deleted_count = 1
+    sets.delete_one.return_value = DeleteResult({"n": 1}, acknowledged=True)
     sets.count_documents.return_value = 1
     storage.replace_one.return_value = None
     storage.find_one.side_effect = [{"key": "k", "data": b"v"}, None]
-    storage.delete_one.return_value.deleted_count = 1
+    storage.delete_one.return_value = DeleteResult({"n": 1}, acknowledged=True)
     storage.count_documents.return_value = 1
     backend.push("jobs", b"x")
     assert backend.pop("jobs") == b"x"

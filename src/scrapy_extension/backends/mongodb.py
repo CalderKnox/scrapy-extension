@@ -54,6 +54,7 @@ try:
     from pymongo.collation import Collation
     from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
     from pymongo.read_concern import ReadConcern
+    from pymongo.results import DeleteResult
     from pymongo.write_concern import WriteConcern
 except ImportError as e:
     if not _is_missing_optional_dependency(e, "pymongo"):
@@ -197,17 +198,12 @@ def _document_count(value: object, *, maximum: int) -> int | None:
     return value
 
 
-def _deleted_one_result(result: object) -> bool | None:
-    """Return True/False for an exact single-document delete count, else None."""
-    if result is None:
+def _delete_count(result: object, *, maximum: int) -> int | None:
+    """Distinguish a confirmed zero from a missing deletion count."""
+    if type(result) is not DeleteResult or result.acknowledged is not True:
         return None
-    try:
-        deleted_count = getattr(result, "deleted_count")
-    except Exception:
-        return None
-    if type(deleted_count) is not int or deleted_count not in (0, 1):
-        return None
-    return deleted_count == 1
+    # PyMongo's deleted_count defaults to zero when the reply omits n.
+    return _document_count(_mapping_get(result.raw_result, "n"), maximum=maximum)
 
 
 # MongoDB's ``number`` query alias excludes booleans. Decimal128 bounds retain
@@ -1780,7 +1776,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     _set_member_filter(set_name, item_hash),
                     collation=_IDENTIFIER_COLLATION,
                 )
-                deleted = _deleted_one_result(result)
+                deleted = _delete_count(result, maximum=1)
         except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
                 _MONGODB_SET_REMOVE_ERROR, backend_type="mongodb"
@@ -1789,7 +1785,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             raise BackendConnectionError(
                 _MONGODB_SET_REMOVE_ERROR, backend_type="mongodb"
             )
-        return deleted
+        return deleted == 1
 
     @set_operation_error_boundary(
         _MONGODB_SET_CONTAINS_ERROR,
@@ -1987,16 +1983,18 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
     ) -> None:
         """Never delete a replacement with a different expiry."""
         try:
-            storage_collection.delete_one(
+            result = storage_collection.delete_one(
                 {
                     "key": _exact_string(key),
                     "expireAt": {"$eq": observed_expiry, **_scalar_type("date")},
                 },
                 collation=_IDENTIFIER_COLLATION,
             )
+            deleted = _delete_count(result, maximum=1)
         except (PyMongoError, BSONError):
-            pass
-        else:
+            deleted = None
+        if deleted is not None:
+            # Zero is normal if the TTL monitor or a replacement won the race.
             return
         # The value is already absent. Log outside the handler so diagnostics
         # cannot access the driver error or change the result of the read.
@@ -2063,7 +2061,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 result = generation.storage_collection.delete_one(
                     {"key": _exact_string(key)}, collation=_IDENTIFIER_COLLATION
                 )
-                deleted = _deleted_one_result(result)
+                deleted = _delete_count(result, maximum=1)
         except (PyMongoError, BSONError) as e:
             raise StorageError(
                 _MONGODB_STORAGE_DELETE_ERROR, operation="delete", key=None
@@ -2072,7 +2070,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             raise StorageError(
                 _MONGODB_STORAGE_DELETE_ERROR, operation="delete", key=key
             )
-        return deleted
+        return deleted == 1
 
     @storage_operation_error_boundary(
         "exists",

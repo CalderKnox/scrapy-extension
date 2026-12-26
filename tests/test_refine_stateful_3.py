@@ -34,6 +34,7 @@ from hypothesis.stateful import (
     rule,
     run_state_machine_as_test,
 )
+from pymongo.results import DeleteResult
 from scrapy.http import Request
 
 import scrapy_extension.backends.dynamodb as dynamodb_module
@@ -723,12 +724,14 @@ class _FakeMongoCollection:
                 }
         return None
 
-    def delete_one(self, filter_spec: dict[str, Any], *, collation: Any) -> Any:
+    def delete_one(
+        self, filter_spec: dict[str, Any], *, collation: Any
+    ) -> DeleteResult:
         for index, document in enumerate(self.documents):
             if self._matches(document, filter_spec, collation):
                 self.documents.pop(index)
-                return SimpleNamespace(deleted_count=1)
-        return SimpleNamespace(deleted_count=0)
+                return DeleteResult({"n": 1}, acknowledged=True)
+        return DeleteResult({"n": 0}, acknowledged=True)
 
 
 class _FakeMongoDatabase:

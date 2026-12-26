@@ -6,6 +6,7 @@ from unittest.mock import PropertyMock
 
 import pytest
 from pymongo.collation import Collation
+from pymongo.results import DeleteResult
 
 from scrapy_extension.backends.mongodb import MongoDBBackend, _active_queue_filter
 from scrapy_extension.exceptions import (
@@ -1302,14 +1303,12 @@ def test_mongodb_backend_set_remove(mocker):
     backend._set_collection = mock_collection
 
     # Test remove success
-    mock_delete_result = mocker.MagicMock()
-    mock_delete_result.deleted_count = 1
-    mock_collection.delete_one.return_value = mock_delete_result
+    mock_collection.delete_one.return_value = DeleteResult({"n": 1}, acknowledged=True)
     result = backend.remove("test_set", b"test_item")
     assert result is True
 
     # Test remove failure (not found)
-    mock_delete_result.deleted_count = 0
+    mock_collection.delete_one.return_value = DeleteResult({"n": 0}, acknowledged=True)
     result = backend.remove("test_set", b"missing_item")
     assert result is False
 
@@ -1415,9 +1414,7 @@ def test_mongodb_backend_storage_operations(mocker):
     assert exists_result is True
 
     # Test delete
-    mock_delete_result = mocker.MagicMock()
-    mock_delete_result.deleted_count = 1
-    mock_collection.delete_one.return_value = mock_delete_result
+    mock_collection.delete_one.return_value = DeleteResult({"n": 1}, acknowledged=True)
     deleted = backend.delete("test_key")
     assert deleted is True
 
@@ -1476,20 +1473,31 @@ def _assert_conditional_reap(collection, key, expiry):
     )
 
 
-def test_mongodb_backend_storage_ttl_expired_returns_none_and_reaps(mocker):
-    """Expired storage is absent after the backend's conditional lazy reap."""
-    config = MongoDBSettings()
-    backend = MongoDBBackend(config)
-    mocker.patch("scrapy_extension.backends.mongodb.MongoClient")
-    backend.connect()
-    mock_collection = mocker.MagicMock()
-    backend._storage_collection = mock_collection
-
-    past_time = datetime.now(tz=UTC) - timedelta(seconds=60)
-    mock_collection.find_one.return_value = {"key": "k", "expireAt": past_time}
+@pytest.mark.parametrize(
+    ("reply", "warns"),
+    [
+        (DeleteResult({"n": 0}, acknowledged=True), False),
+        (DeleteResult({"n": 1}, acknowledged=True), False),
+        (DeleteResult({}, acknowledged=True), True),
+        (DeleteResult({"n": 2}, acknowledged=True), True),
+        (DeleteResult({}, acknowledged=False), True),
+    ],
+)
+def test_mongodb_expired_reap_checks_count_without_changing_the_miss(
+    mocker, reply, warns
+):
+    backend, collection = _storage_backend(mocker)
+    expiry = datetime.now(tz=UTC) - timedelta(seconds=60)
+    collection.find_one.return_value = {"key": "k", "expireAt": expiry}
+    collection.delete_one.return_value = reply
+    warning = mocker.patch("scrapy_extension.backends.mongodb.logger.warning")
 
     assert backend.ttl("k") is None
-    _assert_conditional_reap(mock_collection, "k", past_time)
+    _assert_conditional_reap(collection, "k", expiry)
+    if warns:
+        warning.assert_called_once_with("Failed to reap expired MongoDB storage key")
+    else:
+        warning.assert_not_called()
 
 
 def test_mongodb_backend_storage_ttl_reap_failure_still_returns_none(mocker):
@@ -2157,8 +2165,8 @@ def test_mongodb_expired_reap_does_not_delete_a_concurrent_fresh_write(mocker):
             for field, predicate in query.items()
         ):
             current_document = None
-            return mocker.MagicMock(deleted_count=1)
-        return mocker.MagicMock(deleted_count=0)
+            return DeleteResult({"n": 1}, acknowledged=True)
+        return DeleteResult({"n": 0}, acknowledged=True)
 
     mock_collection.find_one.side_effect = find_one
     mock_collection.delete_one.side_effect = delete_one
