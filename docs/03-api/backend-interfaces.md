@@ -85,6 +85,18 @@ Every backend inherits `Backend` and implements all of:
 | `ack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Acknowledge a popped message. Default is a no-op. |
 | `nack` | `(queue_name: str, *, token: Any \| None = None) -> None` | Negatively acknowledge (requeue/re-deliver). Default is a no-op. |
 
+**Pass serialized `bytes` to `push()`.** All eight bundled queues reject
+other types with `TypeError("item must be bytes")` before broker setup or I/O.
+A valid type does not guarantee a valid size:
+
+- **SQS:** send 1–786,432 raw bytes. The backend handles base64 encoding.
+- **RocketMQ:** stay within the `max_message_size` in effect when the connection opened.
+
+Both limits apply to the actual bytes, not the length reported by a subclass.
+A size violation raises `QueueError` before sending. See
+[direct queue payloads](../06-guides/user-guides/migration-guide.md#direct-queue-payloads)
+for conversion examples.
+
 Every queue plugin implements the four abstract queue methods. **Atomic-pop
 plugins** (`requires_ack=False`) may inherit the acknowledgement defaults.
 **Deferred-ack plugins** (`requires_ack=True`) must also provide concrete,

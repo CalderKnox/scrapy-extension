@@ -26,7 +26,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Custom queue identity stamps | No rewrite for valid pairs or omitted stamps. Repair malformed requests before consumption. | [Queue identity stamps](#queue-identity-stamps) |
 | Queue wire format, fan-out names, SQS/Kafka physical names, or queue backend semantics | Stop writers and drain or migrate per backend; never mix generations | [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [SQS physical queue-name v2 migration](#sqs-physical-queue-name-v2-migration) |
 | Stateful queue snapshots | Yes when changing owner/key layout; stop all writers and drain or migrate deliberately | [Strategy Snapshots](#strategy-snapshots) |
-| Direct `store()` calls | No rewrite for binary values. Check callers that relied on implicit conversion. | [Storage payloads](#storage-payloads) |
+| Direct `push()` or `store()` calls | No rewrite for binary values. Check producers that relied on implicit conversion. | [Direct queue payloads](#direct-queue-payloads), [Storage payloads](#storage-payloads) |
 | Storage TTL, DynamoDB revisions, batched close, or clear behavior | No rewrite for normal rows; legacy revisionless/TTL data needs a stopped-writer maintenance pass | [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Mixed collections, ambiguous legacy keys, or rollback | Stop all writers; verify and roll back with old workers only | [Validation and Rollback](#validation-and-rollback), [Preflight](#preflight) |
 
@@ -37,7 +37,7 @@ stopped-writer window and a tested backup. Never run mixed old and new writers.
 | Configuration and validation | [Preflight](#preflight), [Bundled Settings Scalar Grammar](#bundled-settings-scalar-grammar), [Mode-Scoped Topology Settings](#mode-scoped-topology-settings), [Secret Setting Mutation](#secret-setting-mutation), [Configuration Changes](#configuration-changes), [Validation and Rollback](#validation-and-rollback) |
 | Pipeline, dedup, and storage | [Pipeline failure policy and key isolation](#pipeline-failure-policy-and-key-isolation), [Cuckoo Item-Deletion Contract](#cuckoo-item-deletion-contract), [Cuckoo Sizing and Saturation Metrics](#cuckoo-sizing-and-saturation-metrics), [Storage payloads](#storage-payloads), [TTL Contract](#ttl-contract), [Batched Storage Close Retry](#batched-storage-close-retry), [Lease and Clear Semantics](#lease-and-clear-semantics) |
 | Brokers and transport | [Pulsar Polling and Teardown Semantics](#pulsar-polling-and-teardown-semantics), [Pulsar TLS Hostname Validation](#pulsar-tls-hostname-validation), [RocketMQ Authenticated TLS](#rocketmq-authenticated-tls), [Remote Plaintext Opt-in](#remote-plaintext-opt-in), [Standalone SQS/DynamoDB Remote HTTP Opt-in](#standalone-sqsdynamodb-remote-http-opt-in), [SQS Private boto3 Sessions](#sqs-private-boto3-sessions) |
-| Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
+| Redis, queue identity, and snapshots | [Redis Physical-Key Layout](#redis-physical-key-layout), [Redis Connection Generations](#redis-connection-generations), [Redis Timeout Retry Policy](#redis-timeout-retry-policy), [Redis Deployment Modes and Endpoint Grammar](#redis-deployment-modes-and-endpoint-grammar), [Direct queue payloads](#direct-queue-payloads), [Queued-Request Wire Format](#queued-request-wire-format), [Queue Strategy Fan-out Names](#queue-strategy-fan-out-names), [Strategy Snapshots](#strategy-snapshots) |
 | Lifecycle and settlement | [DupeFilter Lifecycle Admission](#dupefilter-lifecycle-admission), [Pipeline and Spider Lifecycle Cleanup](#pipeline-and-spider-lifecycle-cleanup), [Scheduler Settlement and Provider Deferreds](#scheduler-settlement-and-provider-deferreds), [Connection Manager Retirement](#connection-manager-retirement) |
 
 ## Preflight
@@ -705,6 +705,26 @@ manager. `BackendSpiderMixin` close waits that fail validation surface the
 failure instead of releasing the manager under an active construction, and a
 failed queue/scheduler construction restores its consumer-queue claim so a retry
 may use a different literal name.
+
+## Direct queue payloads
+
+**Update producers that pass anything other than `bytes` to `push()`.** If
+producers already send serialized bytes, keep the existing queues and backlog.
+This input check changes neither message encoding nor queue names.
+
+- For text, use the encoding the consumer expects, for example
+  `backend.push("jobs", text.encode("utf-8"))`.
+- For a `bytearray` or `memoryview`, use `backend.push("jobs", bytes(buffer))`.
+  Unlike `push()`, direct [Memcached and DynamoDB storage writes](#storage-payloads)
+  still accept these buffers.
+- For structured data, use the serializer paired with the consumer's decoder.
+
+`TypeError("item must be bytes")` means the backend rejected the item before
+broker setup. Fix the input rather than retrying the connection. If `QueueError`
+reports a size violation, check the serialized bytes: SQS accepts 1–786,432
+raw bytes before base64 encoding; RocketMQ uses the `max_message_size` captured
+when the connection opened. Both measure the bytes they send, even if a `bytes`
+subclass reports a different length.
 
 ## Queued-Request Wire Format
 

@@ -18,7 +18,7 @@ successfully can still miss the existing backlog if its queue names changed.
 | Operators | Use Python 3.11+ and `Scrapy>=2.20.0,<3`. Validate topology and TLS settings and check for removed options. | [Breaking changes](#breaking) · [Security](#security) · [Removed](#removed) |
 | Teams with queued work | Match physical keys and snapshot owners. Check custom producers and the backlog for incomplete, null or empty identity stamps before starting workers. | [Compatibility](#compatibility-and-upgrade) · [Queue identity checks](../docs/06-guides/user-guides/migration-guide.md#queue-identity-stamps) |
 | MongoDB operators | Use consistent case for set names and storage keys. Check unique indexes before relying on two spellings. | [Diagnose write conflicts](../docs/05-runbooks/runbook.md#diagnose-mongodb-write-conflicts) |
-| Direct storage callers | Encode text and serialize objects to `bytes` before calling `store()`. Valid binary records need no rewrite. | [Storage payloads](../docs/06-guides/user-guides/migration-guide.md#storage-payloads) |
+| Direct backend callers | Pass serialized `bytes` to `push()` and `store()`. These input checks require no backlog or binary record rewrite. | [Queue payloads](../docs/06-guides/user-guides/migration-guide.md#direct-queue-payloads) · [Storage payloads](../docs/06-guides/user-guides/migration-guide.md#storage-payloads) |
 | Spider and plugin authors | Separate download acknowledgement from item durability. Check which operations the selected backend supports. | [Public API additions](#added) · [Backend matrix](../docs/07-reference/backend-matrix.md) |
 | Release maintainers | Verify the wheel and source archive together before tagging. Test the downloaded release, not a local rebuild. | [Changed](#changed) · [Release procedure](../docs/05-runbooks/runbook.md#cutting-a-release) |
 
@@ -356,6 +356,12 @@ before allowing a new worker to consume the backlog.
 
 #### Queues and delivery
 
+- **Serialize items to `bytes` before calling `push()`.** All eight bundled
+  queue backends now reject other types with `TypeError("item must be bytes")`
+  before connecting, creating a queue or topic, or publishing. If you pass a
+  `bytearray` or `memoryview`, convert it to `bytes` first. This check does not
+  change the wire format or require a backlog migration. See
+  [Direct queue payloads](../docs/06-guides/user-guides/migration-guide.md#direct-queue-payloads).
 - **Cuckoo item-level deletion is now fail-safe unsupported.** Calling
   `CuckooMembershipFilter.remove()` now raises `NotImplementedError` without
   mutating the filter. The former behavior could delete a resident item when an
@@ -1406,10 +1412,12 @@ before allowing a new worker to consume the backlog.
     aligned on `\Z` as drift hardening (they consume via `fullmatch` and were
     never vulnerable), and direct Memcached storage keys carry the server-side
     250-byte ceiling before any write is lost to a driver rejection.
-  - **RocketMQ `max_message_size` is now enforced at push time.** The
-    setting was previously declared but unconsumed (a dead config); oversized
-    items now raise `QueueError(operation="push")` client-side instead of
-    surfacing later as an opaque broker error.
+  - **SQS and RocketMQ check the actual payload size before sending.** SQS
+    accepts 1–786,432 raw bytes before base64 encoding. RocketMQ enforces
+    the `max_message_size` captured at connection time instead of leaving
+    the check to the broker. Both raise `QueueError(operation="push")`
+    for size violations, even when a `bytes` subclass
+    overrides its length, truth value, or conversion to `bytes`.
   - **RocketMQ `send_timeout` is capped at 300,000 ms** (and the
     per-request timeout at `_MAX_REQUEST_TIMEOUT_S=300` s) so a stray-zero typo
     cannot wedge the gRPC per-RPC deadline for hours.
