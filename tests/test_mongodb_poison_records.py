@@ -255,6 +255,30 @@ def test_concurrent_contention_uses_one_atomic_command_per_pop(
     assert collection.documents == [poison]
 
 
+@pytest.mark.parametrize("item", [None, _MARKER, [b"payload"], {"item": b"payload"}, 1])
+def test_push_rejects_bson_encodable_nonbinary_items_before_insert(
+    mocker: Any, item: object
+) -> None:
+    collection = mocker.MagicMock()
+    backend = _backend(mocker, collection)
+
+    with pytest.raises(TypeError, match="^item must be bytes$"):
+        backend.push(_QUEUE, item=item)  # type: ignore[arg-type]
+
+    collection.insert_one.assert_not_called()
+
+
+@pytest.mark.parametrize("item", [b"", Binary(b"payload", subtype=128)])
+def test_push_preserves_binary_item_and_subtype(mocker: Any, item: bytes) -> None:
+    collection = mocker.MagicMock()
+    backend = _backend(mocker, collection)
+
+    backend.push(_QUEUE, item=item)
+
+    collection.insert_one.assert_called_once()
+    assert collection.insert_one.call_args.args[0]["item"] is item
+
+
 @pytest.mark.parametrize(
     "priority",
     [True, False, "1", float("nan"), float("inf"), float("-inf"), 10**100],

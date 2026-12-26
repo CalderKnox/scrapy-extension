@@ -248,14 +248,18 @@ def _validate_queue_push_arguments(
     item: bytes,
     priority: float = 0.0,
 ) -> None:
-    """Reject priorities whose negated stored form is not a finite BSON number."""
+    """Reject values that would create an undeliverable queue document."""
     _validate_key_name(queue_name, "queue_name")
+    item_type = type(item)
     del item
     _validate_priority(priority)
     if type(priority) is int:
         stored_priority = -priority
         if not (_BSON_INT64_MIN <= stored_priority <= _BSON_INT64_MAX):
             raise ValueError("priority must be a finite non-boolean number")
+    # BSON can encode text and lists, but only binary items are eligible to pop.
+    if not _safe_issubclass(item_type, bytes):
+        raise TypeError("item must be bytes")
 
 
 def _scalar_type(bson_type: str) -> dict[str, Any]:
@@ -1508,14 +1512,15 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
             priority: Priority value (higher = more urgent).
 
         Raises:
+            TypeError: If item is not bytes.
+            ValueError: If queue_name or priority is invalid.
             QueueError: If the push operation fails.
-            ValueError: If queue_name contains invalid characters.
         """
         _validate_key_name(queue_name, "queue_name")
         doc = {
             "queue_name": queue_name,
             "item": item,
-            "priority": -priority,  # Negated for DESC sort
+            "priority": -priority,  # Ascending sort returns higher priorities first.
             "created_at": datetime.now(tz=UTC),
         }
         try:
