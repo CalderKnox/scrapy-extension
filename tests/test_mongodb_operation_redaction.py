@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from bson.errors import InvalidBSON
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from scrapy_extension.backends.mongodb import MongoDBBackend
@@ -91,9 +92,20 @@ def _backend(mocker: Any) -> tuple[MongoDBBackend, Any, Any, Any]:
     return backend, queue_collection, set_collection, storage_collection
 
 
-def _failing_queue_operation(mocker: Any, method_name: str) -> Callable[[], object]:
+class _UnprintableDriverError(PyMongoError):
+    def __str__(self) -> str:
+        raise AssertionError("The backend must not render private driver errors")
+
+
+@pytest.fixture(params=[PyMongoError, InvalidBSON, _UnprintableDriverError])
+def driver_failure(request: pytest.FixtureRequest) -> Exception:
+    return request.param(_MARKER)
+
+
+def _failing_queue_operation(
+    mocker: Any, method_name: str, failure: Exception
+) -> Callable[[], object]:
     backend, queue_collection, _set_collection, _storage_collection = _backend(mocker)
-    failure = PyMongoError(_MARKER)
     if method_name == "push":
         queue_collection.insert_one.side_effect = failure
         return lambda: backend.push(_MARKER, _MARKER.encode())
@@ -127,8 +139,9 @@ def test_direct_mongodb_queue_operation_rebuilds_private_error_graph(
     method_name: str,
     expected_operation: str,
     expected_message: str,
+    driver_failure: Exception,
 ) -> None:
-    operation = _failing_queue_operation(mocker, method_name)
+    operation = _failing_queue_operation(mocker, method_name, driver_failure)
 
     with pytest.raises(QueueError) as exc_info:
         operation()
@@ -140,9 +153,10 @@ def test_direct_mongodb_queue_operation_rebuilds_private_error_graph(
     _assert_terminal_error_is_redacted(error, _MARKER)
 
 
-def _failing_set_operation(mocker: Any, method_name: str) -> Callable[[], object]:
+def _failing_set_operation(
+    mocker: Any, method_name: str, failure: Exception
+) -> Callable[[], object]:
     backend, _queue_collection, set_collection, _storage_collection = _backend(mocker)
-    failure = PyMongoError(_MARKER)
     if method_name == "add":
         set_collection.insert_one.side_effect = failure
         return lambda: backend.add(_MARKER, _MARKER.encode())
@@ -172,9 +186,9 @@ def _failing_set_operation(mocker: Any, method_name: str) -> Callable[[], object
     ],
 )
 def test_direct_mongodb_set_operation_rebuilds_private_error_graph(
-    mocker: Any, method_name: str, expected_message: str
+    mocker: Any, method_name: str, expected_message: str, driver_failure: Exception
 ) -> None:
-    operation = _failing_set_operation(mocker, method_name)
+    operation = _failing_set_operation(mocker, method_name, driver_failure)
 
     with pytest.raises(BackendConnectionError) as exc_info:
         operation()
@@ -185,9 +199,10 @@ def test_direct_mongodb_set_operation_rebuilds_private_error_graph(
     _assert_terminal_error_is_redacted(error, _MARKER)
 
 
-def _failing_storage_operation(mocker: Any, method_name: str) -> Callable[[], object]:
+def _failing_storage_operation(
+    mocker: Any, method_name: str, failure: Exception
+) -> Callable[[], object]:
     backend, _queue_collection, _set_collection, storage_collection = _backend(mocker)
-    failure = PyMongoError(_MARKER)
     if method_name == "store":
         storage_collection.replace_one.side_effect = failure
         return lambda: backend.store(_MARKER, _MARKER.encode())
@@ -225,8 +240,9 @@ def test_direct_mongodb_storage_operation_rebuilds_private_error_graph(
     method_name: str,
     expected_operation: str,
     expected_message: str,
+    driver_failure: Exception,
 ) -> None:
-    operation = _failing_storage_operation(mocker, method_name)
+    operation = _failing_storage_operation(mocker, method_name, driver_failure)
 
     with pytest.raises(StorageError) as exc_info:
         operation()

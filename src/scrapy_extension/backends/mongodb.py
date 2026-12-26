@@ -1673,9 +1673,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 if count is None:
                     raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len")
                 return count
-        except PyMongoError as e:
-            msg = f"Failed to get queue length for {queue_name}: {e}"
-            raise QueueError(msg, queue_name=queue_name, operation="queue_len") from e
+        except (PyMongoError, BSONError) as e:
+            raise QueueError(_MONGODB_QUEUE_LENGTH_ERROR, operation="queue_len") from e
 
     @queue_operation_error_boundary(
         "clear_queue",
@@ -1699,9 +1698,8 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                 generation.queue_collection.delete_many(
                     _queue_owner_filter(queue_name), collation=_IDENTIFIER_COLLATION
                 )
-        except PyMongoError as e:
-            msg = f"Failed to clear queue {queue_name}: {e}"
-            raise QueueError(msg, queue_name=queue_name, operation="clear_queue") from e
+        except (PyMongoError, BSONError) as e:
+            raise QueueError(_MONGODB_QUEUE_CLEAR_ERROR, operation="clear_queue") from e
 
     # SetBackend implementation
     @set_operation_error_boundary(
@@ -1783,10 +1781,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     collation=_IDENTIFIER_COLLATION,
                 )
                 deleted = _deleted_one_result(result)
-        except PyMongoError as e:
+        except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
-                f"MongoDB set remove failed for {set_name!r}: {e}",
-                backend_type="mongodb",
+                _MONGODB_SET_REMOVE_ERROR, backend_type="mongodb"
             ) from e
         if deleted is None:
             raise BackendConnectionError(
@@ -1850,10 +1847,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                         _MONGODB_SET_LENGTH_ERROR, backend_type="mongodb"
                     )
                 return count
-        except PyMongoError as e:
+        except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
-                f"MongoDB set length failed for {set_name!r}: {e}",
-                backend_type="mongodb",
+                _MONGODB_SET_LENGTH_ERROR, backend_type="mongodb"
             ) from e
 
     @set_operation_error_boundary(
@@ -1879,14 +1875,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     {"set_name": _exact_string(set_name)},
                     collation=_IDENTIFIER_COLLATION,
                 )
-        except PyMongoError as e:
-            # R-rclears-mongo: wrap operational PyMongoError (parity with add
-            # R-dupe-1 #38 + redis clear_set #71) so BackendDupeFilter's
-            # graceful-degradation arm can fire; a raw leak crashes callers
-            # expecting BackendError.
+        except (PyMongoError, BSONError) as e:
             raise BackendConnectionError(
-                f"MongoDB set clear failed for {set_name!r}: {e}",
-                backend_type="mongodb",
+                _MONGODB_SET_CLEAR_ERROR, backend_type="mongodb"
             ) from e
 
     # StorageBackend implementation
@@ -1928,8 +1919,9 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     collation=_IDENTIFIER_COLLATION,
                 )
         except (PyMongoError, BSONError, OverflowError) as e:
-            msg = f"Failed to store key {key!r} in MongoDB: {e}"
-            raise StorageError(msg, operation="store", key=key) from e
+            raise StorageError(
+                _MONGODB_STORAGE_STORE_ERROR, operation="store", key=None
+            ) from e
 
     def _read_current_storage(
         self,
@@ -2072,9 +2064,10 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     {"key": _exact_string(key)}, collation=_IDENTIFIER_COLLATION
                 )
                 deleted = _deleted_one_result(result)
-        except PyMongoError as e:
-            msg = f"Failed to delete key {key!r} in MongoDB: {e}"
-            raise StorageError(msg, operation="delete", key=key) from e
+        except (PyMongoError, BSONError) as e:
+            raise StorageError(
+                _MONGODB_STORAGE_DELETE_ERROR, operation="delete", key=None
+            ) from e
         if deleted is None:
             raise StorageError(
                 _MONGODB_STORAGE_DELETE_ERROR, operation="delete", key=key
@@ -2165,9 +2158,7 @@ class MongoDBBackend(Backend, QueueBackend, SetBackend, StorageBackend):
                     storage_collection.delete_many(
                         {"_id": {"$ne": _CAPABILITY_DOMAIN_MARKER_ID}}
                     )
-        except PyMongoError as e:
-            if prefix:
-                msg = f"Failed to clear MongoDB storage (prefix={prefix!r}): {e}"
-            else:
-                msg = f"Failed to clear MongoDB storage: {e}"
-            raise StorageError(msg, operation="clear_storage", key=None) from e
+        except (PyMongoError, BSONError) as e:
+            raise StorageError(
+                _MONGODB_STORAGE_CLEAR_ERROR, operation="clear_storage", key=None
+            ) from e
