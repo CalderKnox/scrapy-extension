@@ -2,18 +2,15 @@
 
 ## Summary
 
-This document describes the stability tiers of `scrapy-extension`'s public
-surface, so downstream users can decide what is safe to depend on.
+**Use Stable interfaces for integrations and check the tier of each backend
+and strategy separately.** A stable interface can have an experimental
+implementation.
 
-- **Who it is for:** downstream operators and third-party plugin authors who
-  build on the package or its backend contracts.
-- **What it promises:** tiers follow Semantic Versioning 2.0.0, including its
-  pre-1.0 rule; Stable surfaces avoid intentional breaking changes in patch
-  releases, Experimental surfaces may change in a minor release with changelog
-  notice, and Internal surfaces carry no compatibility promise.
-- **What to do first:** check the component, strategy, and backend tables below
-  before depending on a symbol, treat Experimental rows as subject to change,
-  and never import Internal helpers directly.
+| Tier | What to plan for before 1.0 |
+| --- | --- |
+| Stable | Patch releases avoid intentional breaking changes. Review minor upgrades for compatibility. |
+| Experimental | Check the [changelog](CHANGELOG.md) for changes before each minor upgrade. |
+| Internal | Keep these helpers out of application and plugin imports. They carry no compatibility promise. |
 
 ## Stability model
 

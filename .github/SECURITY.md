@@ -2,21 +2,14 @@
 
 ## Summary
 
-This document is the security contract for `scrapy-extension`. It is written
-for downstream operators, integrators, and security researchers who deploy or
-audit the package.
+**[Report vulnerabilities privately](#reporting-a-vulnerability).** Include
+the affected version, a minimal reproduction and the impact. Keep sensitive
+details out of public issues.
 
-- **What it promises:** security fixes land on the **latest published pre-1.0
-  release** only, private vulnerability reports receive acknowledged triage
-  targets, and the built-in controls below are enforced in code.
-- **What to do first:** report vulnerabilities privately — do not open a public
-  issue. Use the [GitHub Security Advisory](https://github.com/azwpayne/scrapy-extension/security/advisories/new)
-  or email <paynewu0719@gmail.com> with the affected version, a minimal
-  reproduction, and the impact.
-- **Before relying on a guarantee:** review [Built-in security controls](#built-in-security-controls)
-  (redaction boundaries, transport validation, input validation, JSON-only
-  serialization, and ack safety) and see [`STABILITY.md`](STABILITY.md) for
-  backend maturity tiers.
+- **For reporters** — see the [response targets](#response-sla) for triage.
+- **For operators** — only the **latest published pre-1.0 release** receives
+  security fixes. Check [built-in security controls](#built-in-security-controls)
+  and [backend maturity](STABILITY.md) before deployment.
 
 ## Policy and support
 
