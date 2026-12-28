@@ -7,7 +7,7 @@
 
 ## Summary
 
-<!-- One-sentence definition or lookup purpose. -->
+<!-- Give the default and the condition that warrants a different choice. -->
 
 ## Reference
 

@@ -5,6 +5,10 @@
 - **Last reviewed:** YYYY-MM-DD
 - **Related:** {ADRs, decisions, or implementation links}
 
+## Summary
+
+<!-- Lead with the proposed design and the constraint it resolves. -->
+
 ## Context
 
 <!-- Problem, constraints, and current behavior. -->

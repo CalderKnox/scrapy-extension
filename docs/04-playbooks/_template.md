@@ -7,7 +7,7 @@
 
 ## Outcome
 
-<!-- What the reader will complete. -->
+<!-- Name the task, the safest first action and the observable result. -->
 
 ## Prerequisites
 

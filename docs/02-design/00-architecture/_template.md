@@ -7,7 +7,7 @@
 
 ## Summary
 
-<!-- What boundary or invariant this page makes checkable. -->
+<!-- State the invariant and the failure it prevents. -->
 
 ## Contracts
 

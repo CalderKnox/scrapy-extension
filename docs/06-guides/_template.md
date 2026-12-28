@@ -8,7 +8,7 @@
 
 ## Goal
 
-<!-- What the reader will understand or accomplish. -->
+<!-- Describe the result, who needs it and how to recognize success. -->
 
 ## Before you begin
 

@@ -8,7 +8,7 @@
 
 ## What you will build
 
-<!-- Concrete result and learning objectives. -->
+<!-- Describe the working result and what the reader will observe. -->
 
 ## Prerequisites
 

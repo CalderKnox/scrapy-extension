@@ -6,9 +6,9 @@
 - **Last reviewed:** YYYY-MM-DD
 - **Related:** {design, ADR, or implementation links}
 
-## Purpose
+## Summary
 
-<!-- Contract scope and consumers. -->
+<!-- State what callers can rely on and when the operation can fail. -->
 
 ## Contract
 

@@ -8,7 +8,7 @@
 
 ## Trigger
 
-<!-- Alert, symptom, or scheduled task. -->
+<!-- Identify the symptom, immediate risk and first safe action. -->
 
 ## Immediate checks
 

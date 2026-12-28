@@ -7,7 +7,7 @@
 
 ## Summary
 
-<!-- One paragraph: what is proposed and what outcome it enables. -->
+<!-- State the proposed decision, expected benefit and main trade-off. -->
 
 ## Motivation
 

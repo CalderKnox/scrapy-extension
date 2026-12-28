@@ -8,7 +8,7 @@
 
 ## Goal
 
-<!-- Contributor outcome. -->
+<!-- Name the change and the test that proves it works. -->
 
 ## Prerequisites
 

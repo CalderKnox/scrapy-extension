@@ -9,11 +9,11 @@
 <!-- Use lowercase status values such as draft, proposed, accepted, or
      superseded. Use ISO dates (YYYY-MM-DD) and a stable owner/team name. -->
 
-## Purpose
+## Summary
 
-<!-- What this document helps the reader accomplish. -->
+<!-- Give the answer or recommended action and the main reason for it. -->
 
-## Content
+## Supporting details
 
 <!-- Authoritative information, organized with focused headings. -->
 

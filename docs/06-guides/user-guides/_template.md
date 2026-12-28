@@ -8,7 +8,7 @@
 
 ## Goal
 
-<!-- User task and expected outcome. -->
+<!-- Recommend an action and identify when it applies. -->
 
 ## Before you begin
 
