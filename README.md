@@ -1,9 +1,13 @@
 # Scrapy Extension
 
-Run one Scrapy crawl across multiple workers. **Start with Redis for the
-request queue, duplicate filter and item store.** Keep the default strategies
-unless you need different scheduling or storage behavior. You can move each
-role to a separate backend without changing your spider.
+**Start with Redis for the request queue, duplicate filter and item store.**
+Run the [first crawl](docs/06-guides/tutorials/first-crawl.md) twice to verify
+that workers share request history. You can move each role to a separate
+backend without changing your spider.
+
+Before adding workers, make callbacks and item writes safe to repeat. Two
+workers can accept the same request, and a download can finish before its
+items reach storage.
 
 [![CI](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml/badge.svg)](https://github.com/azwpayne/scrapy-extension/actions/workflows/codeql.yml)
@@ -15,11 +19,11 @@ role to a separate backend without changing your spider.
 
 **The defaults provide crash-safe, at-least-once scheduler admission, not
 end-to-end item delivery.** With `passthrough` and `set`, the bundled scheduler
-marks a request as seen only after the queue accepts it durably. Two workers
-can still enqueue the same new request before either publishes the marker.
+marks a request as seen only after the queue accepts it durably.
 
-- **Expect duplicates.** Make callbacks and writes safe to repeat. A queue
-  acknowledgement does not mean a callback finished or an item was stored.
+- **Expect duplicates.** Two workers can enqueue the same new request before
+  either publishes the marker. A queue acknowledgement does not confirm
+  callback completion or item persistence.
 - **Check where state lives.** A crash can lose requests held by a local queue
   strategy or items waiting for a `batched` flush. Local duplicate filters do
   not share history across workers.
