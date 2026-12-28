@@ -7,17 +7,15 @@
 - **Duration:** about 10 minutes
 - **Related:** [configuration reference](../../07-reference/configuration.md), [runbook](../../05-runbooks/runbook.md)
 
-This tutorial configures a new Scrapy project to use Redis for scheduling,
-duplicate filtering, and item storage. It assumes Python 3.11+, a Redis server
-on `localhost:6379`, and a project created with `scrapy startproject demo .`.
+**Run the same spider twice to check that workers share duplicate history.**
+The first run should fetch the page and yield items. A second process using
+the same Redis namespace should skip the request.
 
 ## What to do first
 
-**Five-minute path:** install the Redis extra and start a loopback Redis, enable
-the scheduler, dupefilter, pipeline, and Redis backend settings with a unique
-namespace, then crawl and verify dedup. Reset development state by choosing a
-new namespace or deleting only that namespace's keys — never flush a shared
-Redis database.
+Use Python 3.11+ and a fresh development namespace. Start Redis on
+`localhost:6379`, then run `scrapy startproject demo .` in an empty directory
+with the extension installed. Run the crawl commands from that directory.
 
 | Goal | Action | Procedure |
 |---|---|---|
@@ -76,7 +74,9 @@ import scrapy
 
 class QuotesSpider(scrapy.Spider):
     name = "quotes"
-    start_urls = ["https://quotes.toscrape.com/"]
+
+    async def start(self):
+        yield scrapy.Request("https://quotes.toscrape.com/", dont_filter=False)
 
     def parse(self, response):
         for quote in response.css("div.quote"):
@@ -84,9 +84,10 @@ class QuotesSpider(scrapy.Spider):
                    "author": quote.css("small.author::text").get()}
 ```
 
-Run `scrapy crawl quotes`. Requests, fingerprints, and yielded items now use
-Redis. Re-running with the same namespace demonstrates cross-process dedup;
-choose a unique namespace per application and deployment.
+Run `scrapy crawl quotes` twice. Compare the download and item counts.
+Scrapy's default `start_urls` requests bypass duplicate filtering, so this
+spider explicitly opts in. If both runs download the page, check that both
+processes use the same Redis database, namespace and spider name.
 
 To start over, use a new namespace or remove only the keys belonging to that
 namespace (`{demo-dev:queue:*}:*`, `demo-dev:set:*`, and

@@ -1,7 +1,7 @@
 # Tutorials
 
-Guided, step-by-step lessons that take a newcomer from zero to a working
-result. Start with the contents table and follow the lesson top to bottom.
+**Verify that two crawls share Redis state.** Run a spider in a fresh
+namespace, then repeat the crawl to see the duplicate filter at work.
 
 ## Contents
 
@@ -11,7 +11,5 @@ result. Start with the contents table and follow the lesson top to bottom.
 
 ## Related
 
-A tutorial is learning-oriented: follow it top to bottom. Repeatable task
-procedures belong in [04-playbooks/](../../04-playbooks/), user guidance in
-[../user-guides/](../user-guides/), and contributor extension guides in
-[../developer-guides/](../developer-guides/).
+For an existing deployment, check the [migration guide](../user-guides/migration-guide.md)
+before changing a namespace. A fresh namespace hides the existing backlog.
