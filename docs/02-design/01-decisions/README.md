@@ -1,9 +1,8 @@
 # Design decisions
 
-Local implementation and component trade-offs owned by design and code
-authors. Use the table below to find a decision and its status; cross-cutting
-or durable architecture decisions live in the
-[architecture decision records](../../01-adrs/).
+**Verify ownership before settling work.** The first decision covers broker
+reconnects and duplicate markers. The second covers failures during a
+handoff, shutdown or snapshot.
 
 ## Start here
 

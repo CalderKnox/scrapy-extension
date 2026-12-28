@@ -6,11 +6,9 @@
 - **Related:** [Decision 0001](0001-generation-fenced-delivery.md), [architecture checks](../00-architecture/current-architecture.md)
 - **Scope:** lifecycle ownership, settlement, validation, redaction, and snapshots
 
-Every cross-component boundary must fail closed and make ownership explicit:
-retry observer attachment once, gate multi-step publication, track ownership
-by exact identity tokens, validate exact scalar types, and commit snapshots
-manifest-last. Use the summary table as the shortest path; the sections below
-hold the full record.
+**Stop a handoff if ownership or completion is uncertain.** Track the exact
+owner, validate incoming values and make a snapshot visible only after all
+its chunks are safe.
 
 ## Start here
 

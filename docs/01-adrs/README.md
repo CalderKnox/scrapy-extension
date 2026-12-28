@@ -1,9 +1,8 @@
 # Architecture decision records
 
-Durable, cross-cutting architectural decisions, one per numbered record. Use
-the table below to find the governing ADR and its current status; copy the
-[ADR template](_template.md) to add a record and link related design notes to
-it.
+**Select backends by capability.** A single connection can serve multiple
+roles when the backend supports them. Separate services can handle queueing,
+duplicate filtering and storage independently.
 
 | ADR | Title | Status |
 | --- | ----- | ------ |

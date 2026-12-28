@@ -1,8 +1,8 @@
 # Modules
 
-Reserved for future module-level interface maps; no module documents are
-authored here yet. Until then, use the canonical API and source entry points
-below.
+**Start with the backend interfaces for supported behavior.** Follow the
+source link for implementation details. This section has no separate module
+maps yet.
 
 | Resource | What it covers |
 | --- | --- |

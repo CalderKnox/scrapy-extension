@@ -1,8 +1,8 @@
 # RFCs (Requests for Comments)
 
-Proposals for significant changes, circulated for discussion before any code
-is written. Choose this directory when you want to propose a change before
-building it; the table below is the shortest path to open proposals.
+**Propose significant changes before implementation.** State the decision
+you need, who benefits and the main trade-off. Use the design section for
+evidence, alternatives and rollout details.
 
 ## Contents
 

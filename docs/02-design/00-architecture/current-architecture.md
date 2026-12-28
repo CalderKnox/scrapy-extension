@@ -5,11 +5,10 @@
 - **Last reviewed:** 2026-12-25
 - **Related:** [architecture index](README.md), [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
 
-This page is the map of executable architecture contracts. Start with the
-architecture summary table to find the boundary, invariant, and evidence
-tests, then read the cross-cutting rules that apply across components; the
-detailed rationale for the cross-cutting lifecycle rules lives in
-[Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md).
+**Keep resources alive until work drains and publish results only when
+the underlying state is safe.** If recovery cannot establish ownership,
+stop before repeating cleanup. [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
+explains how those rules apply during failures.
 
 ## Architecture summary
 

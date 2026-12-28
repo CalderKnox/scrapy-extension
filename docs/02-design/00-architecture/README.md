@@ -1,8 +1,8 @@
 # Architecture
 
-Architecture checks hold the executable contracts that keep component
-boundaries safe, plus pointers to archived risk-review context. Use the table
-below to reach the entry point, then follow the linked tests and decisions.
+**Check who owns each operation and when its result becomes visible.**
+Use the linked tests to verify connection lifetime, durable publication and
+recovery before changing a component boundary.
 
 ## Start here
 

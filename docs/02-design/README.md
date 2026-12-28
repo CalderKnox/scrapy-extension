@@ -1,9 +1,9 @@
 # Design
 
-Design documents explain how the extension is built and why: executable
-architecture invariants, local delivery decisions, module interfaces,
-behavioral specifications, and links to the governing ADRs. Use the table
-below to jump to the section that answers your question.
+**Trace a request through admission, delivery and storage separately.**
+The scheduler needs proof of durability before publishing a shared duplicate
+marker. Only the client that received a delivery can settle it, and a
+successful download can precede an item write.
 
 ## Start here
 

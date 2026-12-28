@@ -1,8 +1,8 @@
 # Specifications
 
-Reserved for future behavioral specifications; no specification documents are
-authored here yet. Executable architecture contracts are the canonical owner
-today:
+**Use the architecture tests to verify behavior across components.**
+The contract index links each invariant to its tests. There are no separate
+specifications here yet.
 
 | Document | What it covers |
 | --- | --- |

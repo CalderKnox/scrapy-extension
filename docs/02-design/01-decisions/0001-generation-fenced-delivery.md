@@ -6,11 +6,9 @@
 - **Related:** [Decision 0002](0002-fail-closed-lifecycle-boundaries.md), `scrapy_extension.backends._generation`
 - **Scope:** broker delivery acknowledgement and deduplication marker publication
 
-A replacement broker client can reuse a delivery ID while the original request
-is still in flight, and a deduplication marker can outlive a worker that
-accepted a request into memory. Generation-fenced delivery binds settlement to
-the backend incarnation that issued a delivery and publishes deduplication
-markers only after worker-crash durability is proven.
+**Settle a delivery only through the client that received it.** A replacement
+can reuse the same delivery ID. Publish a shared duplicate marker only after
+the queue confirms that the request can survive a worker crash.
 
 | Concern | Fence |
 | --- | --- |

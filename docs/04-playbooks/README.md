@@ -1,8 +1,8 @@
 # Playbooks
 
-Step-by-step how-to guides for recurring tasks and workflows. Use the
-contents table to open the playbook for your task; production procedures live
-in [05-runbooks/](../05-runbooks/).
+**Test the outcome your change can affect.** A queue acknowledgement
+and a stored item are separate outcomes. Use the [maintainer playbook](playbook.md)
+to trace ownership and choose regression checks for each step.
 
 ## Contents
 
