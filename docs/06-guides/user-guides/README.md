@@ -1,15 +1,10 @@
 # User Guides
 
-Documentation for people who use the software this project produces. Use the
-contents table to find the guide for the task at hand.
+**Check whether the upgrade changes how workers find or read saved data.**
+Use the [migration guide](migration-guide.md) to classify the change before
+scheduling downtime.
 
-## Contents
-
-| Document | Description |
-| -------- | ----------- |
-| [Migration Guide](migration-guide.md) | Upgrading between releases: persisted data, settings, deprecations |
-
-## Related
-
-Focus on tasks and outcomes, not internals — contributor-facing material
-belongs in [developer-guides/](../developer-guides/).
+- **Settings only** — validate the new values and restart workers consistently.
+- **Keys, snapshots or payload formats** — plan a backup, stop writers and
+  verify the backlog before resuming the crawl.
+- **Unexpected results** — follow the [recovery checks](../../05-runbooks/runbook.md#recovery-checks).

@@ -6,17 +6,15 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [CHANGELOG](../../../.github/CHANGELOG.md), [runbook](../../05-runbooks/runbook.md), [configuration reference](../../07-reference/configuration.md)
 
-This guide covers the persisted-state and configuration changes in the current
-unreleased line. Treat a backend migration as a maintenance event: stop all old
-and new workers before moving state. Mixed writers can make rollback ambiguous
-and can corrupt FIFO/ack assumptions even when individual records look valid.
+**Stop all old and new workers before moving persisted state.** Mixed writers
+can break queue ordering and acknowledgements and make rollback ambiguous.
 
 ## Decision at a glance
 
-**What to do first:** decide whether your change is configuration-only or a
-persisted-state migration. Configuration-only changes need coherent settings and
-a restart; any key, snapshot, wire, or physical-name migration needs a
-stopped-writer window and a tested backup. Never run mixed old and new writers.
+Classify the unreleased changes that apply to your deployment. For settings
+alone, validate the configuration and restart workers with consistent values.
+For changes to physical names, keys, snapshots or wire formats, test a backup
+and schedule a stopped-writer window before the migration.
 
 | Change area | Data migration required? | Start with |
 |---|---|---|

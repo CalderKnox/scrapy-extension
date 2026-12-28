@@ -1,8 +1,8 @@
 # Guides
 
-Task-oriented documentation: guided lessons for newcomers, contributor
-how-tos, and guides for users of the software. Pick a section from the
-contents table by audience and goal.
+**Start with the [Redis tutorial](tutorials/first-crawl.md) for a new project.**
+If workers already share a queue, check the [migration guide](user-guides/migration-guide.md)
+before changing settings. To add a backend, follow the [plugin guide](developer-guides/backend-plugins.md).
 
 ## Contents
 

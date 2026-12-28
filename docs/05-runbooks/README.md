@@ -1,13 +1,18 @@
 # Runbooks
 
-Operational procedures for building, deploying, and operating the system. Use
-the contents table to start with deployment, monitoring, or incident response.
+**Preserve delivery evidence before retrying work.** A timeout can leave a
+write unconfirmed. Use the [operations runbook](runbook.md) to decide when
+it is safe to resume.
 
 ## Contents
 
-| Document | Description |
-| -------- | ----------- |
-| [Operations Runbook](runbook.md) | Deployment, monitoring, and incident response for the distributed queue |
+| Situation | First action |
+| --- | --- |
+| A crawl stalls | [Check worker and broker state](runbook.md#operator-quickstart-five-minute-triage) |
+| A write times out | [Identify which operation still owns the work](runbook.md#timeout-ownership) |
+| Workers are ready to restart | [Verify recovery](runbook.md#recovery-checks) |
+| A deployment is planned | [Check configuration and persisted state](runbook.md#deployment-and-maintenance-preflight) |
+| A release is ready | [Follow the release procedure](runbook.md#cutting-a-release) |
 
 ## What belongs here
 

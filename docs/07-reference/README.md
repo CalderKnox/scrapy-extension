@@ -1,8 +1,8 @@
 # Reference
 
-Look-it-up material: glossary, configuration and environment reference,
-compatibility matrices, and external links. Use the contents table below when
-you need an exact value or backend matrix.
+**Choose a backend by role before configuring it.** Redis, MongoDB and
+ElasticSearch support all three roles. A queue-only broker needs separate
+backends for shared duplicate filtering and item storage.
 
 ## Contents
 
@@ -13,5 +13,5 @@ you need an exact value or backend matrix.
 
 ## Related
 
-Reference is consultative, not narrative — keep it factual and complete.
-Interface and schema contracts belong in [03-api/](../03-api/).
+For method signatures and payload formats, see the [API contracts](../03-api/).
+Before changing physical keys, check the [migration guide](../06-guides/user-guides/migration-guide.md).
