@@ -6,20 +6,15 @@
 - **Last reviewed:** 2026-12-25
 - **Related:** [backend interfaces](../../03-api/backend-interfaces.md), [current architecture](../../02-design/00-architecture/current-architecture.md)
 
-> Back to [Architecture checks](../../02-design/00-architecture/current-architecture.md) · [README](../../../README.md)
-
-`scrapy-extension` ships 10 bundled backends (Redis, MongoDB, Kafka, RabbitMQ,
-ElasticSearch, RocketMQ, Pulsar, SQS, Memcached, DynamoDB). You do **not** need to
-fork the package to add another — any installed distribution can register a backend
-through the `scrapy_extension.backends` entry-point group, and it is then selectable
-via `SCRAPY_BACKEND_TYPE` exactly like a bundled one.
-
-This document is the authoring contract for 3rd-party plugin authors. `BackendDescriptor` entry-point registration is currently **Experimental** (see [`STABILITY.md`](../../../.github/STABILITY.md)): usable, tested, and intended for plugin authors, but still allowed to evolve in a minor `0.x` release until a third-party ecosystem validates the surface. The guide covers the entry-point shape, the descriptor dataclass, the lazy-import rule, bundled-wins precedence, and a worked end-to-end example.
+**Publish your backend as an installable plugin.** Register it through the
+`scrapy_extension.backends` entry-point group so users can select it with
+`SCRAPY_BACKEND_TYPE` without modifying Scrapy Extension.
 
 ## Decision at a glance
 
-**What to do first:** ship the smallest contract-compliant plugin, then run the
-smoke tests before publishing.
+`BackendDescriptor` registration is [**Experimental**](../../../.github/STABILITY.md)
+and can change in a minor `0.x` release. Use a distinct name because bundled
+backends take precedence. Test discovery and compatibility before publishing.
 
 1. Implement a backend class against `QueueBackend`, `SetBackend`, and/or
    `StorageBackend`, plus a settings model constructible from the

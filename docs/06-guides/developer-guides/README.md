@@ -1,10 +1,11 @@
 # Developer Guides
 
-How to extend the repository: authoring a third-party backend. For environment
-setup, branches, commits, and workflows, follow
-[CONTRIBUTING.md](../../../.github/CONTRIBUTING.md) and the
-[playbook](../../04-playbooks/playbook.md); check the matching API and design
-contracts before changing code.
+**Package a custom backend as a separate distribution.** Choose the
+[interfaces](../../03-api/backend-interfaces.md) your backend supports,
+register it and test discovery in an installed environment.
+
+For repository changes, follow [CONTRIBUTING.md](../../../.github/CONTRIBUTING.md)
+and the [maintainer playbook](../../04-playbooks/playbook.md).
 
 | Document | Description |
 | -------- | ----------- |
