@@ -1,8 +1,9 @@
 # Guides
 
-**Start with the [Redis tutorial](tutorials/first-crawl.md) for a new project.**
-If workers already share a queue, check the [migration guide](user-guides/migration-guide.md)
-before changing settings. To add a backend, follow the [plugin guide](developer-guides/backend-plugins.md).
+**Choose the guide that matches the state of your deployment.**
+For a new project, run the [Redis tutorial](tutorials/first-crawl.md). For
+a live queue, check the [migration guide](user-guides/migration-guide.md)
+before changing settings. To add a backend, use the [plugin guide](developer-guides/backend-plugins.md).
 
 ## Contents
 

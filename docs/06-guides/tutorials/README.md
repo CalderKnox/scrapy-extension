@@ -1,7 +1,8 @@
 # Tutorials
 
-**Verify that two crawls share Redis state.** Run a spider in a fresh
-namespace, then repeat the crawl to see the duplicate filter at work.
+**A second crawl should skip a request the first crawl already handled.**
+Run the same spider twice in a fresh Redis namespace to verify that the
+duplicate history survives between processes.
 
 ## Contents
 

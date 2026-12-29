@@ -1,8 +1,8 @@
 # Developer Guides
 
-**Package a custom backend as a separate distribution.** Choose the
-[interfaces](../../03-api/backend-interfaces.md) your backend supports,
-register it and test discovery in an installed environment.
+**Distribute a custom backend as an installable plugin.** Implement the
+[interfaces](../../03-api/backend-interfaces.md) for its roles, register
+the backend and verify that a clean installation discovers it.
 
 For repository changes, follow [CONTRIBUTING.md](../../../.github/CONTRIBUTING.md)
 and the [maintainer playbook](../../04-playbooks/playbook.md).

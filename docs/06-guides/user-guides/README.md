@@ -1,8 +1,8 @@
 # User Guides
 
-**Check whether the upgrade changes how workers find or read saved data.**
-Use the [migration guide](migration-guide.md) to classify the change before
-scheduling downtime.
+**Plan downtime around changes to persisted data.** Use the
+[migration guide](migration-guide.md) to check whether workers will
+locate and decode existing requests the same way after the upgrade.
 
 - **Settings only** — validate the new values and restart workers consistently.
 - **Keys, snapshots or payload formats** — plan a backup, stop writers and

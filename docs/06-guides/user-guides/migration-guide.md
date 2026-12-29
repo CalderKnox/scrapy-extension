@@ -6,15 +6,20 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [CHANGELOG](../../../.github/CHANGELOG.md), [runbook](../../05-runbooks/runbook.md), [configuration reference](../../07-reference/configuration.md)
 
-**Stop all old and new workers before moving persisted state.** Mixed writers
-can break queue ordering and acknowledgements and make rollback ambiguous.
+**Stop all old and new workers before moving persisted state.** If workers
+write during the move, they can disrupt queue ordering, invalidate
+acknowledgements and make it unclear which copy to restore.
 
 ## Decision at a glance
 
-Classify the unreleased changes that apply to your deployment. For settings
-alone, validate the configuration and restart workers with consistent values.
-For changes to physical names, keys, snapshots or wire formats, test a backup
-and schedule a stopped-writer window before the migration.
+- **Settings only.** Validate the new configuration and restart workers
+  with consistent values.
+- **Stored names, keys, snapshots or wire formats.** Test a backup and
+  schedule a window with all writers stopped.
+- **Uncertain or mixed data.** Keep writers stopped until you can
+  [validate the data or roll back](#validation-and-rollback).
+
+### Migration requirements by change
 
 | Change area | Data migration required? | Start with |
 |---|---|---|

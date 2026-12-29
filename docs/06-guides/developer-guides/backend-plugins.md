@@ -6,9 +6,9 @@
 - **Last reviewed:** 2026-12-25
 - **Related:** [backend interfaces](../../03-api/backend-interfaces.md), [current architecture](../../02-design/00-architecture/current-architecture.md)
 
-**Publish your backend as an installable plugin.** Register it through the
-`scrapy_extension.backends` entry-point group so users can select it with
-`SCRAPY_BACKEND_TYPE` without modifying Scrapy Extension.
+**Ship the backend as an installable plugin so users can select it without
+changing Scrapy Extension.** Register it in the `scrapy_extension.backends`
+entry-point group and verify discovery with `SCRAPY_BACKEND_TYPE`.
 
 ## Decision at a glance
 

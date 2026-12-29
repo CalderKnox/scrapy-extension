@@ -7,9 +7,9 @@
 - **Duration:** about 10 minutes
 - **Related:** [configuration reference](../../07-reference/configuration.md), [runbook](../../05-runbooks/runbook.md)
 
-**Run the same spider twice to check that workers share duplicate history.**
-The first run should fetch the page and yield items. A second process using
-the same Redis namespace should skip the request.
+**Run the spider twice to verify shared duplicate history.** The first
+process should fetch the page and yield items. The second should skip the
+same request because both processes use the same Redis namespace.
 
 ## What to do first
 
