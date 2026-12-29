@@ -1,5 +1,7 @@
 # SPEC: connectors/scheduler module split (pure move)
 
+**Split large modules while preserving public imports and runtime behavior.**
+
 **Date**: 2026-08-22
 **Commits**: `012a268` (backends) · `dc96788` (schedule)
 **Kind**: structural refactor — zero behavior change, zero public-API change

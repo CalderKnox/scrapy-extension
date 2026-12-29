@@ -1,5 +1,7 @@
 # Parallel Deep-Insight Survey — scrapy-extension (2026-07-10, **verified**)
 
+**The audit found two delivery models among bundled backends. The documented single-slot model had no remaining users.**
+
 > **Provenance.** Produced by a 14-agent parallel workflow (10 subsystem readers → barrier → 4 cross-cutting synthesis analysts), 3.04M subagent tokens, 251 tool-uses, ~10.6 min. Unlike the 2026-07-09 run (which thrashed to 6/18 readers), **all 14 agents completed**. The two CRITICAL claims below were then **re-verified in the main session by reading the cited code directly** (`queue.py:335-374`, `scheduler.py:358-422`), and the quality claims were checked by **running the suite**. Read this as the verified register; every finding carries a `file:line` citation.
 
 **Evidence baseline (re-run 2026-07-10):** `uv run pytest -q --cov` → **1,972 passed, 37 skipped (2,009 collected), 15.88 s, total coverage 99.34 %**. `ruff check` → *All checks passed!* `mypy --strict` → *Success: no issues found in 71 source files*. HEAD `c661d8b`. Source ~18.2 k LOC / 71 files. Doc under edit (`docs/codebase-deep-insight.md`) was mid-revision; this register supersedes its §3.2/§3.4 where they conflict.

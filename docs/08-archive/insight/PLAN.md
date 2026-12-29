@@ -1,5 +1,7 @@
 # PLAN — Hardening Pass (2026-06-24)
 
+**Prioritize correctness and security fixes, then verify the combined changes against the full suite.**
+
 Phased execution. **Tier 1 = 5 file-disjoint work units** (parallel-safe fan-out). Tier 2/3 deferred.
 See [INSIGHT.md](./INSIGHT.md) for evidence, [SPEC.md](./SPEC.md) for goals/constraints.
 

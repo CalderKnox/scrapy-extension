@@ -1,5 +1,7 @@
 # SPEC — Hardening Pass (2026-06-24)
 
+**Protect distributed request handling and close gaps in connection cleanup and security defaults.**
+
 Companion to [INSIGHT.md](./INSIGHT.md) (evidence) and [PLAN.md](./PLAN.md) (execution).
 
 ## Problem

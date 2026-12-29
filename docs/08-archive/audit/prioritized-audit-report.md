@@ -1,5 +1,7 @@
 # Prioritized Audit Report — Consolidated Findings & Remediation Plan
 
+**Use the verified findings to prioritize fixes and the individual audits to reproduce them.**
+
 **Date:** 2026-08-28
 **Inputs:** 8 domain audits (architecture, duplication, performance, concurrency, error-handling/lifecycle, testing/CI, security, startup) + independent cross-validation (`cross-validation-report.md`).
 **Cross-validation verdict:** ~50 discrete claims checked — **45+ confirmed** (several understated), **4 corrected** (2 substantive, 2 minor), **1 magnitude not reproducible**. Zero phantom findings, zero "issue doesn't exist" false positives. The audit set is trustworthy as a planning basis.

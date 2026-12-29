@@ -4,8 +4,9 @@
 > Date: 2026-09-14
 > Replaced by: active documents in [`docs/`](../README.md)
 
-Superseded, retired, and historical documents kept for context. Nothing in
-this directory is a current task queue or implementation contract.
+**Use the archive to trace past decisions.** For current behavior, start
+with the [documentation index](../README.md). Archived checklists record
+what maintainers planned at the time.
 
 ## Start here
 

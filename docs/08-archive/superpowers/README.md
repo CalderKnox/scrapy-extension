@@ -4,8 +4,9 @@
 > Date: 2026-09-14
 > Replaced by: `00-rfcs/`, `01-adrs/`, and active design documentation
 
-Retired implementation plans and design specifications from earlier project
-work. The material is retained for historical context and migration research.
+**Use these plans to recover the reasoning behind earlier proposals.**
+Check the [backend matrix](../../07-reference/backend-matrix.md) before
+assuming that a proposed capability shipped.
 
 It is not an active task queue. New proposals belong in `00-rfcs/`, accepted
 architectural decisions in `01-adrs/`, and current implementation guidance in

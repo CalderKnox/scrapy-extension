@@ -1,5 +1,7 @@
 # Audit: Error Handling & Resource Lifecycle
 
+**The review found that connection errors could misstate how many attempts actually ran.**
+
 Scope: `backends/_retry.py`, `circuit_breaker.py`, `connectors/_manager.py` (connect/close/lease),
 `backends/_generation.py`, all 10 backend `connect()`/`disconnect()` paths, scheduler/pipeline/
 dupefilter/spider-mixin close paths, queue lease/ack finalization, cleanup on spider close.

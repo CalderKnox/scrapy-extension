@@ -4,9 +4,9 @@
 > Date: 2026-12-16
 > Replaced by: [active architecture checks](../../02-design/00-architecture/current-architecture.md)
 
-Point-in-time maps that summarize source structure and runtime behavior. They
-preserve evidence used to review documentation and tests. When a map conflicts
-with current code or an executable contract, the current source wins.
+**Match the map to its commit before tracing a dependency.** Each map
+records how components interacted at that revision. Use the active
+architecture checks for current behavior.
 
 ## Contents
 

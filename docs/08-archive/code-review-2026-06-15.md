@@ -1,5 +1,7 @@
 # Devil's Critic Code Review — 2026-06-15
 
+**Review the status snapshot before reopening a finding. Several fixes shipped with the review.**
+
 Three-round adversarial review of `scrapy-extension` v0.1.0 (6,325 LOC, 6 backends, 644 tests, 97.81% coverage).
 
 ## Status snapshot

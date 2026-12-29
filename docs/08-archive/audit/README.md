@@ -4,8 +4,9 @@
 > Date: 2026-09-14
 > Replaced by: current design, API, guide, and runbook documents
 
-Point-in-time audit reports for the project. These documents record findings,
-cross-validation results, and risk assessments from earlier review rounds.
+**Check the cross-validation report before acting on an audit finding.**
+Use the prioritized report to see which risks mattered at the time and
+the lifecycle audit for the supporting evidence.
 
 ## Index
 

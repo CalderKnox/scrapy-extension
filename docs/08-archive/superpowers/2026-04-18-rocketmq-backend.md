@@ -1,5 +1,7 @@
 # RocketMQ Backend Implementation Plan
 
+**This proposal covered three roles. The [current backend matrix](../../07-reference/backend-matrix.md) lists RocketMQ for queues only.**
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement a full-featured RocketMQ backend with QueueBackend, SetBackend, and StorageBackend interfaces.

@@ -1,5 +1,7 @@
 # Iterative hardening programme — 2026-07-21
 
+**Verify each change against its architectural constraints before starting the next round.**
+
 This document is the executable result of successive eight-reader parallel
 audits of architecture, backend correctness, runtime lifecycle, tests/CI,
 public API and typing, security/configuration, release documentation, and

@@ -1,5 +1,7 @@
 # scrapy-extension — Knowledge Base
 
+**Use this map to trace dependencies at commit `d0b49f1`. Check current architecture tests before relying on an old boundary.**
+
 **Scope**: `scrapy-extension` @ `d0b49f1`, version 0.1.0, `requires-python >=3.11`, 103 source modules, 5,310 unit test functions, 14 integration modules / 49 tests. Built from ten subsystem maps, four cross-cutting analyses with adversarial verdicts, a completeness critique, and gap-fill probes; every non-obvious claim below was re-checked against source in this session with `codegraph` plus direct reads. Items marked **[verified]** were re-read or executed; **[suspected]** are inferred from adjacent code; **[unverified]** rest on input maps alone. Where inputs disagreed, the disagreement is named.
 
 ---

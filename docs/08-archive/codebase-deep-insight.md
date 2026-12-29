@@ -1,5 +1,7 @@
 # scrapy-extension — Codebase Deep Insight
 
+**Shared backends let workers coordinate requests, duplicate history and item storage independently.**
+
 > ⚠️ **HISTORICAL — pre-v1-hardening snapshot (last updated 2026-07-11).** This
 > document predates the 2026-07-21 v1-hardening line, which introduced
 > generation-fencing, durability-bound push, single-outcome token settlement, and

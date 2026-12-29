@@ -4,8 +4,9 @@
 > Date: 2026-09-14
 > Replaced by: current source, RFCs, ADRs, and active documentation
 
-Historical maintainer execution records, including deep-insight reports,
-round-based specifications, plans, task registers, and the insight ledger.
+**Start with the [ledger](LEDGER.md) to see how a finding was resolved.**
+Use the [execution index](EXECUTION-INDEX.md) to trace the work. Match
+the topic as well as the round number because some numbers recur.
 
 These records preserve how the system evolved and why hardening work was
 undertaken. Treat current source code and active documentation as authoritative

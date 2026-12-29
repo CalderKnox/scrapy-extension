@@ -1,5 +1,7 @@
 # PLAN — Round 15: Post-v1-Hardening Frontier Closeout
 
+**Test the durability flag first because duplicate filtering depends on reliable queue admission.**
+
 > **Companion.** [`SPEC-2026-07-23-post-hardening-frontier.md`](./SPEC-2026-07-23-post-hardening-frontier.md).
 > Operationalizes the 2026-07-23 ultracode deep-insight (`wf_53cd8e6f-54c`).
 > Maintainer planning, not a public roadmap.

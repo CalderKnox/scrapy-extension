@@ -1,5 +1,7 @@
 # Parallel Deep-Insight Survey — scrapy-extension (2026-07-09, **verified**)
 
+**The bytes issue affected request metadata and related fields. Request bodies already had a separate decoding path.**
+
 > **Provenance.** Produced by a 25-agent parallel workflow (18 single-scope readers → 5 cross-cutting analysts → synthesis → critique). The environment thrashed the subagents (small per-agent context + provider 429s): only **6/18 readers** and **2/5 analysts** completed, the critique never ran. The synthesis report that survived was therefore **unverified**. This document is the **main-session verification pass**: every claim below was re-checked against the code with `grep`/`sed`/`Read`, the suite was re-run, and **four synthesis overstatements were caught and withdrawn**. Read this as the corrected record, not the raw synthesis.
 
 **Evidence baseline:** unit suite `1970 passed, 7 skipped, 30 deselected` (integration-gated), 8.69 s. HEAD `312210c`. Source ~17.1k LOC / 71 files.

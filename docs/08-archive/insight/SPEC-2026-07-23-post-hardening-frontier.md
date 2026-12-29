@@ -1,5 +1,7 @@
 # SPEC — Round 15: Post-v1-Hardening Frontier Closeout
 
+**Protect delivery guarantees with regression tests before addressing lower priority release risks.**
+
 > **Provenance.** Operationalizes the 2026-07-23 ultracode deep-insight (workflow
 > `wf_53cd8e6f-54c`: 4 opus architecture maps + 5-dimension find + adversarial
 > verify; **7 findings confirmed, 0 refuted** — DO-NOT-RE-FLAG guardrails held).

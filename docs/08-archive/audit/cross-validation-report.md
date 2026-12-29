@@ -1,5 +1,7 @@
 # Cross-Validation Report — 8 Audit Findings
 
+**Source checks confirmed more than 45 claims. Use the corrections below when interpreting the original audits.**
+
 **Method:** Every concrete, checkable claim was re-verified against source (line-level greps, AST measurement) or **live-reproduced** in this repo's venv (Python 3.10.x via uv, pydantic env intact). Micro-benchmarks F2/F3 and the security PoC were re-run independently.
 
 **Verdict: the audit set is high-quality.** ~50 discrete findings checked; **45+ confirmed as stated** (several *understated*), **4 corrected** (2 substantive, 2 minor), **1 not reproducible** (magnitude only). No fabricated findings and no false positives of the "issue doesn't exist" kind were found.

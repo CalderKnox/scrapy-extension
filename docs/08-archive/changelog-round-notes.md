@@ -1,5 +1,7 @@
 # Historical changelog round notes
 
+**These early rounds established settings validation, resource limits and release checks.**
+
 > Status: archived
 > Date: 2026-12-20
 > Replaced by: [`.github/CHANGELOG.md`](../../.github/CHANGELOG.md)

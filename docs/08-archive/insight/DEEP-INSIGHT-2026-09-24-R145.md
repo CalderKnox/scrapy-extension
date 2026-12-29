@@ -1,5 +1,7 @@
 # DEEP-INSIGHT 2026-09-24 — R145 post-R144 maintenance audit
 
+**The audit found no data loss or credential leak on bundled default paths. Review the remaining findings against the affected configurations.**
+
 > Generated 2026-09-24 against `main` @ `bf8bf99` (build(deps-dev): bump pymongo 4.17.0 → 4.18.1, #161).
 > Scope: the unaudited September 2026 maintenance line (`9c56ff0` time-wheel overdue ordering,
 > `3d369d7` JSON float overflow, `6d0fcfa`/`85698dc` SQS pop validation, `91fc35b` RocketMQ topic
