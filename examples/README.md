@@ -1,8 +1,9 @@
 # Scrapy Extension Examples
 
-**Run `quotes_redis` first** to test the [Scrapy extension](https://github.com/azwpayne/scrapy-extension)
-with one service for scheduling, duplicate filtering and item storage. To test
-Scrapy and the target site without a backend, run [the plain spiders](#plain-scrapy-spiders).
+**Run `quotes_redis` to check all three roles with one service.**
+The [Scrapy extension](https://github.com/azwpayne/scrapy-extension) uses Redis
+for scheduling, duplicate filtering and item storage. If the crawl fails,
+try [the plain spiders](#plain-scrapy-spiders) to isolate Scrapy or site issues.
 
 ## Summary
 

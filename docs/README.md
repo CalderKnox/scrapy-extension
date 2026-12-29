@@ -1,9 +1,9 @@
 # Documentation
 
-**For a first crawl, follow the [Redis quick start](../README.md#quick-start).**
-For an existing deployment, check the [migration guide](06-guides/user-guides/migration-guide.md)
-before changing backends or queue names. A new name can leave the old backlog
-unread.
+**For a new deployment, verify one Redis crawl before adding workers.**
+Start with the [quick start](../README.md#quick-start). For an existing
+deployment, read the [migration guide](06-guides/user-guides/migration-guide.md)
+first. A new queue name can leave pending requests behind.
 
 ## Common paths
 

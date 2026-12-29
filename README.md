@@ -1,9 +1,10 @@
 # Scrapy Extension
 
-**Start with Redis for the request queue, duplicate filter and item store.**
-Run the [first crawl](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/06-guides/tutorials/first-crawl.md) twice to verify
-that workers share request history. You can move each role to a separate
-backend without changing your spider.
+**Scrapy Extension lets spiders share a request queue, duplicate history
+and item storage across workers.** Start with Redis for all three roles.
+Run the [first crawl](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/06-guides/tutorials/first-crawl.md)
+twice to verify that the second worker skips a request the first one handled.
+You can move each role to a separate backend without changing your spider.
 
 Before adding workers, make callbacks and item writes safe to repeat. Two
 workers can accept the same request, and a download can finish before its
