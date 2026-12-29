@@ -1,8 +1,8 @@
 # Playbooks
 
-**Test the outcome your change can affect.** A queue acknowledgement
-and a stored item are separate outcomes. Use the [maintainer playbook](playbook.md)
-to trace ownership and choose regression checks for each step.
+**Test delivery and storage separately.** A queue acknowledgement can
+precede an item write. Use the [maintainer playbook](playbook.md) to
+identify which component owns each operation and what to test on failure.
 
 ## Contents
 

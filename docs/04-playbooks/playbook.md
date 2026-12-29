@@ -5,10 +5,10 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [runbook](../05-runbooks/runbook.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), [migration guide](../06-guides/user-guides/migration-guide.md)
 
-**Decide who owns the work before changing a component.** Trace a request
-from admission to broker settlement, then trace the item to storage. A
-successful download can settle a delivery before any item is durable. Test
-those two outcomes separately, including what happens on timeout and close.
+**Test the effect of a change at each step it touches.** Trace who admits
+the request, who settles the delivery and who stores the item. A successful
+download can settle a delivery before any item is durable. Verify both
+outcomes during normal operation, timeouts and shutdown.
 
 ## Decision at a glance
 
@@ -35,25 +35,17 @@ to identify persisted state that must survive a rollout.
 
 ## Sixty-second orientation
 
-`scrapy-extension` is a Scrapy extension for distributed crawling with:
+**Start with the component that owns the behavior.** Follow its strategy
+to the backend operation, then check how the connection survives retries
+and shutdown.
 
-- **10 pluggable backends** (Redis / MongoDB / ElasticSearch / Kafka /
-  RabbitMQ / RocketMQ / Pulsar / SQS / Memcached / DynamoDB) behind three
-  capability interfaces — `QueueBackend`, `SetBackend`, `StorageBackend`
-  (`src/scrapy_extension/backends/base.py`).
-- **Three pluggable strategy layers** above those interfaces: dedup
-  (`MembershipFilter`: set/memory/bloom/cuckoo), queue semantics
-  (`QueueStrategy`: passthrough/delay/round_robin/throttle/priority/
-  time_wheel/work_stealing/ring_buffer), and storage
-  (`StorageStrategy`: passthrough/batched). All selected via Scrapy settings —
-  no code change.
-- **Five Scrapy components** wiring it into a crawl: `BackendScheduler`,
-  `BackendDupeFilter`, `BackendPipeline`, `BackendQueue`, `BackendSpiderMixin`,
-  plus a no-op-default `Monitor` observability protocol.
-- **One connection layer**: a refcounted, thread-safe `ConnectionManager`
-  registry (`backends/connectors/`) that every component goes through, with
-  retry/backoff, optional circuit breaker, and per-component backend
-  resolution (queue in Redis, dedup in MongoDB, storage in ES — simultaneously).
+| Question | Where to look |
+| --- | --- |
+| Who owns the work? | `BackendScheduler` coordinates requests, `BackendDupeFilter` tracks duplicates, `BackendQueue` moves requests and `BackendPipeline` stores items. `BackendSpiderMixin` gives spiders direct access. |
+| What policy applies? | Settings select a `MembershipFilter`, `QueueStrategy` and `StorageStrategy`. See the [configuration system](#configuration-system) for the choices. |
+| Can the service perform the operation? | Check the [backend matrix](#backend-matrix) against `QueueBackend`, `SetBackend` and `StorageBackend` in `src/scrapy_extension/backends/base.py`. |
+| Who keeps the connection alive? | The thread-safe `ConnectionManager` registry tracks references, retries and optional circuit breakers for each backend configuration. |
+| Where do events go? | The `Monitor` protocol provides hooks. The default monitor does nothing. |
 
 Everything is **pure-Python, lazy-imported, and strictly typed**. After installing
 this checkout or a downloaded GitHub Release artifact, the core package has no

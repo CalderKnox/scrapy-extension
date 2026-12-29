@@ -1,8 +1,8 @@
 # Runbooks
 
-**Preserve delivery evidence before retrying work.** A timeout can leave a
-write unconfirmed. Use the [operations runbook](runbook.md) to decide when
-it is safe to resume.
+**Check delivery and storage records before retrying a timed-out write.**
+The write may already have succeeded. Follow the [operations runbook](runbook.md)
+to reconcile the records and decide when to resume.
 
 ## Contents
 

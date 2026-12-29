@@ -6,10 +6,9 @@
 - **Severity or scope:** production deployments of any bundled backend
 - **Related:** [playbook](../04-playbooks/playbook.md), [migration guide](../06-guides/user-guides/migration-guide.md), [configuration reference](../07-reference/configuration.md)
 
-**Protect queued work before restoring throughput.** Preserve the broker's
-view of deliveries and reconcile ambiguous writes before retrying. A timeout
-does not prove that a write failed, and a downloader ACK does not prove that
-storage succeeded.
+**Protect queued work before restoring throughput.** Capture the broker’s
+delivery records and check storage before replaying requests. A timed-out
+write may have succeeded, and a downloader ACK can precede an item write.
 
 ## Decision at a glance
 
