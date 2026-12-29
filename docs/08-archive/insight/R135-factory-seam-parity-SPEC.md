@@ -1,5 +1,7 @@
 # R135 SPEC — factory-seam parity (pipeline ownership flag, mixin breaker policy, mixin snapshot pairing)
 
+**Align resource ownership, circuit breakers and snapshots across component factories.**
+
 > Plan: [R135-factory-seam-parity-PLAN.md](R135-factory-seam-parity-PLAN.md)
 > Tasks: [R135-factory-seam-parity-TASK.md](R135-factory-seam-parity-TASK.md)
 

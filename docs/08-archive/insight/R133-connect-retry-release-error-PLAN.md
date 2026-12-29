@@ -1,5 +1,7 @@
 # R133 PLAN — connect-retry release-error preservation
 
+**Preserve the release error if the manager closes during a connection retry.**
+
 > Spec: [R133-connect-retry-release-error-SPEC.md](R133-connect-retry-release-error-SPEC.md)
 
 ## Phase 1 — TDD RED (Finding A)
@@ -66,3 +68,5 @@ uv run --frozen mypy --strict src
 3. Round docs trio committed; push `HEAD:main`.
 4. Scan results (parallel workflow over the landed WIP) ship this round if
    confirmed, else queue; memory round entry + MEMORY.md.
+
+[Checklist](R133-connect-retry-release-error-TASK.md)

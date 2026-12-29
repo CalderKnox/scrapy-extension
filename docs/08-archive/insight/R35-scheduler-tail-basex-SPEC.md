@@ -1,5 +1,7 @@
 # R35 — SPEC: BackendScheduler._close_locked state-reset tail skipped after BaseException
 
+**Reset scheduler state even when shutdown is interrupted.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `038706c4`.
 > Scan: R35 ultracode workflow on main `f8553f0` (post-R34 `14bac6c`).
 > Branch: `R35-insight-round` (isolated worktree, off main).
@@ -202,3 +204,5 @@ return None
 - Do NOT re-flag the dupefilter `_close_locked` retry design (R33).
 - Do NOT re-flag R26-G manager release.
 - Do NOT re-flag R34 scheduler consume_reservation ghost window.
+
+[Plan](R35-scheduler-tail-basex-PLAN.md) · [Checklist](R35-scheduler-tail-basex-TASK.md)

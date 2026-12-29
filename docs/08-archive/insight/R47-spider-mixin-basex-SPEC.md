@@ -1,5 +1,7 @@
 # R47 SPEC — Spider mixin BaseException-safe backend teardown
 
+**Release the shared manager even if a spider component interrupts shutdown.**
+
 ## Finding
 
 `BackendSpiderMixin.close_backend()` detaches all references before closing
@@ -22,3 +24,5 @@ logged, preserving the current signal-handler behavior.
 - A manager `SystemExit` is re-raised after all earlier close hooks.
 - State remains detached and repeated close is idempotent.
 - Existing ordinary-error isolation remains unchanged.
+
+[Plan](R47-spider-mixin-basex-PLAN.md) · [Checklist](R47-spider-mixin-basex-TASK.md)

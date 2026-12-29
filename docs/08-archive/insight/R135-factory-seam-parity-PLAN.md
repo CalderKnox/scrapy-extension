@@ -1,5 +1,7 @@
 # R135 PLAN — factory-seam parity
 
+**Align resource ownership, circuit breakers and snapshots across component factories.**
+
 > Spec: [R135-factory-seam-parity-SPEC.md](R135-factory-seam-parity-SPEC.md)
 
 ## Phase 1 — TDD RED (three findings, independent files)
@@ -50,3 +52,5 @@ uv run --frozen mypy --strict src
 
 Three atomic commits (A/B/C), LEDGER rows, push HEAD:main, memory round
 entry.
+
+[Checklist](R135-factory-seam-parity-TASK.md)

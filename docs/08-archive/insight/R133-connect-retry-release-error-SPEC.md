@@ -1,5 +1,7 @@
 # R133 SPEC — connect-retry release-error preservation (+ landed-WIP scan, R66 closure)
 
+**Preserve the release error if the manager closes during a connection retry.**
+
 > Plan: [R133-connect-retry-release-error-PLAN.md](R133-connect-retry-release-error-PLAN.md)
 > Tasks: [R133-connect-retry-release-error-TASK.md](R133-connect-retry-release-error-TASK.md)
 

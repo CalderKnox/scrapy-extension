@@ -1,5 +1,7 @@
 # R132 TASKS — concurrent-disconnect handle races
 
+**Protect active MongoDB and RocketMQ operations during disconnect.**
+
 > Spec: [R132-concurrent-disconnect-handle-races-SPEC.md](R132-concurrent-disconnect-handle-races-SPEC.md)
 > Plan: [R132-concurrent-disconnect-handle-races-PLAN.md](R132-concurrent-disconnect-handle-races-PLAN.md)
 

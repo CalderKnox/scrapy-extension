@@ -1,5 +1,7 @@
 # R132 PLAN — concurrent-disconnect handle races
 
+**Protect active MongoDB and RocketMQ operations during disconnect.**
+
 > Spec: [R132-concurrent-disconnect-handle-races-SPEC.md](R132-concurrent-disconnect-handle-races-SPEC.md)
 > Workflow: worktree `r92-scan` → RED → GREEN → gate → two atomic commits → push HEAD:main (ff) → ledger + memory.
 
@@ -121,3 +123,5 @@ mypy --strict src
 4. Push `HEAD:main` (fast-forward on remote; local primary main is 32 behind
    with a dirty pyproject.toml — do NOT touch the primary tree).
 5. Memory: round entry + MEMORY.md index update.
+
+[Checklist](R132-concurrent-disconnect-handle-races-TASK.md)

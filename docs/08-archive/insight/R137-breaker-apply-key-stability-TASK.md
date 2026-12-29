@@ -1,5 +1,7 @@
 # R137 TASKS — breaker-apply key stability + mixin queue-monitor knobs
 
+**Use stable circuit breaker keys and honor queue monitoring settings.**
+
 > Spec: [R137-breaker-apply-key-stability-SPEC.md](R137-breaker-apply-key-stability-SPEC.md)
 > Plan: [R137-breaker-apply-key-stability-PLAN.md](R137-breaker-apply-key-stability-PLAN.md)
 

@@ -1,5 +1,7 @@
 # R45 TASK — Elasticsearch capability isolation and authentication boundary
 
+**Keep Elasticsearch roles in separate indices and validate credentials before connecting.**
+
 - [x] Audit the Elasticsearch settings, backend clear path, and existing
   validation tests.
 - [x] Add RED tests for index collisions/blanks, unsafe hosts, incomplete
@@ -10,3 +12,5 @@
   skipped).
 - [x] Update the insight ledger with final evidence.
 - [x] Create the R45 atomic conventional commit.
+
+[Requirements](R45-elasticsearch-isolation-auth-SPEC.md) · [Plan](R45-elasticsearch-isolation-auth-PLAN.md)

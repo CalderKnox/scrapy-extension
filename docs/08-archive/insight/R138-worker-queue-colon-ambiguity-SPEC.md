@@ -1,5 +1,7 @@
 # R138 SPEC — worker-queue colon ambiguity + disconnected clear + redis doc drift
 
+**Keep worker queue names unambiguous when identifiers contain colons.**
+
 > Plan: [R138-worker-queue-colon-ambiguity-PLAN.md](R138-worker-queue-colon-ambiguity-PLAN.md)
 > Tasks: [R138-worker-queue-colon-ambiguity-TASK.md](R138-worker-queue-colon-ambiguity-TASK.md)
 

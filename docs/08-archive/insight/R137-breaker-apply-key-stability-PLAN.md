@@ -1,5 +1,7 @@
 # R137 PLAN — breaker-apply key stability + mixin queue-monitor knobs
 
+**Use stable circuit breaker keys and honor queue monitoring settings.**
+
 > Spec: [R137-breaker-apply-key-stability-SPEC.md](R137-breaker-apply-key-stability-SPEC.md)
 
 ## Phase 1 — TDD RED
@@ -53,3 +55,5 @@ uv run --frozen mypy --strict src
 
 Two fix commits + docs commit; LEDGER rows (F1-F5 LANDED, F6 DEFERRED,
 race REFUTED); push HEAD:main; memory round entry + MEMORY.md.
+
+[Checklist](R137-breaker-apply-key-stability-TASK.md)

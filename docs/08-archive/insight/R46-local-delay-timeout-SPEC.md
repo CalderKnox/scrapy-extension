@@ -1,5 +1,7 @@
 # R46 SPEC — Local-delay timeout delivery
 
+**Wake blocked readers when a local delay expires.**
+
 ## Finding
 
 `DelayQueueStrategy` and `TimeWheelQueueStrategy` drain local delayed items
@@ -28,3 +30,5 @@ non-tick-aligned item is released on its next wheel tick, not before.
 - Backend wait durations never exceed the total caller deadline or the next
   local release time.
 - Zero-timeout and no-local-item behavior are unchanged.
+
+[Plan](R46-local-delay-timeout-PLAN.md) · [Checklist](R46-local-delay-timeout-TASK.md)

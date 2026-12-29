@@ -1,5 +1,7 @@
 # R136 SPEC — early-setup breaker rescue + snapshot monitor parity
 
+**Restore circuit breaker state on early setup failure and monitor snapshots consistently.**
+
 > Tasks: [R136-early-setup-breaker-rescue-TASK.md](R136-early-setup-breaker-rescue-TASK.md) — two fixes shipped inline (round is small; no separate PLAN doc needed).
 
 ## Context

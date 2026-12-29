@@ -1,5 +1,7 @@
 # R44 SPEC — Constructor-supplied dupefilter lifecycle
 
+**Open and close the supplied duplicate filter so it uses the right spider key.**
+
 ## Finding
 
 `BackendScheduler.__init__(..., dupefilter=df)` stores `df` but hard-codes
@@ -43,3 +45,5 @@ remains unmanaged. `from_crawler` behavior remains unchanged.
 
 No new ownership option, no refactor, and no changes to R33 retry semantics,
 R34 reservation handling, or R35 scheduler BaseException teardown.
+
+[Plan](R44-constructor-dupefilter-PLAN.md) · [Checklist](R44-constructor-dupefilter-TASK.md)

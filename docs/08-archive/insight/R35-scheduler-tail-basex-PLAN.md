@@ -1,5 +1,7 @@
 # R35 — PLAN: BackendScheduler._close_locked state-reset tail fix
 
+**Reset scheduler state even when shutdown is interrupted.**
+
 > Back-navigation: [SPEC](./R35-scheduler-tail-basex-SPEC.md) ·Driven by
 > durable cron `038706c4`. Base: `main` @ `f8553f0` (post-R34 `14bac6c`).
 
@@ -240,3 +242,5 @@ ff-merge → push → delete branch → memory record.
 
 DO NOT delete branches outside this round. DO NOT touch LEDGER entries
 without recording the round number.
+
+[Checklist](R35-scheduler-tail-basex-TASK.md)

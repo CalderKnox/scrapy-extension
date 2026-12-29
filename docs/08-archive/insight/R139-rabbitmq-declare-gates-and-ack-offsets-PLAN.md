@@ -1,5 +1,7 @@
 # R139 PLAN
 
+**Coordinate RabbitMQ declarations and preserve Kafka offsets during legacy acknowledgements.**
+
 1. **RED/GREEN A (kafka F1)** — tests: mixed-mode bare ack with in-flight
    token offsets on the record's topic-partition → typed QueueError (no
    commit call); pure-legacy ack commits an explicit offset map for
@@ -23,3 +25,5 @@
    cadence per SPEC Fix F.
 7. Full gate → atomic commits: fix(kafka) A, fix(rabbitmq) B+C+D, docs +
    fix(pulsar) E, fix(storage) F, docs(insight) + LEDGER → push HEAD:main.
+
+[Requirements](R139-rabbitmq-declare-gates-and-ack-offsets-SPEC.md) · [Checklist](R139-rabbitmq-declare-gates-and-ack-offsets-TASK.md)

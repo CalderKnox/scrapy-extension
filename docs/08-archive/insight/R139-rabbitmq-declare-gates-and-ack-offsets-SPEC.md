@@ -1,5 +1,7 @@
 # R139 SPEC — RabbitMQ declare gates + Kafka legacy-ack offsets + cadence/doc repairs
 
+**Coordinate RabbitMQ declarations and preserve Kafka offsets during legacy acknowledgements.**
+
 > Plan: [R139-rabbitmq-declare-gates-and-ack-offsets-PLAN.md](R139-rabbitmq-declare-gates-and-ack-offsets-PLAN.md)
 > Tasks: [R139-rabbitmq-declare-gates-and-ack-offsets-TASK.md](R139-rabbitmq-declare-gates-and-ack-offsets-TASK.md)
 

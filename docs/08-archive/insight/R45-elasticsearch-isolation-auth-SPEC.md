@@ -1,5 +1,7 @@
 # R45 SPEC — Elasticsearch capability isolation and authentication boundary
 
+**Keep Elasticsearch roles in separate indices and validate credentials before connecting.**
+
 ## Finding
 
 `ElasticSearchSettings` accepts blank or colliding `queue_index`,
@@ -46,3 +48,5 @@ connections, exposing credentials to an active network attacker.
 - No backend protocol, index mapping, retry, or Elasticsearch-client upgrade.
 - No change to cloud connection parameter wiring, which does not pass the
   standalone `verify_certs` setting.
+
+[Plan](R45-elasticsearch-isolation-auth-PLAN.md) · [Checklist](R45-elasticsearch-isolation-auth-TASK.md)

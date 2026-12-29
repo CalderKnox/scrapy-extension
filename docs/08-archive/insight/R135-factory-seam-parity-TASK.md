@@ -1,5 +1,7 @@
 # R135 TASKS — factory-seam parity
 
+**Align resource ownership, circuit breakers and snapshots across component factories.**
+
 > Spec: [R135-factory-seam-parity-SPEC.md](R135-factory-seam-parity-SPEC.md)
 > Plan: [R135-factory-seam-parity-PLAN.md](R135-factory-seam-parity-PLAN.md)
 

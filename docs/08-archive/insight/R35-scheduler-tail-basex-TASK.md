@@ -1,5 +1,7 @@
 # R35 — TASK: BackendScheduler._close_locked state-reset tail fix
 
+**Reset scheduler state even when shutdown is interrupted.**
+
 > Back-navigation: [SPEC](./R35-scheduler-tail-basex-SPEC.md) ·
 > [PLAN](./R35-scheduler-tail-basex-PLAN.md) ·Driven by durable cron `038706c4`.
 

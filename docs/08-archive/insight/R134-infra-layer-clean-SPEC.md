@@ -1,5 +1,7 @@
 # R134 SPEC — infrastructure-layer scan: CLEAN
 
+**The infrastructure review found no defects requiring a change.**
+
 > Round record only — no findings, no fixes shipped this round.
 
 ## Context

@@ -1,5 +1,7 @@
 # R44 PLAN — Constructor-supplied dupefilter lifecycle
 
+**Open and close the supplied duplicate filter so it uses the right spider key.**
+
 ## Approach
 
 1. Add focused tests beside existing scheduler ownership tests.
@@ -38,3 +40,5 @@ uv run ruff check .
 uv run mypy --strict src/
 uv run pytest -q
 ```
+
+[Requirements](R44-constructor-dupefilter-SPEC.md) · [Checklist](R44-constructor-dupefilter-TASK.md)

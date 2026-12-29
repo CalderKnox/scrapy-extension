@@ -1,5 +1,7 @@
 # R44 TASK — Constructor-supplied dupefilter lifecycle
 
+**Open and close the supplied duplicate filter so it uses the right spider key.**
+
 - [x] Confirm branch/worktree is isolated and clean.
 - [x] Read constructor, open/close ownership gates, immediate callers, and
       existing ownership tests.
@@ -20,3 +22,5 @@
 - [ ] Push without force, create draft PR, and wait for real CI/review.
 - [ ] Merge only if CI is green; delete only branches created by this round.
 - [ ] Re-run all gates on synchronized main.
+
+[Requirements](R44-constructor-dupefilter-SPEC.md) · [Plan](R44-constructor-dupefilter-PLAN.md)

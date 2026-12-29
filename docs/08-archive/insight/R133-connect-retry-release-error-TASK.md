@@ -1,5 +1,7 @@
 # R133 TASKS — connect-retry release-error preservation
 
+**Preserve the release error if the manager closes during a connection retry.**
+
 > Spec: [R133-connect-retry-release-error-SPEC.md](R133-connect-retry-release-error-SPEC.md)
 > Plan: [R133-connect-retry-release-error-PLAN.md](R133-connect-retry-release-error-PLAN.md)
 
