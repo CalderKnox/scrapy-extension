@@ -1,5 +1,7 @@
 # SPEC-round78 — Reject non-finite `Decimal` in request serde (`_json_default`)
 
+**Reject nonfinite decimal values before serializing a request.**
+
 **Round log:** R87 (SPEC counter round 78; offset R−9 from the round log).
 **Status:** queued from the R86 fresh scan (`base.py` request-serde dimension), confirmed real + surgical + clean-file.
 **Surface:** request serde — `scrapy_extension/backends/base.py::_json_default` (in-scope rotation surface, NOT in the exhausted-themes list).

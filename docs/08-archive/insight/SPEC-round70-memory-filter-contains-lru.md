@@ -1,5 +1,7 @@
 # SPEC-round70 — MemoryMembershipFilter.__contains__ must refresh LRU on a hit
 
+**Refresh recently used entries on membership hits so active keys survive eviction.**
+
 > Back-nav: [../insight index](LEDGER.md). Related: R79 scan (scheduler-internals +
 > dupefilter dims). Fire: R79.
 

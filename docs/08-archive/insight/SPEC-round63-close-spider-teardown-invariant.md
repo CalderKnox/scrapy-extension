@@ -1,5 +1,7 @@
 # SPEC-round63 — close_spider skips teardown when _resolve_spider raises
 
+**Finish spider teardown even if resolving the spider fails.**
+
 ## Context and audit evidence
 
 Found via the R71 deep-insight scan (dim `pipeline`), confirmed REAL by an

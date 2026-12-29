@@ -1,5 +1,7 @@
 # Round 25 — PLAN: untouched-surfaces fixes
 
+**Reviewing previously overlooked components revealed eight confirmed issues.**
+
 > Spec: [SPEC-round25-untouched-surfaces.md](./SPEC-round25-untouched-surfaces.md).
 > TDD (RED → GREEN), each unit = one atomic conventional commit. Claude-Code-only.
 

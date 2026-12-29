@@ -1,5 +1,7 @@
 # PLAN — Round 21: input-validation cluster + delay monitor wiring + CLAUDE.md sync
 
+**Reject invalid numeric settings before they reach workers and monitor delayed requests.**
+
 > Spec: [SPEC-round21-validation-monitor.md](SPEC-round21-validation-monitor.md)
 > Workflow: worktree `round21-validation-monitor` → execute A→E (atomic commits) → gate → ff-merge to `main` → delete branch.
 

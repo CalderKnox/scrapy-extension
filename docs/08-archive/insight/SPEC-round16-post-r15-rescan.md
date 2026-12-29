@@ -1,5 +1,7 @@
 # SPEC — Round 16: Post-Round-15 Re-scan Closeout
 
+**The review found no critical or high severity regressions in the previous round.**
+
 > **Provenance.** 2026-07-24 ultracode re-scan `wf_3c9efaf9-23c` (6-dimension find + adversarial verify, **incl. a Round-15 diff-regression dimension**): 14 raw → **10 confirmed/plausible, 3 refuted, 1 thrashed**. Headline: **Round 15 held up under adversarial review — 0 critical/high regressions.** Companion: [`PLAN-round16-post-r15-rescan.md`](./PLAN-round16-post-r15-rescan.md), [`TASK-round16-post-r15-rescan.md`](./TASK-round16-post-r15-rescan.md). Maintainer planning, not a public roadmap.
 
 **Status legend:** 🔴 real defect · 🟠 medium · 🟢 low · 🔧 executable · ⏸ deferred

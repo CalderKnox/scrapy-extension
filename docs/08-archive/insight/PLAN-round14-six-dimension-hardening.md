@@ -1,5 +1,7 @@
 # Round 14 Six-Dimension Hardening — Implementation Plan
 
+**Review delivery, resource ownership and observability together before release.**
+
 > **For agentic workers:** REQUIRED SUB-SKILL: this plan is executed by the repo's `/goal` fan-out model (one executor agent per unit, each does its own TDD; orchestrator integrates + commits). proven on rounds 9-13. If using superpowers instead, use `superpowers:subagent-driven-development` (one subagent per unit). Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Close the 8 hardening units (R14-A…H) surfaced by the round-14

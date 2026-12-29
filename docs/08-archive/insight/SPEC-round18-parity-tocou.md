@@ -1,5 +1,7 @@
 # SPEC — Round 18: connect()-BaseException final parity + R17-B TOCTOU + docs drift
 
+**Keep connection cleanup consistent and close the race between checking and using state.**
+
 > Back-nav: [Round 17 SPEC](SPEC-round17-baseexception-cleanup.md) · [Iterative hardening](ITERATIVE-HARDENING-2026-07-21.md)
 > Scan: ultracode `wf_e2a77a92-9dd` (6-dim find + adversarial verify, 11 agents, ~2.0M tokens)
 > Tree: `main c16179b` (R17 head)

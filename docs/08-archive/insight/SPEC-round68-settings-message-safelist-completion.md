@@ -1,5 +1,7 @@
 # SPEC-round68 — Complete the R14-B settings-message safe-list (static messages)
 
+**Preserve useful static validation messages while keeping private settings out of errors.**
+
 > Back-nav: [../insight index](LEDGER.md). Related: SPEC-round66 (R74 ES CLOUD),
 > SPEC-round67 (R75 ES blank-password). Fire: R76.
 

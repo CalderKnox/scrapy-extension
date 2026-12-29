@@ -1,5 +1,7 @@
 # Round 29 — SPEC: kafka runtime strip + mongodb/rocketmq name fail-fast
 
+**Make Kafka use the validated endpoint and reject invalid MongoDB and RocketMQ names early.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_389a4695-579` (5-dim find + adversarial verify;
 > 14 agents, 0 errors, ~2.4M tokens, ~12 min). Base: `main` @ `e5596a8` (post-R28).

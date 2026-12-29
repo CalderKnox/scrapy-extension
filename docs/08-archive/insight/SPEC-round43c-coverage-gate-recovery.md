@@ -1,5 +1,7 @@
 # Round 43C — SPEC / PLAN / TASK: CI coverage gate recovery
 
+**Restore the coverage threshold by exercising failure and fallback behavior.**
+
 **Base:** post-Round 42 full test run.
 
 ## Audit conclusion

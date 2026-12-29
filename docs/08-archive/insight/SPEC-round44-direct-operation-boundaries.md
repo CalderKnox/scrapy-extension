@@ -1,5 +1,7 @@
 # Round 44 — SPEC / PLAN / TASK: direct-operation privacy boundaries
 
+**Keep sensitive backend details out of errors returned by direct operations.**
+
 **Base:** `main` after Round 43 verification.
 
 ## Audit conclusion

@@ -1,5 +1,7 @@
 # PLAN — Round 16: Post-Round-15 Re-scan Closeout
 
+**The review found no critical or high severity regressions in the previous round.**
+
 > **Companion.** [`SPEC-round16-post-r15-rescan.md`](./SPEC-round16-post-r15-rescan.md), [`TASK-round16-post-r15-rescan.md`](./TASK-round16-post-r15-rescan.md). Source: 2026-07-24 ultracode re-scan `wf_3c9efaf9-23c`.
 
 **Strategy.** Round 15 is clean; this is a small bounded batch (1 real defect + self-corrections + polish). Execute via parallel subagents where file-disjoint, TDD, atomic commits, then merge to main (main-only). `/goal` is not wired in this environment (omc CLI absent — see memory) → execute the plan inline via fanned-out Claude subagents.

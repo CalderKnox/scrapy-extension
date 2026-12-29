@@ -1,5 +1,7 @@
 # SPEC-round67 — ElasticSearch blank-password error sanitized to generic (safe-list gap)
 
+**Give operators a specific, safe explanation for blank Elasticsearch passwords.**
+
 ## Context and audit evidence
 
 Found via the R75 deep-insight scan (dim `ndiff-regression`), confirmed REAL by

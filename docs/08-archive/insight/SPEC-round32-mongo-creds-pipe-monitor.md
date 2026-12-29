@@ -1,5 +1,7 @@
 # Round 32 — SPEC/PLAN/TASK: mongodb username/password whitespace + pipeline storage on_error
 
+**Validate MongoDB credentials and report storage failures to the pipeline monitor.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_1c034644-1bd` (5-dim find + adversarial verify;
 > 8 agents, 7 done / 1 verifier 429'd [cap resets 12:51:11]). Base: `main` @ `4569fea`.

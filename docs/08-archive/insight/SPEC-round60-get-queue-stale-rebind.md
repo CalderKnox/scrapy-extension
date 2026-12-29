@@ -1,5 +1,7 @@
 # SPEC-round60 — get_queue silently returns stale cached queue on rebind (non-consumer backends)
 
+**Rebuild the cached queue when the spider binds to a different queue.**
+
 ## Context and audit evidence
 
 Found via the R68 deep-insight scan (ultracode, dim `spider-mixin`), confirmed

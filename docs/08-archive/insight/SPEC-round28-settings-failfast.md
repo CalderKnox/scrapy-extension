@@ -1,5 +1,7 @@
 # Round 28 — SPEC: r27-empty-auth incompleteness + settings fail-fast gaps
 
+**An empty API key could still block valid Elasticsearch basic authentication.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_afeab0cc-041` (5-dim find + adversarial verify;
 > 10 agents, 0 errors, ~1.85M tokens, ~20 min). Base: `main` @ `97c76a0` (post-R27).

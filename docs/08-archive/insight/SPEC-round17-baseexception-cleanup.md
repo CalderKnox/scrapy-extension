@@ -1,5 +1,7 @@
 # SPEC — Round 17: BaseException cleanup-parity + abort null-ordering
 
+**Finish releasing resources when an interrupt aborts startup.**
+
 > Back-nav: [Round 16 SPEC](SPEC-round16-post-r15-rescan.md) · [Iterative hardening](ITERATIVE-HARDENING-2026-07-21.md)
 > Scan: ultracode `wf_de4e4b30-f02` (6-dim find + adversarial verify, 12 agents, ~1.9M tokens)
 > Tree: `main 9a6a2b2` (base `45a3db6` = R16-A)

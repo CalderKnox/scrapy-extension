@@ -1,5 +1,7 @@
 # Round 40B — SPEC / PLAN / TASK: startup error redaction boundary
 
+**Remove sensitive details from public startup failures.**
+
 **Base:** `main` after the Round 40A Kafka candidate-publication repair.
 **Scope:** remove raw driver and plugin diagnostics from public connection
 errors, their exception graphs, and ordinary lifecycle logs.

@@ -1,5 +1,7 @@
 # SPEC — Round 8 Settings-Validation Footgun Hunt (for the next /goal)
 
+**Catch settings mistakes before workers start accepting requests.**
+
 Third `/loop` incremental fire. NEW insight dimension (settings validation
 completeness — rounds 1-8 only added spot TLS guards in round-6). A focused
 code-reviewer audit found **34 settings footguns**: 8 HIGH + ~18 MEDIUM. Every

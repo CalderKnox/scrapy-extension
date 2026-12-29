@@ -1,5 +1,7 @@
 # Round 25 — SPEC: untouched-surfaces round (frontier NOT empty)
 
+**Reviewing previously overlooked components revealed eight confirmed issues.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_13296e2b-138` (6-dim find + adversarial verify;
 > 15 agents, 0 errors, ~2.9M tokens, ~19 min). Base: `main` @ `93efa82`

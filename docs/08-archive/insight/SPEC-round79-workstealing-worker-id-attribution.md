@@ -1,5 +1,7 @@
 # SPEC-round79 — Attribute work_stealing worker_id failure to `SCRAPY_QUEUE_WORKER_ID`
 
+**Point workers with invalid identities to the worker ID setting.**
+
 **Round log:** R88 (SPEC counter round 79; offset R−9 from the round log).
 **Source:** ndiff dimension of the R88 cap-scaled ultracode scan (opus find + adversarial verify), confirmed real + new + TDD-able.
 **Surface:** `schedule/scheduler.py::BackendScheduler.from_settings` strategy-constructor catch block. The unfixed sibling of R80 (`fe72f30` snapshot_owner attribution).

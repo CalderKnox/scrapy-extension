@@ -1,5 +1,7 @@
 # Round 50 — SPEC / PLAN / TASK: global terminal-context closure
 
+**Apply the same exception privacy rules across all terminal failure paths.**
+
 ## Context and audit evidence
 
 The independent Round 49 source audit found four remaining, reproducible

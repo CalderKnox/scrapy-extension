@@ -1,5 +1,7 @@
 # Round 42C — SPEC / PLAN / TASK: broker endpoint grammar
 
+**Validate broker addresses before passing them to client libraries.**
+
 **Base:** `main` after `3d8aa69`.
 
 ## Audit conclusion

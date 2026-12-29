@@ -1,5 +1,7 @@
 # Round 46 — SPEC / PLAN / TASK: post-audit contract repairs
 
+**Preserve lifecycle errors during Redis health checks and retest the affected contracts.**
+
 ## Context
 
 Round 45 closed the terminal telemetry and release-artifact boundaries.  Its

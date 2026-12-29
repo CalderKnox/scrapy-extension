@@ -1,5 +1,7 @@
 # Round 43A — SPEC / PLAN / TASK: lazy-connect monitor reentrancy
 
+**Keep monitor callbacks from reentering an unfinished connection attempt.**
+
 **Base:** `main` after Round 42 verification.
 
 ## Audit conclusion

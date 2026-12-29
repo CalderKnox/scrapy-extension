@@ -1,5 +1,7 @@
 # SPEC — Round 14 Six-Dimension Hardening (for the next /goal)
 
+**Review delivery, resource ownership and observability together before release.**
+
 First **full-coverage** insight fan-out after rounds 9-13 closed the v1.0
 execution menu. Six read-only auditors (error-handling, lifecycle, strategy,
 test-quality, observability, API-stability) swept the codebase and surfaced

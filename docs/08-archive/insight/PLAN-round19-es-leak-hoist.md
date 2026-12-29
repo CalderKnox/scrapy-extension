@@ -1,5 +1,7 @@
 # PLAN — Round 19: ES pop() ApiError leak + R18-B hoist regression + phantom pop_rate docs
 
+**Translate Elasticsearch pop errors at the backend boundary and check the previous cleanup change.**
+
 > Spec: [SPEC-round19-es-leak-hoist.md](SPEC-round19-es-leak-hoist.md)
 > Workflow: worktree `round19-es-leak-hoist` → execute A→C (atomic commits) → gate → ff-merge to `main` → delete branch.
 

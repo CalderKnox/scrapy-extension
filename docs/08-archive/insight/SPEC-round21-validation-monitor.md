@@ -1,5 +1,7 @@
 # SPEC — Round 21: input-validation (inf/NaN/huge-finite) cluster + delay monitor wiring + CLAUDE.md sync
 
+**Reject invalid numeric settings before they reach workers and monitor delayed requests.**
+
 > Back-nav: [Round 20 SPEC](SPEC-round20-healthprobe-close.md) · [Iterative hardening](ITERATIVE-HARDENING-2026-07-21.md)
 > Scan: ultracode `wf_86a1a975-f0f` (6-dim find+verify; **fresh-eyes type-safety** dimension productive, 12 agents, ~2.27M tokens)
 > Tree: `main 0ed53f6` (R20 head)

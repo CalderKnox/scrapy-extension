@@ -1,5 +1,7 @@
 # Round 56 — SPEC / PLAN / TASK: lock the two dep-module tables to the bundled registry (contract-test completion)
 
+**Check backend dependency mappings against the registry to catch drift.**
+
 ## Context and audit evidence
 
 `5c2f7c5` added `tests/test_backend_metadata_contract.py` whose docstring states

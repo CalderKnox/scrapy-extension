@@ -1,5 +1,7 @@
 # SPEC-round81 — Reset in-flight overflow warning flag on reconnect in Pulsar & SQS
 
+**Reset Pulsar and SQS capacity warnings when clients reconnect.**
+
 **Round log:** R90 (SPEC counter round 81; offset R−9 from the round log).
 **Source:** ndiff dimension of the R90 cap-scaled ultracode scan (opus find + adversarial verify). Both confirmed real + new + TDD-able + simple. The exact R89 rabbitmq sibling.
 **Surface:** `backends/pulsar.py` + `backends/sqs.py` — the two remaining MQ backends that carry the `_in_flight_overflow_warned` flag. Both NOT in the dirty list → shippable. One logical change: complete the R89 (`d2269be`) pattern across every backend that has the flag.

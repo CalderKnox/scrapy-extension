@@ -1,5 +1,7 @@
 # Round 24 — SPEC: docs-hygiene round (code surface clean)
 
+**Correct stale documentation where the review found no further code changes.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_70adc440-bef` (6-dim find + adversarial verify;
 > 10 agents, 0 errors, ~2.1M tokens, ~41 min). Base: `main` @ `c19c090`

@@ -1,5 +1,7 @@
 # SPEC — Round 22: RocketMQ timeout cap + flush-lock hang + docs drift
 
+**Bound RocketMQ timeouts and prevent batch writes from waiting indefinitely.**
+
 > Back-nav: [PLAN](PLAN-round22-rocketmq-caps-flushlock-docs.md) · [TASK](TASK-round22-rocketmq-caps-flushlock-docs.md)
 > Scan: `wf_8e60fdd2-306` (post-R21 tree, main `1f46470`); 5 raw → 5 confirmed, 0 refuted, 11 agents, 0 errors.
 

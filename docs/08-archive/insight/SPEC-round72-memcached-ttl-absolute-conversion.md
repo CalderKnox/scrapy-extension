@@ -1,5 +1,7 @@
 # SPEC — R72: Memcached store() silently drops data when ttl > 30 days
 
+**Convert long Memcached lifetimes to absolute expiry times to prevent immediate data loss.**
+
 > Back-navigation: [../insight/](.) · The round log was maintained in local agent memory and is not part of this repository.
 > R81 fire (2026-08-11), 2-dim scan on the fresh backend implementations (pulsar/sqs + memcached/dynamodb). 1 confirmed (this), 1 refuted (Pulsar sub-ms timeout — C++ `wait_for(0)` returns immediately, does not block).
 

@@ -1,5 +1,7 @@
 # Round 35 — SPEC / PLAN / TASK: queue input and runtime-contract alignment
 
+**Validate queue inputs against what the runtime can actually process.**
+
 **Base:** `main` @ `f8553f0`. **Scope:** queue input normalization and verified
 operator/developer contract drift discovered by the round-35 parallel audit.
 

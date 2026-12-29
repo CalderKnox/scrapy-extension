@@ -1,5 +1,7 @@
 # SPEC — Round 8 v1.0-Readiness: U2 Operability + U9 Stability (for the next /goal)
 
+**Define operational controls and public compatibility promises before release.**
+
 Second `/loop` incremental fire. Completes executable-spec coverage of the three
 v1.0 non-negotiables (critic verdict, [`PLAN-round8-forward.md`](./PLAN-round8-forward.md)):
 U1 #1 (README Guarantees — in [`SPEC-round8-tier1.md`](./SPEC-round8-tier1.md)),

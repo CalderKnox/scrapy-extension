@@ -1,5 +1,7 @@
 # PLAN — Round 6: Security-Parity Cluster (Tier-2)
 
+**Apply consistent security checks across backend connections.**
+
 The remaining Tier-2 security items (round-2 INSIGHTS Theme D). All are parity/defense-in-depth
 (round-1 security fixes HOLD — no active vulnerability); graded MEDIUM/LOW by the round-2
 security-reviewer. Bundled into ONE round as small file-disjoint fixes. Companion to

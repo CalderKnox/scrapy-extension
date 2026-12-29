@@ -1,5 +1,7 @@
 # SPEC-round58 — MongoDB REPLICA_SET replicaSet-URI hint is case-sensitive substring match
 
+**Parse MongoDB replica set hints as URI parameters so casing cannot hide them.**
+
 ## Context and audit evidence
 
 Found via the R65 deep-insight fire (ultracode scan), dimension

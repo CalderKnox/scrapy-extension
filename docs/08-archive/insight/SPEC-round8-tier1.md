@@ -1,5 +1,7 @@
 # SPEC — Round 8 Tier-1: Executable Quick-Wins (for the next /goal)
 
+**Prioritize changes that can be verified independently with focused tests.**
+
 Incremental refinement of [`PLAN-round8-forward.md`](./PLAN-round8-forward.md) Tier-1
 units. The PLAN listed direction; this SPEC makes each unit **directly executable**
 by a future `/goal` fan-out (file:line anchors, TDD shape, acceptance, exact change).

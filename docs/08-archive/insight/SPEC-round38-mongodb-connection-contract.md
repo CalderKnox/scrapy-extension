@@ -1,5 +1,7 @@
 # Round 38 — SPEC / PLAN / TASK: MongoDB connection authority and transport contract
 
+**Resolve MongoDB connection and transport settings consistently before opening a client.**
+
 **Base:** `main` after the Round-37 queue-routing iteration. **Scope:** the
 MongoDB settings-to-`MongoClient` boundary identified by independent security,
 runtime, test, and CI reviewers.

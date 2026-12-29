@@ -1,5 +1,7 @@
 # Round 39B — SPEC / PLAN / TASK: authenticated Redis transport boundary
 
+**Protect authenticated Redis traffic outside the loopback boundary.**
+
 **Base:** `main` after Round 39A's literal-loopback classifier correction.
 **Scope:** the Redis P1 identified by the fresh repository security swarm.
 

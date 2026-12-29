@@ -1,5 +1,7 @@
 # Round 45 — SPEC / PLAN / TASK: terminal telemetry and serialization boundaries
 
+**Protect private values in telemetry and serialization failures.**
+
 **Base:** `main` after Round 44 direct-operation verification.
 
 ## Audit conclusion

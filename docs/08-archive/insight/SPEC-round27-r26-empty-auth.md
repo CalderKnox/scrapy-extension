@@ -1,5 +1,7 @@
 # Round 27 — SPEC: r26-empty-auth gap (self-caught via diff-regression)
 
+**Treat an empty Elasticsearch API key consistently across authentication checks.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_b4a74703-e70` (5-dim find + adversarial verify;
 > 6 agents, 0 errors, ~1.25M tokens, ~12 min). Base: `main` @ `6cf3066` (post-R26).

@@ -1,5 +1,7 @@
 # TASK — Round 20: ES health-probe ApiError leak + pipeline close BaseException-swallow + on_pop_rate docstring
 
+**Handle Elasticsearch health probe errors without hiding pipeline shutdown interrupts.**
+
 > Spec: [SPEC-round20-healthprobe-close.md](SPEC-round20-healthprobe-close.md)
 > Plan:  [PLAN-round20-healthprobe-close.md](PLAN-round20-healthprobe-close.md)
 > Constraints: one atomic commit per unit · all → main · Claude-only.

@@ -1,5 +1,7 @@
 # SPEC-round65 — MongoDBSettings does not reject both tls_cert_file and tls_key_file
 
+**Reject conflicting MongoDB TLS file settings because the driver accepts one combined file.**
+
 ## Context and audit evidence
 
 Found via the R72 deep-insight scan (dim `settings-validators`), confirmed REAL

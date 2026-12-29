@@ -1,5 +1,7 @@
 # PLAN — Round 7: Recursive Cleanup (zero-out open-items)
 
+**Resolve every earlier finding with a fix or a documented reason to accept the risk.**
+
 Round 7 closes the hardening arc. The goal was recursive: *every* known issue from
 rounds 1-6 must reach a terminal disposition — FIXED, or ACCEPTED with a defensible
 file:line-anchored rationale (both count as "processed"). No item may remain in an

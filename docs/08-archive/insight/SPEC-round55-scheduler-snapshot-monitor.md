@@ -1,5 +1,7 @@
 # Round 55 — SPEC / PLAN / TASK: thread the resolved monitor into the snapshot ConnectionManager
 
+**Send snapshot connection events to the configured monitor.**
+
 ## Context and audit evidence
 
 `5c2f7c5` introduced a separate **snapshot `ConnectionManager`** (`BackendScheduler._snapshot_connection_manager`, acquired at scheduler.py:986/1185) that lets stateful queue-only strategies (delay / round_robin / time_wheel / ring_buffer) reuse the configured storage component for restart checkpoints when the queue backend is storage-incapable (Kafka/RabbitMQ/RocketMQ/SQS/Pulsar).

@@ -1,5 +1,7 @@
 # Round 43B — SPEC / PLAN / TASK: non-hot proxy and durable-push privacy
 
+**Protect sensitive details in proxy errors and durable queue writes.**
+
 **Base:** `main` after Round 42 verification.
 
 ## Audit conclusion

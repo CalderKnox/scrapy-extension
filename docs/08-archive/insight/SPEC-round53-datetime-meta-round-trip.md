@@ -1,5 +1,7 @@
 # Round 53 — SPEC / PLAN / TASK: datetime/date request.meta round-trip
 
+**Preserve dates and timestamps when requests pass through the queue.**
+
 ## Context and audit evidence
 
 `JSONSerializer` (src/scrapy_extension/backends/base.py) is the wire codec for

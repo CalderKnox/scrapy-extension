@@ -1,5 +1,7 @@
 # SPEC-round69 — get_scheduler() must honor SCRAPY_QUEUE_STRATEGY
 
+**Use the configured queue strategy when creating a scheduler.**
+
 > Back-nav: [../insight index](LEDGER.md). Related: SPEC-round68 (R76 safe-list
 > completion). Fire: R77 (queue-ship of an R76-confirmed finding; no new scan —
 > cap-aware, weekly cap is binding).

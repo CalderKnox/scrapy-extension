@@ -1,5 +1,7 @@
 # TASK — Round 19: ES pop() ApiError leak + R18-B hoist regression + phantom pop_rate docs
 
+**Translate Elasticsearch pop errors at the backend boundary and check the previous cleanup change.**
+
 > Spec: [SPEC-round19-es-leak-hoist.md](SPEC-round19-es-leak-hoist.md)
 > Plan:  [PLAN-round19-es-leak-hoist.md](PLAN-round19-es-leak-hoist.md)
 > Constraints: one atomic commit per unit · all → main · Claude-only.

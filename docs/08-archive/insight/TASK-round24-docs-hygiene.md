@@ -1,5 +1,7 @@
 # Round 24 — TASK: atomic commit sequence
 
+**Correct stale documentation where the review found no further code changes.**
+
 > Plan: [PLAN-round24-docs-hygiene.md](./PLAN-round24-docs-hygiene.md).
 > Docs-only round. Branch `worktree-round24`, ff-merge to `main`.
 

@@ -1,5 +1,7 @@
 # Round 23 — SPEC: flush-lock close-drain regression + validation-caps cluster
 
+**Drain pending writes on close even when normal flushes have a time limit.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`
 > (`25 0-13,19-23 * * *`), the successor to the retired `/loop 6a1a4470`.
 > Scan: ultracode workflow `wf_69bc5952-da2` (6-dim find + adversarial verify;

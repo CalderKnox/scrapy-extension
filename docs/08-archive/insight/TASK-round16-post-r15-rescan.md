@@ -1,5 +1,7 @@
 # TASK — Round 16: Post-Round-15 Re-scan Closeout
 
+**The review found no critical or high severity regressions in the previous round.**
+
 > **Companion.** [`SPEC-round16-post-r15-rescan.md`](./SPEC-round16-post-r15-rescan.md), [`PLAN-round16-post-r15-rescan.md`](./PLAN-round16-post-r15-rescan.md). `/goal`-shaped units (executed inline via fanned-out Claude subagents — omc/`/goal` bridge is dead in this env). Harness tasks track live status.
 
 **Status legend:** ⏳ pending · 🔄 in-progress · ✅ done · ⏸ deferred

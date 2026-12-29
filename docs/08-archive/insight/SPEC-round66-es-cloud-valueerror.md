@@ -1,5 +1,7 @@
 # SPEC-round66 — ElasticSearch CLOUD validator raises ValueError, not ConfigurationError
 
+**Report invalid Elasticsearch cloud settings through the configuration error contract.**
+
 ## Context and audit evidence
 
 Found via the R72 deep-insight scan (dim `settings-validators`), confirmed REAL

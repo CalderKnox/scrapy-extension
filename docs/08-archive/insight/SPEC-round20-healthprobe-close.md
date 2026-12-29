@@ -1,5 +1,7 @@
 # SPEC — Round 20: ES health-probe ApiError leak + pipeline close BaseException-swallow + on_pop_rate docstring
 
+**Handle Elasticsearch health probe errors without hiding pipeline shutdown interrupts.**
+
 > Back-nav: [Round 19 SPEC](SPEC-round19-es-leak-hoist.md) · [Iterative hardening](ITERATIVE-HARDENING-2026-07-21.md)
 > Scan: ultracode `wf_408fd496-5d5` (6-dim find+verify, exception-breadth audit centerpiece + r19-diff-regression, 9 agents, ~2.05M tokens)
 > Tree: `main 598bbe9` (R19 head)

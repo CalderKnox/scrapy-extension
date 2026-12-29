@@ -1,5 +1,7 @@
 # Round 54 — SPEC / PLAN / TASK: release ConnectionManager when replacement-crawler signal rewiring fails
 
+**Release the manager if a replacement crawler cannot register its signals.**
+
 ## Context and audit evidence
 
 `BackendSpiderMixin.setup_backend` (src/scrapy_extension/spider/spider_mixin.py:135)

@@ -1,5 +1,7 @@
 # Round 42B — SPEC / PLAN / TASK: bounded batched-storage admission
 
+**Count in-flight writes against batch capacity so a slow flush cannot exhaust memory.**
+
 **Base:** `main` after `3d8aa69`.
 
 ## Audit conclusion

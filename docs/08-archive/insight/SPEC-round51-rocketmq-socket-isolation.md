@@ -1,5 +1,7 @@
 # Round 51 — SPEC / PLAN / TASK: RocketMQ CI socket isolation
 
+**Isolate RocketMQ socket behavior so integration tests can verify real message delivery.**
+
 ## Context and audit evidence
 
 The exact GitHub Actions run for `f5b89a6` (`30461904820`) passed all five

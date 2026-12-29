@@ -1,5 +1,7 @@
 # Round 40A — SPEC / PLAN / TASK: Kafka candidate-publication boundary
 
+**Expose Kafka clients only once connection setup succeeds.**
+
 **Base:** `main` after Round 39C's frozen Kafka connection snapshot.
 **Scope:** close the fresh-audit race in which public operations could read a
 connection snapshot before producer/admin construction had succeeded.

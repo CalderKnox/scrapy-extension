@@ -1,5 +1,7 @@
 # Round 33 — SPEC/PLAN/TASK: dupefilter _close_locked — REFUTED (false positive)
 
+**The review ruled out the suspected duplicate filter shutdown defect.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_fdc25d8e-2d6`. Base: `main` @ `3ff27e7`.
 

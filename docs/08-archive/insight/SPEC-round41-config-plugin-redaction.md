@@ -1,5 +1,7 @@
 # Round 41 — SPEC / PLAN / TASK: configuration and plugin redaction boundary
 
+**Protect settings and plugin data when reporting configuration errors.**
+
 **Base:** `main` after Round 40B startup-error redaction.
 **Scope:** prevent mutable configuration, plugin metadata, and plugin failures
 from escaping through public startup errors, exception graphs, traceback-frame

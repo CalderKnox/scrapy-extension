@@ -1,5 +1,7 @@
 # TASK — Round 21: input-validation cluster + delay monitor wiring + CLAUDE.md sync
 
+**Reject invalid numeric settings before they reach workers and monitor delayed requests.**
+
 > Spec: [SPEC-round21-validation-monitor.md](SPEC-round21-validation-monitor.md)
 > Plan:  [PLAN-round21-validation-monitor.md](PLAN-round21-validation-monitor.md)
 > Constraints: one atomic commit per unit · all → main · Claude-only.

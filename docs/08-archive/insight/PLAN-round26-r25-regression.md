@@ -1,5 +1,7 @@
 # Round 26 — PLAN: r25-regression + cross-cutting fixes
 
+**A restore limit could discard valid snapshots that workers had already saved.**
+
 > Spec: [SPEC-round26-r25-regression.md](./SPEC-round26-r25-regression.md).
 > TDD (RED → GREEN), each unit = one atomic conventional commit. Claude-Code-only.
 

@@ -1,5 +1,7 @@
 # Round 25 — TASK: atomic commit sequence
 
+**Reviewing previously overlooked components revealed eight confirmed issues.**
+
 > Plan: [PLAN-round25-untouched-surfaces.md](./PLAN-round25-untouched-surfaces.md).
 > Each unit = ONE atomic conventional commit. TDD. Branch `worktree-round25`.
 

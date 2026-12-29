@@ -1,5 +1,7 @@
 # PLAN — Round 17: BaseException cleanup-parity + abort null-ordering
 
+**Finish releasing resources when an interrupt aborts startup.**
+
 > Spec: [SPEC-round17-baseexception-cleanup.md](SPEC-round17-baseexception-cleanup.md)
 > Workflow: worktree `round17-baseexception` → execute units A→D (atomic commits) → gate → ff-merge to `main` → delete branch.
 

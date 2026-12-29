@@ -1,5 +1,7 @@
 # Round 28 — TASK: atomic commit sequence
 
+**An empty API key could still block valid Elasticsearch basic authentication.**
+
 > Plan: [PLAN-round28-settings-failfast.md](./PLAN-round28-settings-failfast.md).
 > Each unit = ONE atomic conventional commit. TDD. Branch `worktree-r28-settings-validation`.
 

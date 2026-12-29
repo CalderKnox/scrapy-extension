@@ -1,5 +1,7 @@
 # SPEC-round64 — KafkaSettings does not validate ssl_certfile/ssl_keyfile as a pair
 
+**Validate the Kafka client certificate and key together.**
+
 ## Context and audit evidence
 
 Found via the R72 deep-insight scan (dim `settings-validators`), confirmed REAL

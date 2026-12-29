@@ -1,5 +1,7 @@
 # PLAN — Round 20: ES health-probe ApiError leak + pipeline close BaseException-swallow + on_pop_rate docstring
 
+**Handle Elasticsearch health probe errors without hiding pipeline shutdown interrupts.**
+
 > Spec: [SPEC-round20-healthprobe-close.md](SPEC-round20-healthprobe-close.md)
 > Workflow: worktree `round20-healthprobe-close` → execute A→C (atomic commits) → gate → ff-merge to `main` → delete branch.
 

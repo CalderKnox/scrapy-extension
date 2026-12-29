@@ -1,5 +1,7 @@
 # Round 30 — PLAN + TASK: whitespace-validator gaps (rabbitmq + redis)
 
+**Catch whitespace errors in RabbitMQ and Redis settings before connecting.**
+
 > Spec: [SPEC-round30-whitespace-validators.md](./SPEC-round30-whitespace-validators.md).
 > TDD (RED → GREEN), each unit = one atomic commit. Claude-Code-only, main-loop
 > (429 cap blocks subagents — degraded mode per memory).

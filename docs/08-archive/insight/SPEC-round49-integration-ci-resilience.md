@@ -1,5 +1,7 @@
 # Round 49 — SPEC / PLAN / TASK: integration CI resilience
 
+**Allow integration tests enough time to start their service containers.**
+
 ## Context and audit evidence
 
 The Round 48 CI audit verified that the current remote main run

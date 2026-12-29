@@ -1,5 +1,7 @@
 # Round 48 — SPEC / PLAN / TASK: terminal exception-context completion
 
+**Close remaining paths that could expose internal exceptions to callers.**
+
 ## Context and new audit evidence
 
 Round 47 eliminated the first source-wide cohort of caught-and-continued

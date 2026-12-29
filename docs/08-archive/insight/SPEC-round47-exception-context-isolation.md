@@ -1,5 +1,7 @@
 # Round 47 — SPEC / PLAN / TASK: exception-context isolation
 
+**Keep private exception context out of public error reports.**
+
 ## Context and audit result
 
 Round 46's continuation-diagnostic audit found a stronger leak than a

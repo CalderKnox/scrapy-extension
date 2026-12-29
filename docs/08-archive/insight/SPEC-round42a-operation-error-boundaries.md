@@ -1,5 +1,7 @@
 # Round 42A — SPEC / PLAN / TASK: terminal operational-error privacy
 
+**Keep backend details out of public operation errors.**
+
 **Base:** `main` after `3d8aa69` (Round 41B startup boundaries and diagnostics).
 
 ## Audit conclusion

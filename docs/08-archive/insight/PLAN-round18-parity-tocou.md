@@ -1,5 +1,7 @@
 # PLAN — Round 18: connect()-BaseException final parity + R17-B TOCTOU + docs drift
 
+**Keep connection cleanup consistent and close the race between checking and using state.**
+
 > Spec: [SPEC-round18-parity-tocou.md](SPEC-round18-parity-tocou.md)
 > Workflow: worktree `round18-parity-tocou` → execute A→D (atomic commits) → gate → ff-merge to `main` → delete branch.
 

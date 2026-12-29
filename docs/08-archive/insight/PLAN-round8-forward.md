@@ -1,5 +1,7 @@
 # PLAN — Round 8: Forward Insight (post-hardening, v1.0 readiness)
 
+**Prioritize release readiness, configuration safety and test coverage.**
+
 The **first full forward-looking insight pass** after the rounds 1-7 hardening arc
 closed every correctness/security gap (see [`PLAN-round7-recursive-cleanup.md`](./PLAN-round7-recursive-cleanup.md)
 RESOLUTION table). This document is NOT a bug list — it is a **v1.0-readiness

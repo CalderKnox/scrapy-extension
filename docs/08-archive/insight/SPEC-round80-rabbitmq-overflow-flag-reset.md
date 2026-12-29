@@ -1,5 +1,7 @@
 # SPEC-round80 — Reset RabbitMQ in-flight overflow warning flag on reconnect
 
+**Restore RabbitMQ capacity warnings for each new connection.**
+
 **Round log:** R89 (SPEC counter round 80; offset R−9 from the round log).
 **Source:** rabbitmq dimension of the R89 cap-scaled ultracode scan (opus find + adversarial verify), confirmed real + new + TDD-able + simple.
 **Surface:** `backends/rabbitmq.py` — `_publish_handles_locked` / `_detach_handles_locked` (the reconnect path that installs/tears down an ack session). NOT in the dirty list → shippable.

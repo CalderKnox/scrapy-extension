@@ -1,5 +1,7 @@
 # SPEC-round62 — get_dupefilter wires NullMonitor even when crawler.stats is available
 
+**Use crawler statistics to monitor duplicate filtering when available.**
+
 ## Context and audit evidence
 
 Found via the R68 deep-insight scan (dim `spider-mixin`), confirmed REAL by an

@@ -1,5 +1,7 @@
 # Round 42D — SPEC / PLAN / TASK: MongoDB URI proxy policy
 
+**Prevent MongoDB URI proxy options from bypassing connection policy.**
+
 **Base:** `main` after `3d8aa69`.
 
 ## Audit conclusion

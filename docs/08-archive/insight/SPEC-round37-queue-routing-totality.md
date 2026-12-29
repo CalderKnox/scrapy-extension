@@ -1,5 +1,7 @@
 # Round 37 — SPEC / PLAN / TASK: total queue-routing validation
 
+**Validate routing choices before dispatch so invalid values cannot bypass checks.**
+
 **Base:** `main` @ `78cfa53`. **Scope:** final independent audit of R36's
 routing-value boundary.
 

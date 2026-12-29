@@ -1,5 +1,7 @@
 # TASK — Round 22: RocketMQ timeout cap + flush-lock hang + docs drift
 
+**Bound RocketMQ timeouts and prevent batch writes from waiting indefinitely.**
+
 > Back-nav: [SPEC](SPEC-round22-rocketmq-caps-flushlock-docs.md) · [PLAN](PLAN-round22-rocketmq-caps-flushlock-docs.md)
 
 ## R22-A — RocketMQ `send_timeout` upper bound

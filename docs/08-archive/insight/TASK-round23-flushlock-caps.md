@@ -1,5 +1,7 @@
 # Round 23 — TASK: atomic commit sequence
 
+**Drain pending writes on close even when normal flushes have a time limit.**
+
 > Plan: [PLAN-round23-flushlock-caps.md](./PLAN-round23-flushlock-caps.md).
 > Each unit = ONE atomic conventional commit. TDD: RED → GREEN → refactor.
 > Gate green before merge. Branch `worktree-round23`, ff-merge to `main`.

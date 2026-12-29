@@ -1,5 +1,7 @@
 # Round 26 — TASK: atomic commit sequence
 
+**A restore limit could discard valid snapshots that workers had already saved.**
+
 > Plan: [PLAN-round26-r25-regression.md](./PLAN-round26-r25-regression.md).
 > Each unit = ONE atomic conventional commit. TDD. Branch `worktree-round26`.
 

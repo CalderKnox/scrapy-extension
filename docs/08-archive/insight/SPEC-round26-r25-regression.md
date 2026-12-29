@@ -1,5 +1,7 @@
 # Round 26 — SPEC: r25-regression + cross-cutting hardening
 
+**A restore limit could discard valid snapshots that workers had already saved.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_262be653-4d7` (6-dim find + adversarial verify;
 > 14 agents, 0 errors, ~2.6M tokens, ~37 min). Base: `main` @ `af80938` (post-R25).

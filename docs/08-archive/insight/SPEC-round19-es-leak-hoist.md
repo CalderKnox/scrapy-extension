@@ -1,5 +1,7 @@
 # SPEC — Round 19: ES pop() ApiError leak + R18-B hoist regression + phantom pop_rate docs
 
+**Translate Elasticsearch pop errors at the backend boundary and check the previous cleanup change.**
+
 > Back-nav: [Round 18 SPEC](SPEC-round18-parity-tocou.md) · [Iterative hardening](ITERATIVE-HARDENING-2026-07-21.md)
 > Scan: ultracode `wf_eed6f2d8-e63` (6-dim find + adversarial verify, 10 agents, ~1.7M tokens)
 > Tree: `main aed2cdc` (R18 head)

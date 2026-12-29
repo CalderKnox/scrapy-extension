@@ -1,5 +1,7 @@
 # TASK — Round 17: BaseException cleanup-parity + abort null-ordering
 
+**Finish releasing resources when an interrupt aborts startup.**
+
 > Spec: [SPEC-round17-baseexception-cleanup.md](SPEC-round17-baseexception-cleanup.md)
 > Plan:  [PLAN-round17-baseexception-cleanup.md](PLAN-round17-baseexception-cleanup.md)
 > Constraints: one atomic commit per unit · all → main · Claude-only.

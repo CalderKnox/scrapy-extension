@@ -1,5 +1,7 @@
 # PLAN — Round 3: SQS/Pulsar Real In-Flight-Set Ack (Tier-2)
 
+**Tie SQS and Pulsar acknowledgements to the message each worker received.**
+
 The biggest Tier-2 item from [`PLAN-2026-06-25.md`](./PLAN-2026-06-25.md): replace the
 single-slot ack (the C1 stopgap gate) with real per-message ack, mirroring the Kafka/RabbitMQ
 in-flight-set pattern. Companion to round-2 [`INSIGHTS-2026-06-25.md`](./INSIGHTS-2026-06-25.md).

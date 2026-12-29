@@ -1,5 +1,7 @@
 # PLAN — Round 22: RocketMQ timeout cap + flush-lock hang + docs drift
 
+**Bound RocketMQ timeouts and prevent batch writes from waiting indefinitely.**
+
 > Back-nav: [SPEC](SPEC-round22-rocketmq-caps-flushlock-docs.md) · [TASK](TASK-round22-rocketmq-caps-flushlock-docs.md)
 
 ## Design notes

@@ -1,5 +1,7 @@
 # Round 31 — SPEC/PLAN/TASK: mongodb auth_source whitespace gap
 
+**Reject blank MongoDB authentication sources before opening a connection.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_0fad54a0-30d` (5-dim find + adversarial verify;
 > 6 agents, 0 errors, ~1.1M tokens — cap reset, full run). Base: `main` @ `ff7df09`.

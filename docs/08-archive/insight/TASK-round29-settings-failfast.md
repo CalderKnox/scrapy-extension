@@ -1,5 +1,7 @@
 # Round 29 — TASK: atomic commit sequence
 
+**Make Kafka use the validated endpoint and reject invalid MongoDB and RocketMQ names early.**
+
 > Plan: [PLAN-round29-settings-failfast.md](./PLAN-round29-settings-failfast.md).
 > Each unit = ONE atomic conventional commit. TDD. Branch `worktree-r29-settings-failfast`.
 

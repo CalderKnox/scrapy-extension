@@ -1,5 +1,7 @@
 # SPEC-round57 — codec-marker escape crashes on unhashable tag value
 
+**Handle unhashable marker values without crashing the JSON codec.**
+
 ## Context and audit evidence
 
 Found via the R64 deep-insight fire (cron `6a6e7f48`), dimension `base-codec`

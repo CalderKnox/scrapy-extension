@@ -1,5 +1,7 @@
 # SPEC — Round 8: Test Infrastructure (unit + benchmark + load + integration)
 
+**Use separate tests for functional behavior, throughput and live services.**
+
 Companion to [`PLAN-round8-forward.md`](./PLAN-round8-forward.md). This SPEC
 defines the **four test tiers** the round-8 `/goal` must establish, translating
 the test-engineer's forward findings (F1/F2/F3/F4/F6/F7/F8) into concrete test

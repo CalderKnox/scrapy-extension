@@ -1,5 +1,7 @@
 # Round 27 — PLAN: r26-empty-auth gap fix
 
+**Treat an empty Elasticsearch API key consistently across authentication checks.**
+
 > Spec: [SPEC-round27-r26-empty-auth.md](./SPEC-round27-r26-empty-auth.md).
 > TDD (RED → GREEN), one atomic conventional commit. Claude-Code-only.
 

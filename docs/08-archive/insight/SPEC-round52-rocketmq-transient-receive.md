@@ -1,5 +1,7 @@
 # Round 52 — SPEC / PLAN / TASK: RocketMQ transient receive diagnostics
 
+**Distinguish transient RocketMQ receive failures from an empty queue.**
+
 ## Context and audit evidence
 
 The local RocketMQ fixture exposed the raw failure hidden by the public

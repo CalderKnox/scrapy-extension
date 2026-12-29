@@ -1,5 +1,7 @@
 # SPEC-round59 — dupefilter open() cleanup leaks primary exception context (6b28166 sibling)
 
+**Keep the original exception context private during duplicate filter startup cleanup.**
+
 ## Context and audit evidence
 
 Found via the R65 deep-insight scan (ndiff dim), confirmed REAL by an opus

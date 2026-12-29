@@ -1,5 +1,7 @@
 # Round 41B — SPEC / PLAN / TASK: startup boundaries and diagnostic privacy
 
+**Keep private startup details out of diagnostics.**
+
 **Base:** `main` after `172347c` (Round 41A configuration/plugin redaction).
 
 ## Audit conclusion

@@ -1,5 +1,7 @@
 # SPEC — Round 82: dupefilter retry-allowance overflow latch not reset on clear
 
+**Allow retry capacity warnings to fire again after clearing the duplicate filter.**
+
 ## Context
 
 R-round fire 2026-08-12 (R91). Cap-scaled ultracode Workflow scan, 3 dims:

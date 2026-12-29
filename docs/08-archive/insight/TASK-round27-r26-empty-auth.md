@@ -1,5 +1,7 @@
 # Round 27 — TASK: atomic commit sequence
 
+**Treat an empty Elasticsearch API key consistently across authentication checks.**
+
 > Plan: [PLAN-round27-r26-empty-auth.md](./PLAN-round27-r26-empty-auth.md).
 > Each unit = ONE atomic conventional commit. TDD. Branch `worktree-r27-es-empty-auth`.
 

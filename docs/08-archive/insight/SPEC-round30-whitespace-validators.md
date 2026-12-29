@@ -1,5 +1,7 @@
 # Round 30 — SPEC: whitespace-validator gaps (rabbitmq + redis)
 
+**Catch whitespace errors in RabbitMQ and Redis settings before connecting.**
+
 > Back-navigation: [../insight](./) ·Driven by durable cron `d1ad784b`.
 > Scan: ultracode workflow `wf_1bbbbd07-1e4` — **PARTIAL: hit the 5h usage cap
 > (429) mid-run** (resets 2026-07-27 07:50:18). 6/9 agents errored; 2 scanners

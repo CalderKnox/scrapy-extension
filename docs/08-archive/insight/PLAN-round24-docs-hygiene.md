@@ -1,5 +1,7 @@
 # Round 24 — PLAN: docs-hygiene edits
 
+**Correct stale documentation where the review found no further code changes.**
+
 > Spec: [SPEC-round24-docs-hygiene.md](./SPEC-round24-docs-hygiene.md).
 > No code changes — the gate is ruff + mypy + `git diff --stat` (confirm
 > docs-only); pytest is unaffected by `.md` edits and is skipped unless a

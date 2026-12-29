@@ -1,5 +1,7 @@
 # SPEC-round71 — Attribute snapshot_owner key-name failures to the real source setting
 
+**Identify the setting that produced an invalid snapshot owner name.**
+
 > Back-nav: [../insight index](LEDGER.md). Related: R79 scan (this finding was
 > confirmed there; queue-shipped cap-free this fire — ndiff sibling of R79, the
 > volatile-shadow LRU, is documented FIFO, not a bug). Fire: R80.

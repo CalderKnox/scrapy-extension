@@ -1,5 +1,7 @@
 # Round 29 — PLAN: kafka runtime strip + mongodb/rocketmq name fail-fast
 
+**Make Kafka use the validated endpoint and reject invalid MongoDB and RocketMQ names early.**
+
 > Spec: [SPEC-round29-settings-failfast.md](./SPEC-round29-settings-failfast.md).
 > TDD (RED → GREEN). Claude-Code-only.
 

@@ -1,5 +1,7 @@
 # Round 36 — SPEC / PLAN / TASK: queue ingress totality and integration commands
 
+**Check requests at queue entry and make integration tests reproducible.**
+
 **Base:** `main` @ `2749fdc`. **Scope:** findings from the independent
 post-R35 audit, limited to the queue routing-value boundary and executable
 integration-test instructions.

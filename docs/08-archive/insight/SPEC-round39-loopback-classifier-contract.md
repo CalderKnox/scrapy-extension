@@ -1,5 +1,7 @@
 # Round 39A — SPEC / PLAN / TASK: literal loopback transport classifiers
 
+**Limit transport exemptions to verified literal loopback addresses.**
+
 **Base:** `main` after Round 38 MongoDB connection hardening. **Scope:**
 RabbitMQ and Memcached plaintext-development exceptions found by the fresh
 whole-repository security swarm.

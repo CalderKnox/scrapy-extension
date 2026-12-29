@@ -1,5 +1,7 @@
 # SPEC — Round 34: SCHED-EXC-CATCH-1 (legacy ghost-fingerprint window)
 
+**A failed enqueue could leave a request marked as seen and prevent a later retry.**
+
 **Base:** `main` @ `268c56f` (post-R33). **Surface:** `schedule/scheduler.py`
 `enqueue_request` legacy (non-atomic) dupefilter path.
 

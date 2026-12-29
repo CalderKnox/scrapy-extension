@@ -1,5 +1,7 @@
 # Round 28 — PLAN: settings fail-fast gaps (3 units)
 
+**An empty API key could still block valid Elasticsearch basic authentication.**
+
 > Spec: [SPEC-round28-settings-failfast.md](./SPEC-round28-settings-failfast.md).
 > TDD (RED → GREEN), each unit = one atomic conventional commit. Claude-Code-only.
 

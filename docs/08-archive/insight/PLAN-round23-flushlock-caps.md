@@ -1,5 +1,7 @@
 # Round 23 — PLAN: implementation approach per unit
 
+**Drain pending writes on close even when normal flushes have a time limit.**
+
 > Spec: [SPEC-round23-flushlock-caps.md](./SPEC-round23-flushlock-caps.md).
 > Method: TDD (RED → GREEN → refactor), each unit = one atomic conventional
 > commit. Claude-Code-only (Opus main-loop + code-reviewer fan-out). No

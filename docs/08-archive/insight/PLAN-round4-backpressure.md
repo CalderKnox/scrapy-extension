@@ -1,5 +1,7 @@
 # PLAN — Round 4: Backpressure Action Hook (Tier-2, B1)
 
+**Slow queue reads when the backlog triggers backpressure.**
+
 Architect-selected round-4 pick (see decision memo in commit/INSIGHTS). The highest-leverage
 tractable Tier-2 item: convert the already-emitted-but-unconsumed `queue/backpressure` signal
 into a real distributed-crawler behavior (depth-driven pull-rate throttle). Companion to

@@ -1,5 +1,7 @@
 # PLAN — Round 5: Entry-Point Plugin Registration (Tier-2)
 
+**Discover third-party backends through package entry points.**
+
 Architect-selected round-5 pick. Kills the round-2 MEDIUM "4 hand-synced backend registries"
 coupling debt and lets 3rd-party packages register a backend via
 `[project.entry-points."scrapy_extension.backends"]` without forking. Companion to

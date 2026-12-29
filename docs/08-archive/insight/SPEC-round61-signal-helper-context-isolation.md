@@ -1,5 +1,7 @@
 # SPEC-round61 — signal-registration helper rollbacks leak primary exc_info (6b28166 sibling cluster)
 
+**Keep private exceptions out of signal registration rollback reports.**
+
 > **Scope this fire:** implements **Site 1 only** (`spider_mixin._connect_signals`,
 > low/high). **Site 2** (`scheduler._connect_ack_signals`, low/medium) is **deferred**
 > — its adversarial verifier flagged it as "narrow observable effect... a reviewer

@@ -1,5 +1,7 @@
 # Round 39C — SPEC / PLAN / TASK: Kafka immutable connection generation
 
+**Use one immutable Kafka configuration throughout a connection attempt.**
+
 **Base:** `main` after Round 39B's authenticated Redis transport boundary.
 **Scope:** the Kafka TLS time-of-check/time-of-use P1 identified by the fresh
 architecture/security swarm.
