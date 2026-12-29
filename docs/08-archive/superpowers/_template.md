@@ -7,7 +7,8 @@
 
 ## Historical context
 
-<!-- Why this plan or specification was archived. -->
+<!-- Summarize the proposed outcome and whether it shipped. Link to current
+     guidance before reproducing the original plan. -->
 
 ## Original content
 

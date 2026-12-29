@@ -6,7 +6,8 @@
 
 ## Decision
 
-<!-- State the choice, its main benefit and the cost we accept. -->
+<!-- Record the choice first. Summarize why it won and what it costs. Use the
+     context section to compare alternatives. -->
 
 ## Context
 

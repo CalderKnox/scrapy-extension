@@ -8,7 +8,8 @@
 
 ## Goal
 
-<!-- Describe the result, who needs it and how to recognize success. -->
+<!-- Name the result, intended reader and success check. Summarize the
+     approach before listing prerequisites and steps. -->
 
 ## Before you begin
 

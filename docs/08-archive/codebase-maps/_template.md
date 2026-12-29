@@ -4,15 +4,16 @@
 > Date: YYYY-MM-DD
 > Replaced by: {link to current architecture or checks}
 
+## Summary
+
+<!-- Describe the system at the recorded commit. Name the main boundaries and
+     distinguish verified findings from open questions. -->
+
 ## Snapshot
 
 - **Commit:** `{full SHA}`
 - **Scope:** {packages, components, or questions covered}
 - **Method:** {tools and evidence used}
-
-## Summary
-
-<!-- The system model and the most important verified or suspected findings. -->
 
 ## Findings
 

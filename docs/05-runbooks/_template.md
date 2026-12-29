@@ -8,7 +8,8 @@
 
 ## Trigger
 
-<!-- Identify the symptom, immediate risk and first safe action. -->
+<!-- Lead with the first safe action and the symptom that warrants it. Explain
+     what is at risk and when to stop or escalate. -->
 
 ## Immediate checks
 

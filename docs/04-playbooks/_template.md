@@ -7,7 +7,8 @@
 
 ## Outcome
 
-<!-- Name the task, the safest first action and the observable result. -->
+<!-- Give the desired result and first safe action. Explain the conditions for
+     proceeding before listing commands and checks. -->
 
 ## Prerequisites
 

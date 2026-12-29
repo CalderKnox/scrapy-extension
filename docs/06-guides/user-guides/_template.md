@@ -8,7 +8,8 @@
 
 ## Goal
 
-<!-- Recommend an action and identify when it applies. -->
+<!-- Recommend an action and say when it applies. Explain the main risk and
+     how to check success before giving instructions. -->
 
 ## Before you begin
 

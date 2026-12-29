@@ -11,7 +11,9 @@
 
 ## Summary
 
-<!-- Give the answer or recommended action and the main reason for it. -->
+<!-- Give the answer first. Group the main reasons under descriptive headings
+     and place evidence, examples and exceptions under the reason they
+     support. -->
 
 ## Supporting details
 

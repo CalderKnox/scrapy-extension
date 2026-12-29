@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- Give the default and the condition that warrants a different choice. -->
+<!-- Give the default and when to change it. Group choices by use case before
+     listing exact values, limits and examples. -->
 
 ## Reference
 

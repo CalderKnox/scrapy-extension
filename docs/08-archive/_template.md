@@ -10,7 +10,8 @@ correct metadata or add a replacement link. -->
 
 ## Historical context
 
-<!-- Why this document existed and why it was archived. -->
+<!-- Summarize the historical decision and its replacement. Explain why it
+     changed, then preserve the original record below. -->
 
 ## Original content
 

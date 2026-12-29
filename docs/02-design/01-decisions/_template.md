@@ -7,7 +7,8 @@
 
 ## Decision
 
-<!-- State the choice, its main benefit and the cost we accept. -->
+<!-- State the local decision and its effect on callers. Explain the
+     constraint that drove it, then compare alternatives. -->
 
 ## Context
 

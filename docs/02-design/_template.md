@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- Lead with the proposed design and the constraint it resolves. -->
+<!-- Lead with the proposed design and the problem it solves. Summarize the
+     constraints before describing individual components. -->
 
 ## Context
 

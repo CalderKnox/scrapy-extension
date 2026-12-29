@@ -8,7 +8,8 @@
 
 ## Goal
 
-<!-- Name the change and the test that proves it works. -->
+<!-- Name the change and the test that proves it works. Identify affected
+     contracts before describing implementation steps. -->
 
 ## Prerequisites
 

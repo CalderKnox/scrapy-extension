@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- State the guarantee and who depends on it. -->
+<!-- Describe what callers can rely on. Name the inputs and failure cases that
+     limit that guarantee before listing methods. -->
 
 ## Public interface
 

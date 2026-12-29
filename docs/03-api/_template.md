@@ -8,7 +8,8 @@
 
 ## Summary
 
-<!-- State what callers can rely on and when the operation can fail. -->
+<!-- State the caller-visible guarantee and its limits. Group the contract by
+     operation and put signatures and examples underneath. -->
 
 ## Contract
 

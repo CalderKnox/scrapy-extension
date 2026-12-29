@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- State the invariant and the failure it prevents. -->
+<!-- Name the guarantee and the failure it prevents. Identify the components
+     responsible, then link each boundary to its tests. -->
 
 ## Contracts
 

@@ -7,7 +7,8 @@
 
 ## Historical context
 
-<!-- Why this insight was recorded. -->
+<!-- State the original finding and its disposition. Explain the impact at the
+     time and keep dated evidence in the record below. -->
 
 ## Record
 

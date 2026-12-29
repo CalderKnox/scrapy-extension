@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- State the guarantee and who depends on it. -->
+<!-- Describe the observable result and when it applies. Group expected
+     behavior by scenario and pair each with a check. -->
 
 ## Expected behavior
 

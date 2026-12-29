@@ -7,7 +7,8 @@
 
 ## Summary
 
-<!-- State the proposed decision, expected benefit and main trade-off. -->
+<!-- Lead with the proposed decision and who benefits. Explain the main
+     trade-off, then put evidence and rollout details below. -->
 
 ## Motivation
 

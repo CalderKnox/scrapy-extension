@@ -8,7 +8,8 @@
 
 ## What you will build
 
-<!-- Describe the working result and what the reader will observe. -->
+<!-- Show what a successful run produces. Explain the main steps in plain
+     language before giving setup commands. -->
 
 ## Prerequisites
 
