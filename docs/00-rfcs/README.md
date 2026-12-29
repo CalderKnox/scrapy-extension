@@ -1,8 +1,8 @@
 # RFCs (Requests for Comments)
 
-**Propose significant changes before implementation.** State the decision
-you need, who benefits and the main trade-off. Use the design section for
-evidence, alternatives and rollout details.
+**Use an RFC to get agreement on a significant change before building it.**
+Lead with the decision, who benefits and the main trade-off. Then compare
+alternatives and explain how to roll out the change.
 
 ## Contents
 

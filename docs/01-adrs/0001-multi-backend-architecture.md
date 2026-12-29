@@ -5,6 +5,10 @@
 - **Deciders:** scrapy-extension maintainers
 - **Supersedes:** None
 
+**Separate the three backend roles so a deployment can change one service
+without rewriting the spider.** Share a connection when the backend and
+settings match.
+
 ## At a glance
 
 - **Decision:** one unified backend contract — `Backend` plus the

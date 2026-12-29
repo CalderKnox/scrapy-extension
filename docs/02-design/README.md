@@ -1,9 +1,9 @@
 # Design
 
-**Trace a request through admission, delivery and storage separately.**
-The scheduler needs proof of durability before publishing a shared duplicate
-marker. Only the client that received a delivery can settle it, and a
-successful download can precede an item write.
+**Queue admission, delivery and item storage can succeed independently.**
+Publish a shared duplicate marker only after durable admission. Settle a
+delivery through the client that received it. Check item writes separately
+because a download can finish before storage succeeds.
 
 ## Start here
 

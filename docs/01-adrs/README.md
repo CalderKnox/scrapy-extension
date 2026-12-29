@@ -1,8 +1,8 @@
 # Architecture decision records
 
-**Select backends by capability.** A single connection can serve multiple
-roles when the backend supports them. Separate services can handle queueing,
-duplicate filtering and storage independently.
+**Choose each backend by the operations it supports.** A single service
+can handle queueing, duplicate filtering and storage. Split those roles
+when a service supports only part of the workload.
 
 | ADR | Title | Status |
 | --- | ----- | ------ |

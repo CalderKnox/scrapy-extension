@@ -5,10 +5,10 @@
 - **Last reviewed:** 2026-12-25
 - **Related:** [architecture index](README.md), [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
 
-**Keep resources alive until work drains and publish results only when
-the underlying state is safe.** If recovery cannot establish ownership,
-stop before repeating cleanup. [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
-explains how those rules apply during failures.
+**Keep resources alive until their work finishes.** Publish a result only
+when the next component can safely rely on it. If recovery cannot identify
+the owner, stop before repeating cleanup. [Decision 0002](../01-decisions/0002-fail-closed-lifecycle-boundaries.md)
+explains how to handle uncertain ownership.
 
 ## Architecture summary
 

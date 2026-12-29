@@ -1,8 +1,8 @@
 # Modules
 
-**Start with the backend interfaces for supported behavior.** Follow the
-source link for implementation details. This section has no separate module
-maps yet.
+**Use the backend interfaces to determine what a module promises.**
+Follow the source links for implementation details until individual
+module maps are available.
 
 | Resource | What it covers |
 | --- | --- |

@@ -1,8 +1,8 @@
 # Design decisions
 
-**Verify ownership before settling work.** The first decision covers broker
-reconnects and duplicate markers. The second covers failures during a
-handoff, shutdown or snapshot.
+**If ownership is uncertain, stop before settling or repeating work.**
+Check which client received a delivery and whether the queue or snapshot
+can survive a crash.
 
 ## Start here
 

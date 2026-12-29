@@ -6,9 +6,9 @@
 - **Related:** [Decision 0001](0001-generation-fenced-delivery.md), [architecture checks](../00-architecture/current-architecture.md)
 - **Scope:** lifecycle ownership, settlement, validation, redaction, and snapshots
 
-**Stop a handoff if ownership or completion is uncertain.** Track the exact
-owner, validate incoming values and make a snapshot visible only after all
-its chunks are safe.
+**Stop a handoff when ownership or completion is uncertain.** Identify
+the owner and validate incoming values before proceeding. For snapshots,
+keep the new version hidden until every chunk is safe.
 
 ## Start here
 

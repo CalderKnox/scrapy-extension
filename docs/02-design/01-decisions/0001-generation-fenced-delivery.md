@@ -6,9 +6,9 @@
 - **Related:** [Decision 0002](0002-fail-closed-lifecycle-boundaries.md), `scrapy_extension.backends._generation`
 - **Scope:** broker delivery acknowledgement and deduplication marker publication
 
-**Settle a delivery only through the client that received it.** A replacement
-can reuse the same delivery ID. Publish a shared duplicate marker only after
-the queue confirms that the request can survive a worker crash.
+**Only the receiving client can settle a delivery.** A replacement client
+can reuse the same delivery ID. For duplicate filtering, wait for proof
+that the queued request can survive a worker crash before sharing its marker.
 
 | Concern | Fence |
 | --- | --- |

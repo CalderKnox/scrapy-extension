@@ -1,8 +1,8 @@
 # Specifications
 
-**Use the architecture tests to verify behavior across components.**
-The contract index links each invariant to its tests. There are no separate
-specifications here yet.
+**The architecture tests define the behavior shared across components.**
+Use the contract index to find the test for each guarantee. This section
+has no standalone specifications yet.
 
 | Document | What it covers |
 | --- | --- |

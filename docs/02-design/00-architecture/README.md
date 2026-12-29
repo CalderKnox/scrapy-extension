@@ -1,8 +1,8 @@
 # Architecture
 
-**Check who owns each operation and when its result becomes visible.**
-Use the linked tests to verify connection lifetime, durable publication and
-recovery before changing a component boundary.
+**Keep each resource available until the work using it finishes.**
+Before changing a component, check who owns its resources, when results
+become visible and how recovery handles an interruption.
 
 ## Start here
 
