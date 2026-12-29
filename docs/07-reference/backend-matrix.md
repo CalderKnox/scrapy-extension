@@ -5,6 +5,10 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [backend interfaces](../03-api/backend-interfaces.md), [package surface](../03-api/package-surface.md)
 
+**Choose a service for each role, then check how it removes requests.**
+An atomic pop removes the request immediately. A broker with deferred
+acknowledgement gives the worker a token to settle the delivery later.
+
 ## At a glance
 
 - **Coverage:** ten bundled backends across three capability families — Redis,
@@ -14,6 +18,9 @@
 - **Delivery:** Redis, MongoDB, and ElasticSearch use atomic pop; the five
   message queues use deferred acknowledgement with per-message tokens and all
   declared concurrent-ack support.
+
+### Which deployments are supported?
+
 - **Modes:** each backend supports the deployment modes in the table below
   (`standalone`, `cluster`, `sentinel`, `cloud`, and backend-specific modes).
   Mode-scoped topology inputs (for example Kafka `cluster_brokers` or MongoDB

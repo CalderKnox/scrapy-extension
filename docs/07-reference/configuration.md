@@ -5,6 +5,10 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [migration guide](../06-guides/user-guides/migration-guide.md), [runbook](../05-runbooks/runbook.md), `scrapy_extension.settings`
 
+**Choose the backend for each role before setting connection details.**
+Global controls select the services. Each service reads its own settings,
+so verify the prefix and value types before starting workers.
+
 ## At a glance
 
 - **Contract:** global controls use the `SCRAPY_` environment prefix
@@ -14,6 +18,9 @@
   `SCRAPY_MEMCACHED_`, `SCRAPY_SQS_`, `SCRAPY_DYNAMODB_`). Unknown nested
   fields and unknown flat/environment names under the selected bundled backend
   prefix fail fast on the component and connection-manager path.
+
+### Which values pass validation?
+
 - **Scalar grammar:** bundled models share one strict grammar — exact `bool`
   values programmatically (with documented environment text variants),
   canonical base-10 numeric text from environment or secret-file sources,
@@ -24,6 +31,9 @@
   `mongos_routers` / `replica_set_name`, RabbitMQ `ha_mode` / `ha_params` /
   non-default `ha_sync_mode`, and Elasticsearch `cloud_id` are rejected outside
   their owning deployment mode instead of being silently ignored.
+
+### What limits apply at startup?
+
 - **Key limits:** Redis namespaces are 1–128 characters matching
   `[a-zA-Z0-9._-]+`; Elasticsearch logical names are capped at 256 UTF-8
   bytes and configured index names are 1–255 ASCII characters starting with a

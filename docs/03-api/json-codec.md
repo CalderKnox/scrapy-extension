@@ -6,17 +6,27 @@
 - **Last reviewed:** 2026-12-25
 - **Related:** [package surface](package-surface.md), `scrapy_extension.backends._json_codec`
 
+**Choose a wire format that every worker can read.** The default JSON
+codec handles common Python values, but some return as a different type.
+Check the conversions below before sharing a queue or changing serializers.
+
 ## At a glance
 
 - **Contract:** `serialize()` produces UTF-8 JSON bytes and `deserialize()`
   reconstructs the value tree in a single pass. `Serializer` and
   `JSONSerializer` are **Stable**, and `BackendQueue` and `BackendPipeline`
   serialize with a `JSONSerializer` by default.
+
+### Which values survive a round trip?
+
 - **Round-trip limits:** native JSON scalars round-trip unchanged; `bytes`
   (`bytearray`), `datetime`, `date`, `Decimal`, `uuid.UUID`, `set`/`frozenset`,
   `Enum`, and `pathlib.Path` map through the documented wire forms. A `UUID`
   is encoded as a canonical hyphenated UUID string; `Decimal`, `set`, and
   `UUID` decode as `str`, `list`, and `str` rather than the original type.
+
+### What happens to invalid or sensitive data?
+
 - **Error family:** duplicate JSON member names, non-finite numbers, and
   payloads nested deeper than 900 containers raise `ValueError`; unsupported
   types and `SecretStr`/`SecretBytes` values or keys raise terminal `TypeError`;

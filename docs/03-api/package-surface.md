@@ -6,12 +6,19 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [stability tiers](../../.github/STABILITY.md), [backend interfaces](backend-interfaces.md)
 
+**Import core types from the package root.** Install a backend’s optional
+dependencies before loading its client. The registry can describe available
+backends without loading their SDKs.
+
 ## At a glance
 
 - **Guarantee:** core imports, settings and mode enums need **no** optional
   backend SDK. Install the matching extra before importing a backend class.
   RocketMQ checks for its SDK later, at `connect()`.
   See [import mechanics](#import-mechanics) for errors and install commands.
+
+### How do backends load and connect?
+
 - **Registry limits:** descriptors store dotted class/settings paths as strings
   and importing the registry loads no backend module; entry-point names must
   match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations
@@ -21,6 +28,9 @@
   fails fast with `NotImplementedError`. `resolve_backend_config()` chooses the
   backend from Scrapy per-component, Scrapy global, environment per-component,
   environment global, then `redis`.
+
+### Which errors and exports are stable?
+
 - **Error family:** every backend-path exception derives from `BackendError`
   (`FilterFull` derives from `RuntimeError` and is not a `BackendError`).
   `*OutcomeIndeterminateError` subclasses mark mutations that may have

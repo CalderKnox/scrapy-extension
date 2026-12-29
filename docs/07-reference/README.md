@@ -1,8 +1,8 @@
 # Reference
 
-**Choose a backend by role before configuring it.** Redis, MongoDB and
-ElasticSearch support all three roles. A queue-only broker needs separate
-backends for shared duplicate filtering and item storage.
+**Match the service to the role before choosing settings.** Redis, MongoDB
+and ElasticSearch can each handle requests, duplicate history and items.
+If you choose a queue-only broker, assign the other two roles separately.
 
 ## Contents
 

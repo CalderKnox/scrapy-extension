@@ -6,6 +6,10 @@
 - **Last reviewed:** 2026-12-26
 - **Related:** [backend matrix](../07-reference/backend-matrix.md), [backend plugins](../06-guides/developer-guides/backend-plugins.md), `scrapy_extension.backends.base`
 
+**Implement the roles you support and distinguish a missing value from a
+failed operation.** Callers use that distinction to decide whether to
+continue or retry.
+
 ## At a glance
 
 - **Contract:** four **Stable** abstract base classes in
@@ -13,6 +17,9 @@
   `Backend` lifecycle, `QueueBackend`, `SetBackend`, and `StorageBackend`.
   Genuine misses return the documented `None`/`False` sentinel; SDK or transport
   failures raise typed backend errors.
+
+### What can callers send?
+
 - **Payloads:** pass serialized built-in `bytes` for portable queue, set and
   storage calls. To send a custom representation, produce it before the call.
   See [direct backend payloads](../06-guides/user-guides/migration-guide.md#direct-backend-payloads)
@@ -23,6 +30,9 @@
   caps logical names at 256 UTF-8 bytes; Memcached caps direct storage keys at
   the server-side 250-byte ceiling before I/O. The shared scalar grammar and
   other limits live in the [configuration reference](../07-reference/configuration.md#at-a-glance).
+
+### How do callers recognize success or failure?
+
 - **Acks:** the [backend matrix](../07-reference/backend-matrix.md) maps
   atomic-pop versus deferred-ack backends and their tokens. The scheduler
   rejects an unsafe `requires_ack`/`supports_concurrent_ack` combination under
@@ -32,6 +42,9 @@
   `BackendConnectionError`, `QueueError`, `StorageError`, and the
   `*OutcomeIndeterminateError` subclasses; configuring a backend for an
   unsupported capability fails at config time with `ConfigurationError`.
+
+### Which storage operations need extra checks?
+
 - **Storage clearing:** check [the scope of `clear_storage`](#storage-clearing)
   before use. Memcached can only flush the entire server, not a prefix.
 - **Maintenance listing:** `list_storage_keys()` is an optional capability

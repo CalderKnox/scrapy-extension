@@ -1,8 +1,8 @@
 # API Reference
 
-**Use the public package exports and implement only the roles your backend
-supports.** Check the interface contract for failure behavior and the codec
-contract for data that other workers must read.
+**Import public types from the package root and implement only the roles
+your backend supports.** Check the interfaces for failure behavior and
+the codec for how other workers will interpret stored values.
 
 ## Contents
 
