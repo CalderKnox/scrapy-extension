@@ -46,7 +46,7 @@ Choose its behavior separately:
 
 | Role | Strategy setting | Default | Alternatives |
 | --- | --- | --- | --- |
-| Distribute requests | `SCRAPY_QUEUE_STRATEGY` | `passthrough` uses the backend queue | Seven other strategies, including shared priority queues and per-worker delays |
+| Distribute requests | `SCRAPY_QUEUE_STRATEGY` | `passthrough` uses the backend queue | Eight other strategies, including shared priority queues and per-worker delays |
 | Filter duplicates | `SCRAPY_DEDUP_STRATEGY` | `set` shares exact membership through `SetBackend` | Local memory, Bloom or Cuckoo filters |
 | Store items | `SCRAPY_STORAGE_STRATEGY` | `passthrough` writes each item to `StorageBackend` with optional expiration | `batched` buffers writes for throughput |
 
@@ -221,6 +221,7 @@ separately from how workers share it.
 |---|---|---|---|
 | Queue | `passthrough` (default) | Yes | Items remain in the backend queue. Redis/MongoDB/ElasticSearch remove atomically; Kafka/RabbitMQ/RocketMQ/Pulsar/SQS lease or deliver with a per-message ack token. |
 | Queue | `delay` | Per-process | In-process `heapq`; clean-close state snapshots use the queue backend's storage capability, or the configured storage component when the queue is queue-only. Hard crashes lose state since the last clean checkpoint. In multi-worker deployments set a stable, unique `SCRAPY_QUEUE_SNAPSHOT_OWNER` (or `SCRAPY_QUEUE_WORKER_ID` fallback) to prevent workers from sharing a snapshot key. |
+| Queue | `composite` | Per-process | Ready and delayed work stay local. Clean-close recovery requires the same policy and snapshot owner. |
 | Queue | `round_robin` | Per-process | Fair dispatch across `request.meta['source']` using a per-worker index. |
 | Queue | `throttle` | Per strategy instance | Requests stay in the backend. Separate instances have independent limits, even in the same process. |
 | Queue | `priority` | Yes | Items live in backend-side priority buckets; Kafka and RocketMQ are rejected because their consumers cannot isolate a scan across strategy-created topics. |
@@ -270,7 +271,7 @@ stats.
 
 ### What is **not** promised
 
-- **Shared scheduling or filtering state.** `delay`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom` and `cuckoo` keep local state. `throttle` limits each strategy instance independently (see table above).
+- **Shared scheduling or filtering state.** `delay`, `composite`, `round_robin`, `time_wheel`, `ring_buffer`, `memory`, `bloom` and `cuckoo` keep local state. `throttle` limits each strategy instance independently (see table above).
 - **Cross-worker single-winner enqueue for a new fingerprint.** The safe order
   is membership read → durable queue push → marker publication, so concurrent
   workers may both enqueue before either marker exists. Consumers must tolerate
@@ -375,6 +376,7 @@ deduplicate across workers. For distributed exact dedup, bind
 |----------|----------|
 | `passthrough` (default) | delegates directly to `QueueBackend` |
 | `delay` | holds items until `now + delay`; per-request via `request.meta['delay']` or `SCRAPY_QUEUE_DELAY_DEFAULT` |
+| `composite` | combine delays and rate limits with source fairness and ordering within each source |
 | `round_robin` | fair dispatch across `request.meta['source']` (no starvation) |
 | `throttle` | spaces successful deliveries per strategy instance (`SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL`) |
 | `priority` | strategy-layer priority buckets for backends without native priority |
@@ -382,7 +384,47 @@ deduplicate across workers. For distributed exact dedup, bind
 | `work_stealing` | own queue first, then steal from peer queues when idle |
 | `ring_buffer` | bounded in-process circular buffer with explicit overflow policy |
 
-`delay`, `round_robin`, `throttle`, `time_wheel`, `work_stealing`, and `ring_buffer` keep some state in-process. `passthrough` keeps requests in the shared backend. See [Ack and durability matrix](#ack-and-durability-matrix) before using a stateful strategy in production.
+`delay`, `composite`, `round_robin`, `throttle`, `time_wheel`, `work_stealing`, and `ring_buffer` keep some state in-process. `passthrough` keeps requests in the shared backend. See [Ack and durability matrix](#ack-and-durability-matrix) before using a stateful strategy in production.
+
+#### Composable local scheduling
+
+Choose `composite` when a worker needs to honor release times, share turns
+across sources, and order requests within each turn. For example, give a
+continuously backlogged catalog three requests per one from reviews:
+
+```python
+SCRAPY_QUEUE_STRATEGY = "composite"
+SCRAPY_QUEUE_COMPOSITE_GROUP = "weighted_fair"
+SCRAPY_QUEUE_COMPOSITE_WEIGHTS = {"catalog": 3, "reviews": 1}
+SCRAPY_QUEUE_COMPOSITE_ORDER = "aging_priority"
+SCRAPY_QUEUE_COMPOSITE_AGING_SECONDS = 30
+SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL = 0.25
+```
+
+Tag requests with `meta={"source": "catalog", "delay": 2}`. A positive delay
+replaces the default. Missing or zero delay uses `SCRAPY_QUEUE_DELAY_DEFAULT`.
+The worker chooses among ready requests in three steps:
+
+1. **Eligibility.** Release due items in deadline order. The global interval
+   spaces successful pops. A blocked poll spends no source turn.
+2. **Source.** `global` pools all items. `round_robin` cycles active sources.
+   `weighted_fair` picks the least virtual service and charges `1 / weight`
+   per request. New and returning sources start at the active minimum. Shares
+   measure dispatch counts, independent of download time or response size.
+3. **Order.** `fifo` serves oldest ready first; `lifo` serves newest first.
+   `priority` favors higher Scrapy priority. Both LIFO and strict priority can
+   starve older requests. `aging_priority` adds ready seconds divided by the
+   aging interval to the priority, continuously. Earlier ready sequence wins
+   equal scores. This lets older work compete with higher-priority arrivals
+   when priorities are bounded.
+
+Deque operations cost O(1). Heap updates cost O(log D) per delayed item,
+O(log G) per weighted source update and O(log B) per priority operation,
+where D is delayed depth, G active sources and B the selected bucket size.
+Aging uses a fixed key because the current-time term is common to all scores.
+Depth is O(1) and includes held items. Memory grows with pending work and
+configured weights. See the [runbook](https://github.com/azwpayne/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#switch-queue-semantics)
+for recovery and [configuration](https://github.com/azwpayne/scrapy-extension/blob/main/docs/07-reference/configuration.md) for defaults.
 
 #### Request validation and routing
 
@@ -470,7 +512,7 @@ selects the legacy colon layout (default `v2`; invalid values fail fast) —
 stop those drainers, then switch the whole worker group back to the default
 `v2` generation. Never run both generations concurrently. Backend-delegating
 strategies (`passthrough`, `delay`, `throttle`, `priority`, `time_wheel`, and
-`work_stealing`) preserve MQ ack tokens where supported. `round_robin` and
+`work_stealing`) preserve MQ ack tokens where supported. `composite`, `round_robin`, and
 `ring_buffer` are fully local and intentionally bypass broker durability.
 With `ring_buffer`'s explicitly lossy `drop_oldest` policy, an overwritten
 request remains in the lifecycle-local dedup shadow until that bounded shadow
@@ -481,7 +523,7 @@ custom deque subclasses use the staged-copy path.
 
 #### Restoring and retiring snapshots
 
-`delay`, `round_robin`, `time_wheel`, and `ring_buffer` implement clean-close
+`delay`, `composite`, `round_robin`, `time_wheel`, and `ring_buffer` implement clean-close
 snapshots. Redis, MongoDB, and Elasticsearch queues use their own storage
 capability. For a queue-only backend, set `SCRAPY_STORAGE_BACKEND_TYPE` (and
 its settings) to a storage-capable backend; the scheduler independently uses
@@ -597,7 +639,7 @@ the old queue. Re-enqueue into the new namespaced keys before removing the overr
 | Kafka / RabbitMQ / Pulsar queue pop | per-message token stored in request meta and acked on Scrapy `response_received` or `spider_error` (download-level) | crash before ack redelivers; crash after downloader response but before callback/pipeline completion can drop downstream processing | safe under `CONCURRENT_REQUESTS > 1`; RabbitMQ push waits for publisher confirmation, but a durable receipt additionally requires `durable=True`, `auto_delete=False`, `exclusive=False`, and `delivery_mode=2` on the connected generation |
 | SQS / RocketMQ queue pop | per-message token plus a finite broker visibility/invisibility lease; settlement remains tied to Scrapy `response_received` or `spider_error` | an unacked message becomes deliverable again when the lease expires, including while a slow download is still running | no automatic lease renewal; set the lease above maximum pop-to-response time. SQS nack is immediate; RocketMQ nack uses its 10-second floor |
 | Backend/plugin declaring `supports_concurrent_ack=False` | single ack slot only | `CONCURRENT_REQUESTS > 1` raises at startup unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS=True` | keep `CONCURRENT_REQUESTS=1` for such backends, or choose one with a real in-flight ack set |
-| Stateful queue strategies | in-process scheduling/fairness/rate/buffer state, with best-effort snapshot only where implemented | hard crash can lose held strategy state even if backend queue survives; a token-bearing replacement is rejected before entering volatile delay/time-wheel/round-robin/ring-buffer state | use a backend-durable push path (`passthrough`, `priority`, `work_stealing`, `throttle`, or zero effective delay) when replacing an unacked broker delivery |
+| Stateful queue strategies | in-process scheduling/fairness/rate/buffer state, with best-effort snapshot only where implemented | hard crash can lose held strategy state even if backend queue survives; a token-bearing replacement is rejected before entering volatile delay/time-wheel/round-robin/composite/ring-buffer state | use a backend-durable push path (`passthrough`, `priority`, `work_stealing`, `throttle`, or zero effective delay) when replacing an unacked broker delivery |
 | `batched` storage | backend-bound in-process item buffer before backend `store()` | hard crash before flush loses buffered items and a crash during a detached in-flight flush can lose that work; partial store exceptions retry the backend-bound unwritten tail in global FIFO order; a second pipeline owner is rejected | keep every caller-provided backend alive until drain; prefer `passthrough` when persistence must happen before item acknowledgement |
 
 Within a live TimeWheel drain, each slot entry remains owned until its backend
@@ -618,7 +660,7 @@ commit, then source ACK,” so a crash in between can publish a duplicate after
 source redelivery but cannot lose both copies. Keep deduplication enabled and
 make `dont_filter=True` replacement handlers idempotent. If the replacement
 would enter only process-local strategy state (`delay`/`time_wheel` with a
-positive effective delay, `round_robin`, or `ring_buffer`), the push fails
+positive effective delay, `composite`, `round_robin`, or `ring_buffer`), the push fails
 closed before mutating that state and leaves the source unacknowledged.
 
 Pulsar and RocketMQ do not expose queue depth through the bundled clients.

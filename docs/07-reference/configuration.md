@@ -76,7 +76,11 @@ Component and strategy settings parsed by the factories use the same strict nume
 | `SCRAPY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `SCRAPY_CIRCUIT_BREAKER_RESET_TIMEOUT` | `5` / `30.0` | Breaker trip count and half-open delay (reset capped at 3600s). |
 | `SCRAPY_BACKPRESSURE_PAUSE_AT` / `SCRAPY_BACKPRESSURE_RESUME_AT` | unset | Queue-depth hysteresis; unset disables throttling. |
 | `SCRAPY_QUEUE_DEPTH_SAMPLE_EVERY` | `100` | Pop operations between depth probes. |
-| `SCRAPY_QUEUE_DELAY_MAX_HELD` | `100000` | Soft cap on delayed `delay`-strategy in-process items (warn-once; `<= 0` disables the warning). |
+| `SCRAPY_QUEUE_COMPOSITE_GROUP` | `global` | For `composite`: pool requests (`global`), rotate sources (`round_robin`), or allocate turns by weight (`weighted_fair`). Missing source defaults to `default`. |
+| `SCRAPY_QUEUE_COMPOSITE_WEIGHTS` | `{}` | Map source strings to positive integer request weights. Nonempty only for `weighted_fair`. Unlisted sources have weight 1. |
+| `SCRAPY_QUEUE_COMPOSITE_ORDER` | `fifo` | For `composite`: `fifo`, `lifo`, `priority` or `aging_priority` within each group. See [example](../../README.md#composable-local-scheduling). |
+| `SCRAPY_QUEUE_COMPOSITE_AGING_SECONDS` | `1.0` when aging | Positive seconds per priority point since becoming ready. Set only for `aging_priority`. |
+| `SCRAPY_QUEUE_DELAY_MAX_HELD` | `100000` | Soft cap on delayed `delay` or `composite` in-process items (warn-once; `<= 0` disables the warning). |
 | `SCRAPY_MONITOR_BACKPRESSURE_THRESHOLD` / `SCRAPY_MONITOR_POP_RATE_WINDOW_S` | `1000` / `60.0` | Monitoring signal thresholds (pop-rate window capped at 86400s). |
 
 ### Component and strategy settings
@@ -93,8 +97,8 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_DEDUP_MEMORY_MAXSIZE` | `1000000` | Memory-filter LRU cap (`None` unbounded; otherwise `>= 1`). |
 | `SCRAPY_DEDUP_BLOOM_CAPACITY` / `SCRAPY_DEDUP_CUCKOO_CAPACITY` | `1000000` | Expected item capacity (`>= 1`); Bloom and Cuckoo allocations are capped at 128 MiB and oversized configurations fail before allocation. |
 | `SCRAPY_DEDUP_BLOOM_ERROR_RATE` / `SCRAPY_DEDUP_CUCKOO_ERROR_RATE` | `0.001` | Target false-positive rate (`0 < rate < 1`); Cuckoo also rejects rates below its 32-byte SHA-256 fingerprint capacity. |
-| `SCRAPY_QUEUE_DELAY_DEFAULT` | `0.0` | Default delay seconds for the `delay` and `time_wheel` strategies (`>= 0`). |
-| `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` | `0.0` | Minimum seconds between successful deliveries [per strategy instance](../05-runbooks/runbook.md#diagnose-throttled-pops) (`0..3600`). Zero disables throttling. Empty polls do not restart the interval. |
+| `SCRAPY_QUEUE_DELAY_DEFAULT` | `0.0` | Default delay seconds for the `delay` and `time_wheel` strategies (`>= 0`). `composite` uses the same default. |
+| `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` | `0.0` | For `throttle` and `composite`: minimum seconds between successful deliveries [per strategy instance](../05-runbooks/runbook.md#diagnose-throttled-pops) (`0..3600`). Zero disables throttling. Empty polls do not restart the interval. |
 | `SCRAPY_QUEUE_PRIORITY_LEVELS` | `3` | Physical buckets for `priority` (`1..256`). More levels distinguish more priorities but add one backend probe per level to an empty scan. [Drain before reducing the count](../05-runbooks/runbook.md#diagnose-priority-queue-latency). |
 | `SCRAPY_QUEUE_TIME_WHEEL_SIZE` / `SCRAPY_QUEUE_TIME_WHEEL_TICKS_PER_SECOND` | `60` / `1.0` | Slots (`1..100000`) and ticks per second (`> 0`). Increasing the rate shortens each tick. To keep the same rotation duration, increase the slot count proportionally. See [release timing](../05-runbooks/runbook.md#diagnose-delayed-requests). |
 | `SCRAPY_QUEUE_STEAL_TIMEOUT` | `0.05` | Maximum seconds to wait per peer (`>= 0`), capped by the [time left in the pop](../05-runbooks/runbook.md#diagnose-work-stealing). Set to `0` to check peers without waiting. |

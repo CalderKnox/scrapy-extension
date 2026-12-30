@@ -1198,6 +1198,7 @@ class BackendSpiderMixin(Spider):
             if strategy in {
                 "passthrough",
                 "delay",
+                "composite",
                 "round_robin",
                 "throttle",
                 "priority",

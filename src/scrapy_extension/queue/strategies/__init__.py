@@ -8,6 +8,8 @@ Exports the strategy interface and concrete strategies. The
 from __future__ import annotations
 
 __all__ = [
+    "CompositePolicy",
+    "CompositeQueueStrategy",
     "DelayQueueStrategy",
     "PassthroughQueueStrategy",
     "PriorityQueueStrategy",
@@ -23,6 +25,10 @@ __all__ = [
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
     QueueStrategyRestoreError,
+)
+from scrapy_extension.queue.strategies.composite import (
+    CompositePolicy,
+    CompositeQueueStrategy,
 )
 from scrapy_extension.queue.strategies.delay import DelayQueueStrategy
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy

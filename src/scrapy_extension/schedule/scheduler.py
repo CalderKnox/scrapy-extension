@@ -1099,6 +1099,7 @@ class BackendScheduler:
                 queue_strategy = build_queue_strategy(
                     queue_config.strategy_type,
                     manager,
+                    composite_policy=queue_config.composite_policy,
                     default_delay=queue_config.default_delay,
                     min_interval=queue_config.min_interval,
                     max_held=queue_config.delay_max_held,
@@ -1154,6 +1155,7 @@ class BackendScheduler:
                 and queue_config.strategy_type
                 in {
                     QueueStrategyType.DELAY,
+                    QueueStrategyType.COMPOSITE,
                     QueueStrategyType.ROUND_ROBIN,
                     QueueStrategyType.TIME_WHEEL,
                     QueueStrategyType.RING_BUFFER,

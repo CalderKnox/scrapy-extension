@@ -383,3 +383,43 @@ class TestSnapshotOwnerThreading:
         queue = _open_scheduler(BackendScheduler.from_settings(settings))
 
         assert queue._snapshot_owner == "worker-fallback"
+
+
+def test_composite_settings_and_routing(mocker) -> None:
+    from scrapy import Request
+    from scrapy.settings import Settings
+
+    from scrapy_extension.queue.strategies.composite import CompositeQueueStrategy
+
+    mocker.patch(
+        "scrapy_extension.schedule.scheduler.ConnectionManager.acquire_lease",
+        return_value=_lease(mocker, mocker.MagicMock()),
+    )
+    settings = Settings(
+        {
+            "SCRAPY_BACKEND_TYPE": "redis",
+            "SCRAPY_QUEUE_KEY": "scheduler:queue",
+            "SCRAPY_QUEUE_STRATEGY": "composite",
+            "SCRAPY_QUEUE_COMPOSITE_GROUP": "weighted_fair",
+            "SCRAPY_QUEUE_COMPOSITE_WEIGHTS": {"a": 3},
+            "SCRAPY_QUEUE_COMPOSITE_ORDER": "aging_priority",
+            "SCRAPY_QUEUE_COMPOSITE_AGING_SECONDS": "30",
+        }
+    )
+    scheduler = BackendScheduler.from_settings(settings)
+    _open_scheduler(scheduler)
+    strategy = scheduler._queue_strategy
+    assert isinstance(strategy, CompositeQueueStrategy)
+    assert strategy.policy.weights == {"a": 3}
+    assert strategy.policy.aging_seconds == 30
+    for i, source in enumerate(["a", "a", "b"]):
+        assert scheduler.enqueue_request(
+            Request(
+                f"https://example.com/{i}",
+                priority=i,
+                dont_filter=True,
+                meta={"source": source},
+            )
+        )
+    assert [scheduler.next_request().priority for _ in range(3)] == [1, 2, 0]
+    scheduler.close("finished")

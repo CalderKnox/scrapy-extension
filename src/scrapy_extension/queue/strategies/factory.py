@@ -21,6 +21,10 @@ from scrapy_extension.queue.strategies.base import (
     _safe_class_name,
     _safe_type_name,
 )
+from scrapy_extension.queue.strategies.composite import (
+    CompositePolicy,
+    CompositeQueueStrategy,
+)
 from scrapy_extension.queue.strategies.delay import DelayQueueStrategy
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy
 from scrapy_extension.queue.strategies.priority import (
@@ -70,6 +74,7 @@ class QueueStrategyType(str, Enum):
     """
 
     PASSTHROUGH = "passthrough"
+    COMPOSITE = "composite"
     DELAY = "delay"
     ROUND_ROBIN = "round_robin"
     THROTTLE = "throttle"
@@ -111,6 +116,7 @@ def build_queue_strategy(
     strategy_type: QueueStrategyType,
     connection_manager: ConnectionManager,
     *,
+    composite_policy: CompositePolicy | None = None,
     default_delay: float = 0.0,
     min_interval: float = 0.0,
     max_held: int | None = None,
@@ -129,6 +135,7 @@ def build_queue_strategy(
     Args:
         strategy_type: Which queue strategy to instantiate.
         connection_manager: Connection manager for backend access.
+        composite_policy: Local grouping and ordering policies.
         default_delay: Default delay seconds for the ``delay`` and ``time_wheel``
             strategies.
         min_interval: Min seconds between pops for the ``throttle`` strategy.
@@ -156,6 +163,14 @@ def build_queue_strategy(
     """
     if strategy_type is QueueStrategyType.PASSTHROUGH:
         return PassthroughQueueStrategy(connection_manager)
+    if strategy_type is QueueStrategyType.COMPOSITE:
+        return CompositeQueueStrategy(
+            connection_manager,
+            policy=composite_policy,
+            default_delay=default_delay,
+            min_interval=min_interval,
+            max_held=max_held,
+        )
     if strategy_type is QueueStrategyType.DELAY:
         if max_held is None:
             return DelayQueueStrategy(connection_manager, default_delay=default_delay)

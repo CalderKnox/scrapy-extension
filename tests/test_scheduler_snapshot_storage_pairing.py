@@ -46,7 +46,7 @@ def _settings(**overrides: object) -> Settings:
 
 @pytest.mark.parametrize(
     "strategy",
-    ["delay", "round_robin", "time_wheel", "ring_buffer"],
+    ["composite", "delay", "round_robin", "time_wheel", "ring_buffer"],
 )
 def test_queue_only_stateful_strategy_acquires_storage_snapshot_manager(
     mocker,

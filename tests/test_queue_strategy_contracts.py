@@ -10,6 +10,7 @@ import pytest
 from scrapy_extension.exceptions import QueueError
 from scrapy_extension.queue.queue import BackendQueue
 from scrapy_extension.queue.strategies.base import QueueStrategy
+from scrapy_extension.queue.strategies.composite import CompositeQueueStrategy
 from scrapy_extension.queue.strategies.delay import DelayQueueStrategy
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy
 from scrapy_extension.queue.strategies.priority import PriorityQueueStrategy
@@ -23,6 +24,7 @@ StrategyFactory = Callable[[MagicMock], QueueStrategy]
 
 _STRATEGIES: tuple[tuple[str, StrategyFactory], ...] = (
     ("passthrough", PassthroughQueueStrategy),
+    ("composite", CompositeQueueStrategy),
     ("delay", DelayQueueStrategy),
     ("round_robin", RoundRobinQueueStrategy),
     ("throttle", ThrottleQueueStrategy),
@@ -93,10 +95,11 @@ def test_backend_queue_normalizes_invalid_timeout_to_queue_error() -> None:
     [
         lambda manager: DelayQueueStrategy(manager, default_delay=10.0),
         lambda manager: TimeWheelQueueStrategy(manager, default_delay=10.0),
+        CompositeQueueStrategy,
         RoundRobinQueueStrategy,
         RingBufferQueueStrategy,
     ],
-    ids=("delay", "time_wheel", "round_robin", "ring_buffer"),
+    ids=("delay", "time_wheel", "composite", "round_robin", "ring_buffer"),
 )
 def test_in_process_strategy_rejects_cross_queue_delivery(
     factory: StrategyFactory,

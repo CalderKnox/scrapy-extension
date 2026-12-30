@@ -31,6 +31,10 @@ from scrapy_extension.queue.strategies._names import (
     CURRENT_FANOUT_NAME_GENERATION,
     LEGACY_FANOUT_NAME_GENERATION,
 )
+from scrapy_extension.queue.strategies.composite import (
+    CompositePolicy,
+    CompositePolicyError,
+)
 from scrapy_extension.utils._config import (
     _clean_error_boundary,
     get_bool_setting,
@@ -60,6 +64,30 @@ _MAX_SNAPSHOT_BYTES = MAX_SNAPSHOT_CHUNK_BYTES * MAX_SNAPSHOT_CHUNKS
 _RING_BUFFER_FULL_POLICIES = ("reject", "drop_oldest", "block")
 
 
+def _composite_policy(settings: Settings) -> CompositePolicy:
+    from scrapy.settings import BaseSettings
+
+    prefix = "SCRAPY_QUEUE_COMPOSITE_"
+    group = settings.get(prefix + "GROUP", "global")
+    order = settings.get(prefix + "ORDER", "fifo")
+    weights = settings.get(prefix + "WEIGHTS", {})
+    if type(weights) is BaseSettings:
+        weights = dict(weights)
+    aging = settings.get(prefix + "AGING_SECONDS")
+    if aging is not None:
+        aging = parse_float_setting(
+            aging, prefix + "AGING_SECONDS", minimum=0.0, minimum_exclusive=True
+        )
+    try:
+        return CompositePolicy(group, order, weights, aging)
+    except CompositePolicyError as exc:
+        raise ConfigurationError(
+            str(exc),
+            setting_name=exc.setting,
+            setting_value=settings.get(exc.setting),
+        ) from None
+
+
 @dataclass(frozen=True, slots=True)
 class _QueueComponentConfig:
     """Validated immutable values passed to the queue and strategy seams."""
@@ -71,6 +99,7 @@ class _QueueComponentConfig:
     project_name: str | None = None
     allow_cross_spider: bool = False
     strategy_type: Any | None = None
+    composite_policy: CompositePolicy | None = None
     default_delay: float | None = None
     min_interval: float | None = None
     delay_max_held: int | None = None
@@ -381,6 +410,9 @@ class _QueueComponentConfig:
         return replace(
             self,
             strategy_type=strategy_type,
+            composite_policy=_composite_policy(settings)
+            if strategy_type is QueueStrategyType.COMPOSITE
+            else None,
             default_delay=default_delay,
             min_interval=min_interval,
             delay_max_held=delay_max_held,

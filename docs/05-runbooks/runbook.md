@@ -405,6 +405,7 @@ required.
 |---|---|---|
 | `passthrough` (default) | Backend queue semantics unchanged; distributed-exact. | — |
 | `delay` | Per-request polite delay (e.g. rate-limit per domain). In-process; lost on crash. | `SCRAPY_QUEUE_DELAY_DEFAULT` |
+| `composite` | Combine local delays, rate limits, source fairness and per-source order. | `SCRAPY_QUEUE_COMPOSITE_GROUP`, `SCRAPY_QUEUE_COMPOSITE_ORDER`, `SCRAPY_QUEUE_COMPOSITE_WEIGHTS`, `SCRAPY_QUEUE_COMPOSITE_AGING_SECONDS` |
 | `round_robin` | Fair dispatch across `request.meta['source']`; no starvation. In-process. | — |
 | `throttle` | Space successful deliveries on one strategy instance. [Check the scope](#diagnose-throttled-pops) before adding workers. | `SCRAPY_QUEUE_THROTTLE_MIN_INTERVAL` |
 | `priority` | Strategy-layer priority buckets for backends without native priority. Not supported with Kafka or RocketMQ. | `SCRAPY_QUEUE_PRIORITY_LEVELS` |
@@ -418,8 +419,20 @@ SCRAPY_QUEUE_STRATEGY = "delay"
 SCRAPY_QUEUE_DELAY_DEFAULT = 2.0  # seconds
 ```
 
+For [composite scheduling](../../README.md#composable-local-scheduling), check
+`meta["source"]` first if shares look uneven. Missing sources share `default`.
+Compare counts while all sources have ready work. When depth is positive but
+pops return empty, check release delays and the shared interval. The held-depth
+limit warns once; use backpressure to control total memory.
+
+Keep the snapshot owner, group, weights, ordering, aging interval, default delay
+and throttle interval stable across restarts. Clean-close snapshots preserve
+remaining waits, accrued ready age and the next source turn. Downtime pauses
+these clocks. Drain before changing policies: incompatible snapshots cannot
+be restored. A hard crash can lose every pending request on this worker.
+
 **Check where requests live before switching strategies.** `delay`,
-`round_robin`, `throttle`, `time_wheel`, and `ring_buffer`
+`composite`, `round_robin`, `throttle`, `time_wheel`, and `ring_buffer`
 keep scheduling or buffering state in-process. `priority` stores its bucket state
 backend-side; `work_stealing` stores payloads backend-side but keeps a local
 fairness cursor. Treat the in-process strategies as performance/fairness tools
@@ -451,7 +464,7 @@ routing metadata available for replay.
 `priority` and `work_stealing` create multiple physical queues. Their factories
 raise `ConfigurationError` with Kafka and RocketMQ because those backends use a
 single consumer that cannot isolate a pop to the requested strategy topic.
-`round_robin` and `ring_buffer` are fully local: pairing them with an MQ backend
+`composite`, `round_robin` and `ring_buffer` are fully local: pairing them with an MQ backend
 intentionally bypasses broker durability. Other bundled backend-delegating
 strategies preserve per-message ack tokens.
 
@@ -566,7 +579,7 @@ failure before retrying close:
 
 #### Configure each worker
 
-`delay`, `round_robin`, `time_wheel`, and `ring_buffer` snapshot local state on
+`delay`, `composite`, `round_robin`, `time_wheel`, and `ring_buffer` snapshot local state on
 a clean close. The checkpoint is a teardown transaction gate: failure is
 surfaced and a later close retries while strategy state and managers remain live.
 A Redis, MongoDB, or Elasticsearch queue
