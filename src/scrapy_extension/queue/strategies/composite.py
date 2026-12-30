@@ -132,7 +132,11 @@ class CompositeQueueStrategy(QueueStrategy):
         max_held: int | None = None,
     ) -> None:
         super().__init__(connection_manager)
-        self._policy = policy or CompositePolicy()
+        if policy is None:
+            policy = CompositePolicy()
+        elif type(policy) is not CompositePolicy:
+            raise ValueError("policy must be a CompositePolicy")
+        self._policy = policy
         self._default = normalize_finite_number(default_delay, "default_delay")
         interval = normalize_finite_number(min_interval, "min_interval")
         if self._default < 0 or not 0 <= interval <= THROTTLE_MAX_MIN_INTERVAL_S:

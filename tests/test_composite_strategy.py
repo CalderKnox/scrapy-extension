@@ -210,3 +210,26 @@ def test_warning_failure_preserves_accepted_items(monkeypatch):
     warning.assert_called_once()
     monkeypatch.setattr(composite, "monotonic_ns", lambda: 10**9)
     assert [queue.pop("q") for _ in range(4)] == [b"a", b"b", b"c", None]
+
+
+def test_policy_validation_does_not_call_input_protocols():
+    class Hostile:
+        def __bool__(self):
+            raise AssertionError
+
+        def __getattribute__(self, name):
+            raise AssertionError
+
+        def __repr__(self):
+            raise AssertionError
+
+    class Derived(CompositePolicy):
+        pass
+
+    for invalid in (False, 0, {}, "SECRET", Hostile(), Derived()):
+        with pytest.raises(ValueError, match="^policy must be a CompositePolicy$"):
+            CompositeQueueStrategy(MagicMock(), policy=invalid)
+
+    policy = CompositePolicy("round_robin")
+    assert CompositeQueueStrategy(MagicMock(), policy=policy).policy is policy
+    assert CompositeQueueStrategy(MagicMock(), policy=None).policy == CompositePolicy()
