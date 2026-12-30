@@ -325,6 +325,26 @@ def test_mongodb_length_operations_return_plain_bounded_counts(
         assert collection.count_documents.call_args.kwargs["limit"] == 100_000
 
 
+@pytest.mark.parametrize("base", [int, Int64])
+def test_mongodb_length_rejects_count_subclasses_without_dispatch(
+    mocker: Any, base: type[int]
+) -> None:
+    calls: list[str] = []
+
+    def trap(*args: object) -> int:
+        calls.append("numeric protocol")
+        raise AssertionError("unexpected count coercion or comparison")
+
+    subclass = type("Count", (base,), {"__int__": trap, "__ge__": trap, "__le__": trap})
+    backend, _client, queue, sets, _storage = _mongo_backend(mocker)
+    queue.count_documents.return_value = sets.count_documents.return_value = subclass(1)
+    with pytest.raises(QueueError):
+        backend.queue_len("jobs")
+    with pytest.raises(BackendConnectionError):
+        backend.set_len("seen")
+    assert calls == []
+
+
 def test_mongodb_length_operations_do_not_dispatch_hostile_replies(
     mocker: Any,
 ) -> None:
