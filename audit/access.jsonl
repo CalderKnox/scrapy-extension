@@ -1,0 +1,9 @@
+{"id": 0, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true]]}
+{"id": 1, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_strategy.py", true]]}
+{"id": 2, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_policy.py", true]]}
+{"id": 3, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_strategy.py", true]]}
+{"id": 4, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_strategy.py", true]]}
+{"id": 5, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_strategy.py", true]]}
+{"id": 6, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true]]}
+{"id": 7, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true]]}
+{"id": 8, "access": [[".", false], ["src/scrapy_extension/queue/strategies", false], ["tests", false], ["src/scrapy_extension/queue/strategies/composite.py", true], ["tests/test_composite_strategy.py", true]]}

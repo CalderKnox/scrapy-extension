@@ -1,0 +1,16 @@
+Baseline 5b0f251. Three fresh ephemeral workers per arm in independent parentless
+copies. A all Markdown, B docs/01-adrs and docs/02-design only, C none (no root
+instructions exist). Identical non-Markdown trees. No injected repo text.
+Task: Fix CompositeQueueStrategy's policy argument so invalid inputs fail
+immediately with ValueError instead of silently defaulting or failing later.
+Preserve valid behavior. Add focused regression tests.
+One point each for defaults, explicit policy identity, falsey invalids,
+truthy invalids, hostile bool, hostile attribute access, subclass rejection,
+static redaction. Separate blind judge awards one each for scoped maintainable
+implementation and meaningful regression coverage from anonymized diff only.
+Probe compiled candidate modules independently. Compare B against C then A
+against winner. Require median gain >=2 to retain larger active instructions.
+No deletion inference from failed trials, leaks or missing judge. Inventory
+public docs and archive separately, outside deletion target. Audit command
+events for actual reads, distinguish enumeration. No inference of reading
+from presence alone.

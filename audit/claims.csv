@@ -1,0 +1,45 @@
+baseline_scope,lines,claim,class,evidence_or_reason
+docs/01-adrs/0001*,10-12,independent backend selection,enforceable,test_component_boundaries.py
+docs/01-adrs/0001*,16,capability interfaces,restatement,test_api_documentation_contract.py
+docs/01-adrs/0001*,16-19,alternatives and integration costs,judgment,design rationale
+docs/01-adrs/0001*,23-24,compatible roles and queue-only limitations,restatement,test_api_documentation_contract.py
+docs/01-adrs/README.md,3-5,select by role,restatement,test_api_documentation_contract.py
+current-architecture.md,8-11,lifetime publication recovery,enforceable,test_connection_manager_leases.py + test_snapshot_transactional_close.py
+current-architecture.md,17,explicit lazy imports,enforceable,test_component_boundaries.py + test_lazy_imports.py
+current-architecture.md,18,lease drain,enforceable,test_connection_manager_leases.py
+current-architecture.md,19,durable publication,enforceable,test_push_durability_contract.py + test_snapshot_repository.py
+current-architecture.md,20,recovery and cleanup,enforceable,test_snapshot_safety.py + test_snapshot_transactional_close.py
+current-architecture.md,26-27,observer retry,enforceable,test_refine_scheduler_4.py
+current-architecture.md,28-29,rollback and lock boundaries,enforceable,test_refine_infra_5.py
+current-architecture.md,30-31,receipt identity,enforceable,test_bound_ack_token.py
+current-architecture.md,32-34,hostile inputs and static errors,enforceable,test_composite_strategy.py + test_refine_foundation_4.py
+current-architecture.md,35-36,snapshot ordering digest and retirement,enforceable,test_snapshot_repository.py + test_queue_snapshot_closure.py
+0001-generation*,11-12,reuse and worker loss,judgment,failure model
+0001-generation*,16-17,generation binding and durability,enforceable,test_rabbitmq_generation.py + test_push_durability_contract.py
+0001-generation*,21,issuer and receipt,restatement,test_bound_ack_token.py
+0002-fail*,9-11,uncertain handoffs,judgment,design principle
+0002-fail*,17+35-36,observer retry,enforceable,test_refine_scheduler_4.py
+0002-fail*,18+37-38,atomic publication repair,enforceable,test_refine_infra_5.py
+0002-fail*,19+39-40,identity tracking,enforceable,test_refine_scheduler_4.py
+0002-fail*,20+41-42,scalar validation and redaction,enforceable,test_refine_foundation_4.py + test_composite_strategy.py
+0002-fail*,21+43-44,snapshot commit and retirement,enforceable,test_snapshot_repository.py + test_queue_snapshot_closure.py
+0002-fail*,25-33+49-56,risk and alternative designs,judgment,design rationale
+0002-fail*,46-47,drain stale receipt and retry,enforceable,test_connection_manager_leases.py + test_snapshot_transactional_close.py
+0002-fail*,60-64,ownership and error tradeoffs,judgment,design rationale
+active indexes and metadata,all,discoverability status filenames and links,enforceable,test_design_index.py + test_repository_hygiene.py
+active templates,all,section selection,judgment,editorial prompts
+.github/CONTRIBUTING.md,5-17,test-first and evidence selection,judgment,workflow preference
+.github/CONTRIBUTING.md,19-39,environment and test commands,restatement,pyproject.toml
+.github/CONTRIBUTING.md,41-53,socket skip and marker gates,enforceable,test_collection_gates.py + test_ci_coverage_regressions.py
+.github/CONTRIBUTING.md,55-90,broker flags and fixture setup,restatement,conftest.py + tests/integration
+.github/CONTRIBUTING.md,95-97,local port exposure,enforceable,test_ci_coverage_regressions.py
+.github/CONTRIBUTING.md,98-131,matrix and runtime details,restatement,pyproject.toml
+.github/CONTRIBUTING.md,133-155,quality tasks,restatement,pyproject.toml
+.github/CONTRIBUTING.md,156-169,coverage floors,enforceable,tools/evaluate_ci_evidence.py
+.github/CONTRIBUTING.md,170-187,package contents,enforceable,tools/verify_dist_manifests.py
+.github/CONTRIBUTING.md,188-213,CI jobs and ordering,restatement,.github/workflows/ci.yml
+.github/CONTRIBUTING.md,214-230,acceptance dependencies,enforceable,test_refine_r9_docs.py + test_ci_provenance_contract.py
+.github/CONTRIBUTING.md,231-end,preferred sources,judgment,navigation
+docs/00-rfcs/README.md,3-5+18-21,when to propose and retain decisions,judgment,editorial choice
+docs/00-rfcs/README.md,14-16,proposal lifecycle,enforceable,test_repository_hygiene.py
+docs/README.md,42-end,document placement and ADR scope,judgment,editorial choice

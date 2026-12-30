@@ -1,0 +1,36 @@
+Baseline 5b0f251, plan SHA256 091b3ee4dda4c4fefcec05831892cfb7dd00540e7c12b2a4efd61bfbf8977af4
+492 Markdown files, 2,432,380 bytes. No repository agent root, skills or Cursor rules.
+Inventory covers all files. Claims groups active architecture and process rules by
+baseline line range. Evidence identifies related checks, not exhaustive proofs.
+The 440 historical files and public manuals were inventoried only.
+
+Arm    Available MD    Observed MD reads    Scores    Median
+A          492                 0            8 8 8       8
+B           16                 0            8 8 8       8
+C            0                 0            8 8 8       8
+
+C wins both comparisons by the registered tie rule. No measurable benefit or
+harm from availability on this constructor task. No direct evidence about
+reading cost, forced exposure, larger changes or human utility. Active ADRs,
+design notes and templates removed. Historical links point at the baseline.
+Public setup commands and operational reference remain outside the prune rule.
+
+A standalone CLI batch timed out during startup and resumed after replacement.
+Excluded the whole batch. All scores come from nine fresh non-forked workers
+in randomized independent parentless repositories with matching non-Markdown
+Git trees. Workers listed directories and requested files via a logging helper.
+In access.jsonl true means file read, false means listing. All listed the root
+and opened composite.py. Five opened the existing strategy test. One reread
+its new test file. No worker reported injected repo guidance or deviations.
+The logs cover helper requests, not OS-level accesses or hidden prompt content.
+Whole-file reads and no worker test execution limit generalization.
+
+A separate gpt-6.2-sol judge received anonymous diffs only. Transport masked
+decorators in the first pass. A fresh blind pass with explicit decorator tokens
+awarded all nine both points for local constructor checks and regression tests.
+Independent compiled imports passed six probes each. All missed hostile
+attribute access and subclass rejection. Exact-type rejection is a design
+choice in the rubric and narrows compatibility. Removing that point leaves
+the ranking unchanged. The final implementation passes all eight probes.
+Run .venv/bin/python audit/replay.py from the checkout to replay the candidate
+tests and automatic scores. The judge marks are recorded, not regenerated.
