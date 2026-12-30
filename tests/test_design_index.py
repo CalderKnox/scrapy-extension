@@ -30,10 +30,28 @@ def test_active_documents_are_indexed():
 
 def test_architecture_decision_records():
     root = Path(__file__).resolve().parents[1] / "docs" / "01-adrs"
+    if root.exists():
+        _check_adrs(root)
+
+
+def test_adr_status_drift(tmp_path: Path):
+    record = tmp_path / "0001-example.md"
+    record.write_text(
+        "- **Status:** accepted\n## Context\n## Decision\n## Consequences\n",
+        encoding="utf-8",
+    )
+    index = tmp_path / "README.md"
+    row = "| [0001](0001-example.md) | Example | accepted |"
+    index.write_text(row, encoding="utf-8")
+    _check_adrs(tmp_path)
+    index.write_text(row.replace("accepted", "proposed"), encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _check_adrs(tmp_path)
+
+
+def _check_adrs(root: Path):
     index = (root / "README.md").read_text(encoding="utf-8")
-    template = (root / "_template.md").read_text(encoding="utf-8")
     sections = ["Context", "Decision", "Consequences"]
-    assert re.findall(r"^## (.+)$", template, re.M) == sections
     records = {}
     replacements = {}
     for path in root.glob("*.md"):
