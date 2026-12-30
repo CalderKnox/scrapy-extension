@@ -10,38 +10,7 @@
 dependencies before loading its client. The registry can describe available
 backends without loading their SDKs.
 
-## At a glance
-
-- **Guarantee:** core imports, settings and mode enums need **no** optional
-  backend SDK. Install the matching extra before importing a backend class.
-  RocketMQ checks for its SDK later, at `connect()`.
-  See [import mechanics](#import-mechanics) for errors and install commands.
-
-### How do backends load and connect?
-
-- **Registry limits:** descriptors store dotted class/settings paths as strings
-  and importing the registry loads no backend module; entry-point names must
-  match `^[a-z][a-z0-9_]*\Z`; invalid or conflicting third-party registrations
-  are skipped or rejected without blocking bundled backends.
-- **Connection management:** `ConnectionManager(backend_type, settings=None)` is
-  a shared pool keyed by `backend_type:settings_digest`; a capability mismatch
-  fails fast with `NotImplementedError`. `resolve_backend_config()` chooses the
-  backend from Scrapy per-component, Scrapy global, environment per-component,
-  environment global, then `redis`.
-
-### Which errors and exports are stable?
-
-- **Error family:** every backend-path exception derives from `BackendError`
-  (`FilterFull` derives from `RuntimeError` and is not a `BackendError`).
-  `*OutcomeIndeterminateError` subclasses mark mutations that may have
-  committed; `ConfigurationError` carries redacted `.setting_name` and
-  `.setting_value`; sensitive context attributes are redacted before the
-  exception is built.
-- **Compatibility limit:** the eager and lazy tables below are the supported
-  import surface; private (`_`-prefixed) modules, registry internals, and
-  concrete SDK clients are not compatibility promises.
-
-What `import scrapy_extension` guarantees. Public surface is determined by the
+Public surface is determined by the
 owning namespace — names in a package's or subpackage's `__all__`, plus fully
 qualified symbols explicitly listed in
 [STABILITY.md](../../.github/STABILITY.md), which also assigns each name a

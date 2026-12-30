@@ -10,47 +10,6 @@
 failed operation.** Callers use that distinction to decide whether to
 continue or retry.
 
-## At a glance
-
-- **Contract:** four **Stable** abstract base classes in
-  `scrapy_extension.backends.base`, re-exported from the package root —
-  `Backend` lifecycle, `QueueBackend`, `SetBackend`, and `StorageBackend`.
-  Genuine misses return the documented `None`/`False` sentinel; SDK or transport
-  failures raise typed backend errors.
-
-### What can callers send?
-
-- **Payloads:** pass serialized built-in `bytes` for portable queue, set and
-  storage calls. To send a custom representation, produce it before the call.
-  See [direct backend payloads](../06-guides/user-guides/migration-guide.md#direct-backend-payloads)
-  for conversion examples and MongoDB's BSON subtype rules.
-- **Key limits:** logical queue, set, storage, and clear-prefix names must be
-  exact built-in strings within each backend's grammar, anchored at the
-  absolute end of the string (a trailing newline is rejected). Elasticsearch
-  caps logical names at 256 UTF-8 bytes; Memcached caps direct storage keys at
-  the server-side 250-byte ceiling before I/O. The shared scalar grammar and
-  other limits live in the [configuration reference](../07-reference/configuration.md#at-a-glance).
-
-### How do callers recognize success or failure?
-
-- **Acks:** the [backend matrix](../07-reference/backend-matrix.md) maps
-  atomic-pop versus deferred-ack backends and their tokens. The scheduler
-  rejects an unsafe `requires_ack`/`supports_concurrent_ack` combination under
-  `CONCURRENT_REQUESTS > 1` unless `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` opts
-  out.
-- **Error family:** lifecycle and transport failures raise
-  `BackendConnectionError`, `QueueError`, `StorageError`, and the
-  `*OutcomeIndeterminateError` subclasses; configuring a backend for an
-  unsupported capability fails at config time with `ConfigurationError`.
-
-### Which storage operations need extra checks?
-
-- **Storage clearing:** check [the scope of `clear_storage`](#storage-clearing)
-  before use. Memcached can only flush the entire server, not a prefix.
-- **Maintenance listing:** `list_storage_keys()` is an optional capability
-  whose default raises `NotImplementedError`; only a third-party storage
-  backend with bounded listing can support snapshot GC.
-
 Every backend — bundled or third-party — implements `Backend` plus whichever
 capability interfaces it supports. The interfaces live in
 `scrapy_extension.backends.base` and are re-exported from the package root.
@@ -354,24 +313,8 @@ before retrying.
 
 ## Capability matrix
 
-Which interfaces each bundled backend implements, from the backend registry
-(the single source of truth):
-
-| Backend | Queue | Set | Storage |
-| ------- | ----- | --- | ------- |
-| `redis` | Yes | Yes | Yes |
-| `mongodb` | Yes | Yes | Yes |
-| `elasticsearch` | Yes | Yes | Yes |
-| `kafka` | Yes | — | — |
-| `rabbitmq` | Yes | — | — |
-| `rocketmq` | Yes | — | — |
-| `pulsar` | Yes | — | — |
-| `sqs` | Yes | — | — |
-| `memcached` | — | — | Yes |
-| `dynamodb` | — | — | Yes |
-
-`—` means the backend does not implement the interface; configuring it for
-that component fails at config time with `ConfigurationError`.
+See the [backend matrix](../07-reference/backend-matrix.md) for bundled roles.
+Configuration rejects unsupported roles with `ConfigurationError`.
 
 The `QUEUE_CAPABLE_BACKENDS` / `SET_CAPABLE_BACKENDS` /
 `STORAGE_CAPABLE_BACKENDS` constants in `scrapy_extension.backends.connectors`

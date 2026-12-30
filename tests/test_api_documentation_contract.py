@@ -17,6 +17,7 @@ from tools.evaluate_ci_evidence import EvidenceError, coverage_results
 from scrapy_extension.backends.base import JSONSerializer
 from scrapy_extension.backends.connectors import ConnectionManager
 from scrapy_extension.backends.elasticsearch import ElasticSearchBackend
+from scrapy_extension.backends.registry import _BUNDLED_DESCRIPTORS
 from scrapy_extension.dupefilter.dupefilter import BackendDupeFilter
 from scrapy_extension.exceptions import ConfigurationError
 from scrapy_extension.monitor.base import Monitor
@@ -37,9 +38,6 @@ _RUNBOOK = (_REPOSITORY_ROOT / "docs" / "05-runbooks" / "runbook.md").read_text(
 _STABILITY = (_REPOSITORY_ROOT / ".github" / "STABILITY.md").read_text(encoding="utf-8")
 _SECURITY = (_REPOSITORY_ROOT / ".github" / "SECURITY.md").read_text(encoding="utf-8")
 _CHANGELOG = (_REPOSITORY_ROOT / ".github" / "CHANGELOG.md").read_text(encoding="utf-8")
-_PACKAGE_SURFACE = (
-    _REPOSITORY_ROOT / "docs" / "03-api" / "package-surface.md"
-).read_text(encoding="utf-8")
 
 
 def test_component_factory_documentation_matches_runtime_api() -> None:
@@ -184,11 +182,23 @@ def test_configuration_error_families_match_runtime_boundaries() -> None:
     assert manager_error.value.setting_value is None
 
 
-def test_package_surface_documents_unsupported_capability_exception() -> None:
-    """Component accessors expose NotImplementedError for missing capabilities."""
-    assert "capability mismatch" in _PACKAGE_SURFACE
-    assert "fails fast with `NotImplementedError`" in _PACKAGE_SURFACE
-    assert "fails fast with `ConfigurationError`" not in _PACKAGE_SURFACE
+@pytest.mark.parametrize(
+    ("backend", "accessor"),
+    [
+        ("memcached", "get_queue_backend"),
+        ("kafka", "get_set_backend"),
+        ("kafka", "get_storage_backend"),
+    ],
+)
+def test_missing_interface_raises_not_implemented(
+    monkeypatch: pytest.MonkeyPatch, backend: str, accessor: str
+) -> None:
+    manager = ConnectionManager(backend)
+    monkeypatch.setattr(
+        manager, "_get_backend_breaker_snapshot", lambda: (object(), None)
+    )
+    with pytest.raises(NotImplementedError):
+        getattr(manager, accessor)()
 
 
 class _FakeElasticSearchIndices:
@@ -425,3 +435,33 @@ def test_monitor_docstring_hook_inventory_matches_public_hook_methods() -> None:
         f"methods: missing_from_docs={sorted(defined - documented)} "
         f"stale_in_docs={sorted(documented - defined)}"
     )
+
+
+def test_backend_matrix_matches_bundled_interfaces_and_extras() -> None:
+    matrix = _REPOSITORY_ROOT / "docs/07-reference/backend-matrix.md"
+    project = tomllib.loads(
+        (_REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    extras = project["project"]["optional-dependencies"]
+    table = next(
+        block
+        for block in matrix.read_text(encoding="utf-8").split("\n\n")
+        if block.startswith("| Backend key |")
+    )
+    roles = ("queue", "set", "storage")
+    seen: set[str] = set()
+    for row in table.splitlines()[2:]:
+        cells = [cell.strip().strip("`") for cell in row.strip("|").split("|")]
+        name, adapter, extra, queue, dedup, storage, _, _ = cells
+        assert name not in seen, name
+        seen.add(name)
+        descriptor = _BUNDLED_DESCRIPTORS[name]
+        assert adapter == descriptor.backend_cls_path.rsplit(".", 1)[-1]
+        assert extra == name
+        assert extra in extras
+        for role, flag in zip(roles, (queue, dedup, storage), strict=True):
+            assert flag == ("✓" if role in descriptor.capabilities else "—"), (
+                name,
+                role,
+            )
+    assert seen == set(_BUNDLED_DESCRIPTORS)

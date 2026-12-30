@@ -9,22 +9,10 @@
 An atomic pop removes the request immediately. A broker with deferred
 acknowledgement gives the worker a token to settle the delivery later.
 
-## At a glance
+## Which deployments are supported?
 
-- **Coverage:** ten bundled backends across three capability families — Redis,
-  MongoDB, and ElasticSearch implement queue, set, and storage; Kafka,
-  RabbitMQ, RocketMQ, Pulsar, and SQS are queue-only; Memcached and DynamoDB
-  are storage-only.
-- **Delivery:** Redis, MongoDB, and ElasticSearch use atomic pop; the five
-  message queues use deferred acknowledgement with per-message tokens and all
-  declared concurrent-ack support.
-
-### Which deployments are supported?
-
-- **Modes:** each backend supports the deployment modes in the table below
-  (`standalone`, `cluster`, `sentinel`, `cloud`, and backend-specific modes).
-  Mode-scoped topology inputs (for example Kafka `cluster_brokers` or MongoDB
-  `replica_set_members`) are rejected outside their owning mode.
+- **Modes:** topology inputs such as `cluster_brokers` and `replica_set_members`
+  apply only to the corresponding deployment mode.
 - **Limits and errors:** queue-only backends cannot be selected for set or
   storage components; a mismatched capability fails at config time with
   `ConfigurationError`; `clear_queue()` bounds and deferred-ack limitations are
@@ -47,10 +35,8 @@ Install only what the deployment uses. From a source checkout use
 `pip install -e '.[redis]'`; from a GitHub Release install the downloaded wheel
 with the desired extra, where supported (for example,
 `pip install './scrapy_extension-<version>-py3-none-any.whl[redis]'`). This
-project does not publish to PyPI; `all` installs every optional adapter. Core
-imports do not load optional dependencies. Queue-only backends cannot be
-selected for set or storage components; bind them with
-`SCRAPY_QUEUE_BACKEND_TYPE`.
+project does not publish to PyPI; `all` installs every optional adapter. Bind a
+queue-only backend with `SCRAPY_QUEUE_BACKEND_TYPE`.
 
 All bundled queue backends declare concurrent-ack support. A third-party deferred-ack backend must explicitly declare this capability when `CONCURRENT_REQUESTS > 1`.
 
