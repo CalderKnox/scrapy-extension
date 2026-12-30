@@ -4,7 +4,7 @@
 - **Audience:** contributors authoring backend plugins
 - **Owner:** scrapy-extension maintainers
 - **Last reviewed:** 2026-12-25
-- **Related:** [backend interfaces](../../03-api/backend-interfaces.md), [current architecture](../../02-design/00-architecture/current-architecture.md)
+- **Related:** [backend interfaces](../../03-api/backend-interfaces.md), [component tests](../../../tests/test_component_boundaries.py)
 
 **Ship the backend as an installable plugin so users can select it without
 changing Scrapy Extension.** Register it in the `scrapy_extension.backends`
@@ -531,7 +531,7 @@ Also verify the lazy-import rule manually: importing `scrapy_extension.backends.
 
 ## See Also
 
-- [Architecture checks](../../02-design/00-architecture/current-architecture.md)
+- [Component tests](../../../tests/test_component_boundaries.py)
 - [README](../../../README.md) — installation, quick start, backend configuration.
 - `src/scrapy_extension/backends/base.py` — the `Backend` / `QueueBackend` /
   `SetBackend` / `StorageBackend` interfaces your class implements.

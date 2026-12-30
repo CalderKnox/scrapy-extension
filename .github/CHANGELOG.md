@@ -1083,7 +1083,7 @@ before allowing a new worker to consume the backlog.
     class/type-name helpers live in `core.types`; `_submit_thread` wrappers
     share `_submit_thread_with`; and snapshot chunk-key formatting routes
     through `_chunk_key` with a reusable logical digest.
-  - The architecture index and [Decision 0002](../docs/02-design/01-decisions/0002-fail-closed-lifecycle-boundaries.md)
+  - The architecture index and [Decision 0002](https://github.com/CalderKnox/scrapy-extension/blob/5b0f2515eb0c1d1eacde7b710bd41e0d4e67a9aa/docs/02-design/01-decisions/0002-fail-closed-lifecycle-boundaries.md)
     define fail-closed ownership, settlement, redaction, and snapshot invariants;
     regression tests are linked from the decision.
   - **The `dev` dependency group is minimal, and deptry gates dependency
