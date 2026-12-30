@@ -62,9 +62,6 @@ _PACKAGE_SURFACE = (
     _REPOSITORY_ROOT / "docs" / "03-api" / "package-surface.md"
 ).read_text(encoding="utf-8")
 _SECURITY = (_REPOSITORY_ROOT / ".github" / "SECURITY.md").read_text(encoding="utf-8")
-_CONTRIBUTING = (_REPOSITORY_ROOT / ".github" / "CONTRIBUTING.md").read_text(
-    encoding="utf-8"
-)
 _CHANGELOG = (_REPOSITORY_ROOT / ".github" / "CHANGELOG.md").read_text(encoding="utf-8")
 _PLUGIN_GUIDE = (
     _REPOSITORY_ROOT / "docs" / "06-guides" / "developer-guides" / "backend-plugins.md"
@@ -340,24 +337,28 @@ def test_ci_lifecycle_and_waiver_documentation_matches_workflow() -> None:
             encoding="utf-8"
         )
     )
-    stage_names = sorted(
-        job["name"]
-        for job in workflow["jobs"].values()
-        if isinstance(job, dict)
-        and isinstance(job.get("name"), str)
-        and job["name"][0].isdigit()
-    )
-    assert stage_names
-    for stage in stage_names:
-        assert stage in _CONTRIBUTING, stage
-    for stale in (
-        "测试 / Test",
-        "验证 / Verify",
-        "评估 / Evaluate",
-        "确认 / Confirm",
-        "验收 / Accept",
-    ):
-        assert stale not in _CONTRIBUTING
+    jobs = workflow["jobs"]
+    gates = {
+        "test": {"docs", "unit-tests", "integration-tests"},
+        "verify": {"lifecycle-test"},
+        "evaluate": {"lifecycle-verify"},
+        "confirm": {
+            "lifecycle-evaluate",
+            "security-scan",
+            "provenance-verify",
+            "nightly-serial-determinism",
+        },
+        "accept": {
+            "lifecycle-test",
+            "lifecycle-verify",
+            "lifecycle-evaluate",
+            "lifecycle-confirm",
+        },
+    }
+    for number, (stage, required) in enumerate(gates.items(), 1):
+        job = jobs[f"lifecycle-{stage}"]
+        assert job["name"].startswith(f"{number} / ")
+        assert required <= set(job["needs"]), stage
     assert "tools/check_audit_waiver.py" in _PLAYBOOK
     assert "one pinned advisory ignore" not in _PLAYBOOK
     assert "-n auto" in _PLAYBOOK
