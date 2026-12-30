@@ -1567,3 +1567,15 @@ def test_ci_parallelizes_pr_lanes_and_gates_serial_order_nightly() -> None:
         for run in nightly_runs
     )
     assert not any("--cov-report=json" in run for run in nightly_runs)
+
+
+def test_development_brokers_publish_only_on_loopback() -> None:
+    path = Path(__file__).parent / "integration" / "docker-compose.yml"
+    services = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]
+    for name, service in services.items():
+        assert service.get("network_mode") != "host", name
+        for port in service.get("ports", []):
+            if isinstance(port, dict):
+                assert port.get("host_ip") in {"127.0.0.1", "::1"}, (name, port)
+            else:
+                assert str(port).startswith(("127.0.0.1:", "[::1]:")), (name, port)
