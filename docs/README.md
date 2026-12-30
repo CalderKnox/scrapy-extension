@@ -57,33 +57,3 @@ decision record (ADR). Keep a local implementation choice in a design note.
 
 Promote a design note to an ADR if it starts to affect other components,
 security, compliance or long-term compatibility. Link the new ADR from the note.
-
-### Conventions
-
-1. Copy the destination directory's `_template.md`. Use one topic per file,
-   named `kebab-case.md` or `NNNN-<slug>.md` for RFCs and ADRs.
-2. Replace every placeholder. Keep the template's metadata below the title:
-   `Status`, `Owner`, `Last reviewed`/`Last updated`, `Related`. Use ISO dates
-   (`YYYY-MM-DD`).
-3. Add the file to the section's `README.md`. Prefer relative links so readers
-   can navigate in a checkout as well as on GitHub.
-
-### Document quality
-
-Use a **pyramid structure** so readers can act on the opening paragraph.
-
-1. **Lead with the answer.** State the decision, outcome or safest first action
-   immediately after the metadata.
-2. **Group the reasons.** Give each major risk or choice its own heading.
-   Use a table when readers need to compare options.
-3. **Put evidence next to the claim.** Follow each recommendation with the
-   relevant command, test or example. Link to detailed contracts.
-
-For example, open a migration guide with when to stop workers, group changes
-by whether they affect saved data, then show how to verify each migration.
-
-Every visible directory under `docs/` needs both `README.md` and `_template.md`,
-including nested sections. Before opening a pull request, check links, indexes
-and Markdown against [.markdownlint.yaml](../.markdownlint.yaml). The
-[CI documentation job](../.github/workflows/ci.yml) checks directory structure,
-required ADR/design links and Markdown before any other job runs.

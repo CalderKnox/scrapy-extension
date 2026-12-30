@@ -1,9 +1,5 @@
 # Design decisions
 
-**If ownership is uncertain, stop before settling or repeating work.**
-Check which client received a delivery and whether the queue or snapshot
-can survive a crash.
-
 ## Start here
 
 | Decision | Topic | Status |

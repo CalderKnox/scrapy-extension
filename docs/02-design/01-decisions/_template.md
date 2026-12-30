@@ -7,9 +7,4 @@
 
 ## Decision
 
-<!-- State the local decision and its effect on callers. Explain the
-     constraint that drove it, then compare alternatives. -->
-
 ## Context
-
-<!-- Explain the constraints and alternatives that led to this choice. -->

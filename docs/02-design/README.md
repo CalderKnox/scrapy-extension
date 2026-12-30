@@ -1,10 +1,5 @@
 # Design
 
-**Queue admission, delivery and item storage can succeed independently.**
-Publish a shared duplicate marker only after durable admission. Settle a
-delivery through the client that received it. Check item writes separately
-because a download can finish before storage succeeds.
-
 ## Start here
 
 | Question | Section |

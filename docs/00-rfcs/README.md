@@ -6,16 +6,10 @@ alternatives and explain how to roll out the change.
 
 ## Contents
 
-_None yet._
+[Proposal template](_template.md)
 
 | RFC | Title | Status |
 | --- | ----- | ------ |
-
-## Writing an RFC
-
-Copy [_template.md](_template.md) to `NNNN-<slug>.md`, numbering sequentially
-from `0001`, and fill it in. Add a row to the table above and keep its status
-current.
 
 ## Lifecycle
 

@@ -7,9 +7,4 @@
 
 ## Summary
 
-<!-- Name the guarantee and the failure it prevents. Identify the components
-     responsible, then link each boundary to its tests. -->
-
 ## Contracts
-
-<!-- Executable contracts, owning modules, and evidence tests. -->
