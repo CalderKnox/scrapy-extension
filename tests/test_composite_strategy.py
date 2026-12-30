@@ -198,3 +198,15 @@ def test_fractional_boundaries_and_stable_aging(monkeypatch):
     assert queue.pop("q") == b"delayed"
     now += 100_000_000
     assert queue.pop("q") == b"new"
+
+
+def test_warning_failure_preserves_accepted_items(monkeypatch):
+    monkeypatch.setattr(composite, "monotonic_ns", lambda: 0)
+    warning = MagicMock(side_effect=RuntimeError("logging failed"))
+    monkeypatch.setattr(composite.logger, "warning", warning)
+    queue = CompositeQueueStrategy(MagicMock(), max_held=1)
+    for item in (b"a", b"b", b"c"):
+        queue.push("q", item, delay=1)
+    warning.assert_called_once()
+    monkeypatch.setattr(composite, "monotonic_ns", lambda: 10**9)
+    assert [queue.pop("q") for _ in range(4)] == [b"a", b"b", b"c", None]

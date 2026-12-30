@@ -228,7 +228,8 @@ class CompositeQueueStrategy(QueueStrategy):
             try:
                 logger.warning("Composite delay heap exceeded max_held=%d", self._limit)
             except Exception:
-                pass
+                # The item is already queued. Reporting failure could trigger a retry.
+                return
 
     def _dispatch(self, state: _State, now: int) -> bytes:
         service = Fraction(0)
