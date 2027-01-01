@@ -951,16 +951,25 @@ class JSONSerializer:
         wrapper_name: str | None = None
         encoded: object = None
         wire: bytes | None = None
+        text: str | None = None
         try:
             if _is_plain_json_payload(obj):
                 encoded = obj
             else:
                 encoded = _encode_json_value(obj)
-            wire = json.dumps(
+            text = json.dumps(
                 encoded,
                 default=_json_default,
                 allow_nan=False,
-            ).encode("utf-8")
+            )
+            # Generated marker dictionaries and escaped pairs also consume depth.
+            # A valid JSON document needs two delimiters per container.
+            if (
+                len(text) > 2 * _MAX_JSON_NESTING_DEPTH
+                and text.count("[") + text.count("{") > _MAX_JSON_NESTING_DEPTH
+            ):
+                _reject_excessive_json_nesting(text)
+            wire = text.encode("utf-8")
         except RecursionError:
             failure_type = ValueError
             failure_message = "JSON payload nesting is too deep"
@@ -975,10 +984,10 @@ class JSONSerializer:
                 failure_type = TypeError
                 failure_message = "Object is not JSON serializable."
         if wrapper_name is not None:
-            del self, obj, encoded, wire
+            del self, obj, encoded, wire, text
             _raise_terminal_secret_serialization_error(wrapper_name)
         if failure_type is not None:
-            del self, obj, encoded, wire
+            del self, obj, encoded, wire, text
             _raise_terminal_serialization_error(failure_type, failure_message)
         assert wire is not None
         return wire
