@@ -348,6 +348,20 @@ class RingBufferQueueStrategy(QueueStrategy):
                 self._generation += 1
                 self._closed = False
 
+    def _recover_atomic_pop(
+        self, queue_name: str, item: bytes, priority: float
+    ) -> None:
+        """Return an admitted pop during drain, without blocking a full ring."""
+        self.bind(queue_name)
+        with self._not_full:
+            if len(self._buffer) >= self._capacity:
+                raise QueueError(
+                    "ring buffer full during recovery",
+                    queue_name=queue_name,
+                    operation="push",
+                )
+            self._buffer.appendleft(item)
+
     def begin_close(self) -> None:
         """Stop accepting pushes and wake blocked pushers without clearing state."""
         with self._not_full:

@@ -571,6 +571,12 @@ class QueueStrategy(ABC):
     def open(self) -> None:  # noqa: B027
         """Lifecycle hook — prepare the strategy. Default no-op."""
 
+    def _recover_atomic_pop(
+        self, queue_name: str, item: bytes, priority: float
+    ) -> None:
+        """Return a delivery under its existing lease, including during drain."""
+        self.push(queue_name, item, priority=priority)
+
     def begin_close(self) -> None:  # noqa: B027
         """Stop blocking operations without destroying snapshot state.
 
@@ -595,7 +601,7 @@ class QueueStrategy(ABC):
         :class:`~scrapy_extension.queue.queue.BackendQueue` calls this on
         :meth:`close` and persists the result via the connection manager's
         storage backend (when storage-capable); ``None`` means "nothing to
-        persist" and skips the store.
+        persist" and publishes an empty checkpoint when storage is available.
 
         Returns:
             Bytes blob consumed by :meth:`restore`, or ``None``.

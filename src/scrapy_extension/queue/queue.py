@@ -955,6 +955,12 @@ class BackendQueue:
                     result = self._process_pop(data, ack_token)
                 except BaseException as exc:
                     processing_failure = exc
+            # An interrupted atomic delivery must be returned before close can
+            # checkpoint. Empty polls and broker deliveries need no repush.
+            if result is not None and ack_token is None:
+                return self._finish_pop_result(
+                    result, processing_failure, raw_payload=raw_payload
+                )
         finally:
             self._end_operation()
         return self._finish_pop_result(
@@ -1050,7 +1056,7 @@ class BackendQueue:
         ) from None
 
     def _emit_pop_monitor(self) -> None:
-        """Observe a pop attempt after releasing the operation gate."""
+        """Observe a pop attempt while protecting any atomic recovery."""
         # Emit on every pop call — ``queue/pop_attempt_count`` (R14-D rename) is
         # the consumer-liveness signal (pop attempts per second), independent of
         # whether an item was returned. A worker popping an empty queue is itself
@@ -1141,10 +1147,16 @@ class BackendQueue:
         first_error: BaseException | None = None
         for _attempt in range(3):
             try:
-                self._strategy.push(self.queue_name, data, priority=priority)
-                return first_error
+                if issubclass(type(self._strategy), QueueStrategy):
+                    self._strategy._recover_atomic_pop(self.queue_name, data, priority)
+                else:
+                    self._strategy.push(self.queue_name, data, priority=priority)
+                return first_error if not isinstance(first_error, Exception) else None
             except BaseException as exc:
-                if first_error is None:
+                if first_error is None or (
+                    isinstance(first_error, Exception)
+                    and not isinstance(exc, Exception)
+                ):
                     first_error = exc
         return first_error
 

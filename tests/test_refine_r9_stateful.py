@@ -2249,7 +2249,7 @@ def test_atomic_pop_preserves_delivery_when_identity_unavailable() -> None:
     assert backend.entries("identity-queue") == [(_url(3), 0.0)]
 
 
-def test_foreign_envelope_repush_failure_does_not_lose_atomic_delivery() -> None:
+def test_foreign_envelope_successful_retry_preserves_one_atomic_delivery() -> None:
     manager = _BrokerAckManager()
     manager.queue_backend = _QueueBackendStub()
     backend = manager.queue_backend
@@ -2268,7 +2268,7 @@ def test_foreign_envelope_repush_failure_does_not_lose_atomic_delivery() -> None
     )
     backend.fail_next_push = True
 
-    with pytest.raises(QueueError, match="Unable to return a foreign"):
-        consumer.pop()
+    assert consumer.pop() is None
+    assert not backend.fail_next_push
 
     assert backend.entries("foreign-queue") == [(_url(4), 0.0)]

@@ -295,6 +295,17 @@ class CompositeQueueStrategy(QueueStrategy):
         with self._changed:
             self._closing = False
 
+    def _recover_atomic_pop(
+        self, queue_name: str, item: bytes, priority: float
+    ) -> None:
+        """An admitted delivery may return until the queue finishes draining."""
+        self.bind(queue_name)
+        priority = normalize_finite_number(priority, "priority")
+        with self._changed:
+            self._ready(self._state, "default", monotonic_ns(), priority, item)
+            self._state.depth += 1
+            self._changed.notify_all()
+
     def begin_close(self) -> None:
         with self._changed:
             self._closing = True
