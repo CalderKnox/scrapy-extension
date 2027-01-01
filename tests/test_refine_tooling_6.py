@@ -225,17 +225,7 @@ def test_explicit_timeout(request):
 def test_dependabot_prs_skip_attestation_provenance_and_security_scan() -> None:
     """Dependabot PRs have a read-only token and no OIDC, like fork PRs."""
     workflow = _workflow()
-    attest_step = next(
-        step
-        for job in workflow["jobs"].values()
-        for step in _steps(job)
-        if str(step.get("uses", "")).startswith("actions/attest-build-provenance")
-    )
-    assert "github.event.pull_request.user.login != 'dependabot[bot]'" in _normalized(
-        attest_step["if"]
-    )
-
-    for job_name in ("security-scan", "provenance-verify"):
+    for job_name in ("security-scan", "provenance-attest", "provenance-verify"):
         condition = _normalized(workflow["jobs"][job_name]["if"])
         assert "github.event.pull_request.user.login != 'dependabot[bot]'" in condition
         assert (

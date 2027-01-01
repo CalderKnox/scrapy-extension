@@ -190,6 +190,14 @@ def test_attesting_job_scopes_oidc_and_attestation_write() -> None:
     attesting = _attesting(workflow)
     assert len(attesting) == 1
     attesting_job_name, attesting_job = attesting[0]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert attesting_job_name == "provenance-attest"
+    assert set(attesting_job["needs"]) == {"docs", "unit-tests"}
+    download, validate, attest = _steps(attesting_job)
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert download["with"] == {"name": "ci-lifecycle-evidence"}
+    assert "cd dist" in validate["run"]
+    assert attest["uses"].startswith(_ATTEST_ACTION)
     assert attesting_job["permissions"] == {
         "contents": "read",
         "id-token": "write",
@@ -216,15 +224,11 @@ def test_attesting_job_scopes_oidc_and_attestation_write() -> None:
             assert permissions != "write-all", (path.name, job_name)
 
 
-def test_attest_step_is_skipped_for_fork_pull_requests() -> None:
+def test_attest_job_is_skipped_for_fork_pull_requests() -> None:
     """R1: a read-only fork token must skip attestation, never fail it."""
-    attest_step = next(
-        step
-        for job in _load("ci.yml")["jobs"].values()
-        for step in _steps(job)
-        if str(step.get("uses", "")).startswith(_ATTEST_ACTION)
-    )
-    condition = _normalized(str(attest_step["if"]))
+    jobs = _load("ci.yml")["jobs"]
+    condition = _normalized(jobs["provenance-attest"]["if"])
+    assert condition == _normalized(jobs["provenance-verify"]["if"])
 
     assert _PULL_REQUEST_GUARD in condition
     assert _REPOSITORY_GUARD in condition
@@ -237,7 +241,7 @@ def test_provenance_verify_job_proves_the_attestation_inside_ci() -> None:
     job = workflow["jobs"]["provenance-verify"]
 
     assert job["name"] == "Verify · artifact provenance"
-    assert set(job["needs"]) == {"docs", "unit-tests"}
+    assert set(job["needs"]) == {"docs", "unit-tests", "provenance-attest"}
     condition = _normalized(str(job["if"]))
     assert _PULL_REQUEST_GUARD in condition
     assert _REPOSITORY_GUARD in condition

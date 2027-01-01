@@ -72,20 +72,6 @@ jobs:
     # GitHub Actions' multi-hour default timeout.  The normal suite completes
     # in minutes; 30 minutes leaves headroom for a cold runner.
     timeout-minutes: 30
-    # This is the only job that mints attestations, so the OIDC token and the
-    # attestation write scope are granted here and nowhere else. Everything
-    # else stays on the workflow-level `contents: read` default.
-    #
-    # GitHub scopes permissions per JOB, never per step, so every matrix lane of
-    # this job — and any code a same-repository contributor's branch adds to it
-    # — can request an OIDC token even though only the 3.11 lane's attest step
-    # uses one. Fork pull requests are granted neither scope and skip the step.
-    # Narrowing this further means extracting the build into a dedicated job,
-    # which is a separate change with its own blast-radius review.
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -212,44 +198,6 @@ jobs:
       - name: Verify wheel and source artifact manifests
         if: matrix.python-version == '3.11'
         run: uv run --no-sync python tools/verify_dist_manifests.py dist
-      - name: Verify reproducible checksums and assert attestation subjects
-        if: matrix.python-version == '3.11'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd dist
-          shopt -s nullglob
-          wheels=(*.whl)
-          sdists=(*.tar.gz)
-          # `subject-path: dist/*` in the attest step below expands to the
-          # run's own build output only. Pin that to exactly one wheel, one
-          # sdist and SHA256SUMS, and re-check the checksums before any
-          # attestation is minted.
-          test "${#wheels[@]}" -eq 1
-          test "${#sdists[@]}" -eq 1
-          test "$(wc -l < SHA256SUMS)" -eq 2
-          sha256sum --check --strict SHA256SUMS
-          subjects=(*)
-          test "${#subjects[@]}" -eq 3
-          printf 'attestation subjects: %s\n' "${subjects[*]}"
-      - name: Attest build provenance for the wheel, sdist and checksums
-        # A fork pull request reaches this workflow with a read-only token and
-        # no OIDC identity in the base repository, so an attestation cannot be
-        # minted. Skip instead of failing: `provenance-verify` and
-        # `4 / Confirm` treat that skip as the documented fork outcome. The
-        # head repository must match on BOTH owner and name — a fork parked
-        # under the same owner is still a fork and still gets no token.
-        # Dependabot PRs are likewise treated as fork-originated by GitHub
-        # (read-only token, no id-token scope), so skip those too.
-        if: >-
-          matrix.python-version == '3.11'
-          && (github.event_name != 'pull_request'
-          || (github.event.pull_request.head.repo.owner.login == github.repository_owner
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.event.pull_request.user.login != 'dependabot[bot]'))
-        uses: actions/attest-build-provenance@v4.2.2
-        with:
-          subject-path: dist/*
       - name: Test the extracted sdist in its own locked environment
         if: matrix.python-version == '3.11'
         shell: bash
@@ -706,14 +654,52 @@ jobs:
           path: audit-report.txt
           retention-days: 14
 
-  # Provenance gate — proves the attestation the build lane minted, instead of
-  # only creating it. Skipped for fork pull requests for the same reason the
-  # attestation itself is: their token cannot read this repository's
-  # attestations, so the job must not fail on an artifact it may not verify.
-  # Dependabot PRs get the same read-only token/OIDC restriction and skip too.
+  # Only this checkout-free job can mint provenance. Fork and Dependabot
+  # PRs still build and test the same evidence with read-only permissions.
+  provenance-attest:
+    needs: [docs, unit-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.pull_request.head.repo.owner.login == github.repository_owner
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ci-lifecycle-evidence
+      - name: Verify reproducible checksums and assert attestation subjects
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob dotglob
+          wheels=(*.whl)
+          sdists=(*.tar.gz)
+          # `subject-path: dist/*` in the attest step below expands to the
+          # run's own build output only. Pin that to exactly one wheel, one
+          # sdist and SHA256SUMS, and re-check the checksums before any
+          # attestation is minted.
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+          test "$(wc -l < SHA256SUMS)" -eq 2
+          sha256sum --check --strict SHA256SUMS
+          subjects=(*)
+          test "${#subjects[@]}" -eq 3
+          printf 'attestation subjects: %s\n' "${subjects[*]}"
+      - name: Attest build provenance for the wheel, sdist and checksums
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: dist/*
+
   provenance-verify:
     name: "Verify · artifact provenance"
-    needs: [docs, unit-tests]
+    needs: [docs, unit-tests, provenance-attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >-

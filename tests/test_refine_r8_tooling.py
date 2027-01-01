@@ -76,7 +76,7 @@ def test_workflow_action_refs_are_release_tags_and_permissions_are_least_privile
     """Remote actions use release tags, and write scopes stay on owning jobs."""
     remote_ref = re.compile(r"^[^@\s]+@v\d+(?:\.\d+\.\d+)?$")
     expected_job_permissions = {
-        ("ci.yml", "unit-tests"): {
+        ("ci.yml", "provenance-attest"): {
             "contents": "read",
             "id-token": "write",
             "attestations": "write",
