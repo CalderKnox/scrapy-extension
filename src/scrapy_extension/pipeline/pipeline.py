@@ -1232,7 +1232,20 @@ class BackendPipeline:
                     self._close_owner_thread_id = None
                     self._store_condition.notify_all()
                 self._async_tail = succeed(None)
+        if not close_started:
+            return self._bound_fifo_wait(public_result, "pipeline close")
         return public_result
+
+    def _bound_fifo_wait(self, result: Deferred[_T], operation: str) -> Deferred[_T]:
+        """Include time queued behind earlier workers in the caller's budget."""
+        caller = bounded_deferred(
+            result, timeout=self._reactor_io_timeout, operation=operation
+        )
+        # The worker adapter starts its own clock only at the head of the FIFO.
+        # Its late result is internal; the authoritative tail still owns cleanup.
+        if caller is not result:
+            result.addErrback(lambda _failure: None)
+        return caller
 
     @storage_operation_error_boundary(
         "store",
@@ -1615,6 +1628,8 @@ class BackendPipeline:
                     self._async_tail = succeed(None)
                     raise first_exc from None
             self._async_tail = operation
+        if not start_started:
+            return self._bound_fifo_wait(public_result, "pipeline store")
         return public_result
 
     @serialization_error_boundary(
