@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import uuid
+import weakref
 from collections.abc import AsyncIterable, Callable, Iterable, Mapping, MutableMapping
 from inspect import getattr_static, isawaitable
 from typing import TYPE_CHECKING, Any, cast
@@ -55,6 +56,7 @@ from scrapy_extension.queue.snapshot import (
 )
 from scrapy_extension.queue.strategies.base import (
     QueueStrategy,
+    _BoundQueueAckToken,
     _QueueAckToken,
 )
 from scrapy_extension.utils._config import (
@@ -437,6 +439,8 @@ class _BackendDownloadFailureErrback:
     def __init__(self, scheduler: BackendScheduler, original: Any | None) -> None:
         self.scheduler = scheduler
         self.original = original
+        self.response_source: weakref.ReferenceType[Request] | None = None
+        self.response_token: Any = None
 
     def __call__(self, failure: Any) -> Any:
         request = getattr(failure, "request", None)
@@ -2347,6 +2351,15 @@ class BackendScheduler:
         correct under ``CONCURRENT_REQUESTS > 1``.
         """
         del response, spider
+        if isinstance(request, Request) and isinstance(
+            request.errback, _BackendDownloadFailureErrback
+        ):
+            # Request.replace() shares the transient wrapper, even when a copy
+            # waits until after the ACK worker has retired its scheduler claim.
+            request.errback.response_source = weakref.ref(request)
+            request.errback.response_token = request.meta.get(
+                BACKEND_ACK_TOKEN_META_KEY
+            )
         return self._ack_request_token(
             request,
             log_message="Failed to ack message after response_received",
@@ -2754,6 +2767,12 @@ class BackendScheduler:
         """Remove this scheduler's transient failure wrapper before enqueue."""
         errback = request.errback
         if isinstance(errback, _BackendDownloadFailureErrback):
+            if (
+                errback.response_source is not None
+                and errback.response_source() is not request
+                and errback.response_token is not None
+            ):
+                self._remove_request_token_if_same(request, errback.response_token)
             request.errback = errback.original
 
     def _wrap_download_failure(self, request: Request) -> None:
@@ -3419,6 +3438,14 @@ class BackendScheduler:
         # meta until the replacement push, durable duplicate handoff, or ordinary
         # tokenless duplicate drop commits.
         self._restore_original_errback(request)
+        # A callback can replace the errback too. Bound deliveries still carry
+        # their own terminal state after the in-flight claim has been released.
+        token = request.meta.get(BACKEND_ACK_TOKEN_META_KEY)
+        if isinstance(token, _BoundQueueAckToken):
+            with self._settlement_lock:
+                claimed = token in self._settlement_claims
+            if claimed or token.state != "pending":
+                self._remove_request_token_if_same(request, token)
         # Consume even when filtering is disabled: the flag must not reach the wire.
         skip_once = request.meta.pop("skip_dupefilter_once", False)
         priority = request.priority
