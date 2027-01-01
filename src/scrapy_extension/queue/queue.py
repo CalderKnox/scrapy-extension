@@ -196,6 +196,7 @@ class BackendQueue:
         spider: Spider | None = None,
         project_name: str | None = None,
         allow_cross_spider: bool = False,
+        legacy_body_format: str = "auto",
         queue_strategy: QueueStrategy | None = None,
         max_item_bytes: int = DEFAULT_QUEUE_MAX_ITEM_BYTES,
         monitor: Monitor | None = None,
@@ -220,6 +221,7 @@ class BackendQueue:
             allow_cross_spider: Explicit opt-in for a deliberately shared legacy
                 queue. When false, stamped envelopes for another identity are
                 rejected and left available for the owning consumer.
+            legacy_body_format: Interpret unmarked bodies as auto, utf8 or base64.
             queue_strategy: Optional queue-semantics strategy. When ``None``
                 (default), a ``PassthroughQueueStrategy`` delegates push/pop to the
                 QueueBackend unchanged — preserving the pre-strategy behavior.
@@ -282,6 +284,13 @@ class BackendQueue:
             raise ValueError("project_name must be a string.")
         self._project_name = project_name or project_name_from_spider(spider)
         self._allow_cross_spider = allow_cross_spider
+        if type(legacy_body_format) is not str or legacy_body_format not in (
+            "auto",
+            "utf8",
+            "base64",
+        ):
+            raise ValueError("legacy_body_format must be auto, utf8 or base64.")
+        self._legacy_body_format = legacy_body_format
         self.max_item_bytes = max_item_bytes
         self.depth_sample_every = max(1, depth_sample_every)
         self._pop_rate_window_s = pop_rate_window_s
@@ -1245,7 +1254,7 @@ class BackendQueue:
             # malformed priority is poison, not a delivery that may be republished.
             self._validate_serialized_priority(request_dict)
             self._validate_envelope_identity(request_dict)
-            self._decode_body(request_dict)
+            self._decode_body(request_dict, legacy_format=self._legacy_body_format)
             self._validate_request_dict(request_dict)
             request = self._request_from_dict(request_dict)
         except _EnvelopeIdentityUnavailable:
@@ -1328,7 +1337,9 @@ class BackendQueue:
         return self._strategy.pop_with_ack(self.queue_name, timeout)
 
     @staticmethod
-    def _decode_body(request_dict: dict[str, Any]) -> None:
+    def _decode_body(
+        request_dict: dict[str, Any], *, legacy_format: str = "auto"
+    ) -> None:
         """Decode base64 body back to bytes in-place.
 
         Reverses ``_request_to_dict``'s base64 encoding so Scrapy's
@@ -1356,11 +1367,14 @@ class BackendQueue:
         body = request_dict.get("body")
         if body is None:
             return
+        if codec is None and legacy_format == "utf8" and isinstance(body, str):
+            request_dict["body"] = body.encode("utf-8")
+            return
         legacy_bytes: bytes | None = None
         try:
             request_dict["body"] = base64.b64decode(body, validate=True)
         except (binascii.Error, TypeError, ValueError):
-            if codec == _BODY_CODEC_BASE64_V1:
+            if codec == _BODY_CODEC_BASE64_V1 or legacy_format == "base64":
                 msg = "Invalid base64 body in queued request: body is not valid base64"
                 raise SerializationError(msg, data=body, serializer="json") from None
             # D1: attempt legacy migration — pre-base64 bodies were raw UTF-8.

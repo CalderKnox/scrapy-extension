@@ -56,6 +56,7 @@ def test_invalidated_queue_construction_holds_reservation_until_cleanup_settles(
         _queue_strategy=mocker.MagicMock(),
         _queue_max_item_bytes=1_048_576,
         _allow_cross_spider=False,
+        _legacy_body_format="utf8",
         _queue_depth_sample_every=0,
         _queue_snapshot_owner=None,
         _queue_snapshot_max_bytes=None,
@@ -69,7 +70,7 @@ def test_invalidated_queue_construction_holds_reservation_until_cleanup_settles(
         return_value=factory_scheduler,
     )
     candidate = SimpleNamespace(close=mocker.MagicMock())
-    mocker.patch(
+    create_queue = mocker.patch(
         "scrapy_extension.queue.queue.BackendQueue",
         return_value=candidate,
     )
@@ -77,6 +78,7 @@ def test_invalidated_queue_construction_holds_reservation_until_cleanup_settles(
     with pytest.raises(RuntimeError, match="queue construction completed after close"):
         spider.get_queue("queue")
 
+    assert create_queue.call_args.kwargs["legacy_body_format"] == "utf8"
     construction = spider._component_constructions["queue"]
     assert not construction.done.is_set()
     factory_scheduler.close.assert_called_once_with("mixin-queue-factory-failed")

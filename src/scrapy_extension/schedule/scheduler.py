@@ -755,6 +755,7 @@ class BackendScheduler:
         queue_snapshot_chunk_bytes: int = DEFAULT_SNAPSHOT_CHUNK_BYTES,
         project_name: str | None = None,
         allow_cross_spider: bool = False,
+        legacy_body_format: str = "auto",
         snapshot_connection_manager: ConnectionManager | None = None,
         owns_snapshot_connection_manager: bool = False,
         owns_connection_manager: bool = True,
@@ -803,6 +804,7 @@ class BackendScheduler:
                 templates. Defaults to Scrapy's ``BOT_NAME`` or ``default``.
             allow_cross_spider: Explicitly disable request-envelope identity
                 fencing for a deliberately shared/legacy queue.
+            legacy_body_format: Decode unmarked queue bodies as auto, utf8 or base64.
             snapshot_connection_manager: Optional storage-capable manager used
                 exclusively by ``BackendQueue`` snapshot restore/persist. The
                 queue's normal operations continue to use ``connection_manager``.
@@ -824,6 +826,7 @@ class BackendScheduler:
         self.queue_key = queue_key
         self._project_name = project_name or DEFAULT_PROJECT_NAME
         self._allow_cross_spider = allow_cross_spider
+        self._legacy_body_format = legacy_body_format
         self.stats = stats
         self.dupefilter = dupefilter
         self._owns_dupefilter: bool = dupefilter is not None
@@ -1222,6 +1225,7 @@ class BackendScheduler:
                 reactor_io_timeout=queue_config.reactor_io_timeout,
                 project_name=queue_config.project_name,
                 allow_cross_spider=queue_config.allow_cross_spider,
+                legacy_body_format=queue_config.legacy_body_format,
                 stats=stats,
                 dupefilter=dupefilter,
                 snapshot_connection_manager=snapshot_connection_manager,
@@ -2168,6 +2172,7 @@ class BackendScheduler:
                 spider=spider,
                 project_name=project_name,
                 allow_cross_spider=self._allow_cross_spider,
+                legacy_body_format=self._legacy_body_format,
                 queue_strategy=self._queue_strategy,
                 max_item_bytes=self._queue_max_item_bytes,
                 monitor=monitor,

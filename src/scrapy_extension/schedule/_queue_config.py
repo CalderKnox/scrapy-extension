@@ -98,6 +98,7 @@ class _QueueComponentConfig:
     queue_key: str | None = None
     project_name: str | None = None
     allow_cross_spider: bool = False
+    legacy_body_format: str = "auto"
     strategy_type: Any | None = None
     composite_policy: CompositePolicy | None = None
     default_delay: float | None = None
@@ -252,8 +253,20 @@ class _QueueComponentConfig:
                 setting_name="SCRAPY_QUEUE_KEY",
                 setting_value=queue_key,
             )
+        body_format = settings.get("SCRAPY_QUEUE_LEGACY_BODY_FORMAT", "auto")
+        if type(body_format) is not str or body_format not in (
+            "auto",
+            "utf8",
+            "base64",
+        ):
+            raise ConfigurationError(
+                "Expected auto, utf8 or base64.",
+                setting_name="SCRAPY_QUEUE_LEGACY_BODY_FORMAT",
+                setting_value=body_format,
+            )
         return replace(
             self,
+            legacy_body_format=body_format,
             queue_key_template=queue_key,
             queue_key=resolved_queue_key,
             project_name=resolved_project_name,

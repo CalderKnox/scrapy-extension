@@ -4,13 +4,17 @@ from unittest.mock import MagicMock
 
 import pytest
 from scrapy import Request
+from scrapy.settings import Settings
 
 from scrapy_extension.exceptions import (
+    ConfigurationError,
     QueueError,
+    SerializationError,
 )
 from scrapy_extension.queue.queue import BackendQueue
 from scrapy_extension.queue.strategies.composite import CompositeQueueStrategy
 from scrapy_extension.queue.strategies.ring_buffer import RingBufferQueueStrategy
+from scrapy_extension.schedule._queue_config import _QueueComponentConfig
 
 
 @pytest.fixture
@@ -106,6 +110,21 @@ def test_recovery_outcome(manager, failure, permanent):
     assert strategy.push.call_count == (3 if permanent else 2)
 
 
+def test_legacy_body_mode(manager):
+    queue = ring(manager, legacy_body_format="utf8")
+    queue._strategy.push(
+        "jobs", queue._serializer.serialize({"url": URL, "body": "test"})
+    )
+    assert queue.pop().body == b"test"
+    queue.push(Request(URL, body=b"test"))
+    assert queue.pop().body == b"test"
+    default = ring(manager)
+    default._strategy.push(
+        "jobs", default._serializer.serialize({"url": URL, "body": "test"})
+    )
+    assert default.pop().body == b"\xb5\xeb-"
+
+
 def test_named_project_leaves_unattributed_checkpoint_intact(manager):
     original = ring(manager)
     original.push(Request(URL))
@@ -114,6 +133,20 @@ def test_named_project_leaves_unattributed_checkpoint_intact(manager):
     assert named.pop() is None
     named.close()
     assert ring(manager).pop().url == URL
+
+
+def test_legacy_setting_and_strict_mode():
+    settings = Settings({"SCRAPY_QUEUE_LEGACY_BODY_FORMAT": "base64"})
+    config = _QueueComponentConfig.from_early_settings(settings)
+    assert (
+        config.with_queue_key(settings, spider_name="example").legacy_body_format
+        == "base64"
+    )
+    with pytest.raises(SerializationError):
+        BackendQueue._decode_body({"body": "hello world"}, legacy_format="base64")
+    settings.set("SCRAPY_QUEUE_LEGACY_BODY_FORMAT", "invalid")
+    with pytest.raises(ConfigurationError):
+        config.with_queue_key(settings, spider_name="example")
 
 
 def test_atomic_monitor_reentrant_close_fails_fast(manager):

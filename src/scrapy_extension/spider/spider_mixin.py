@@ -2000,6 +2000,7 @@ class BackendSpiderMixin(Spider):
                 max_item_bytes=factory_scheduler._queue_max_item_bytes,
                 monitor=monitor,
                 allow_cross_spider=factory_scheduler._allow_cross_spider,
+                legacy_body_format=factory_scheduler._legacy_body_format,
                 depth_sample_every=factory_scheduler._queue_depth_sample_every,
                 pop_rate_window_s=factory_scheduler._monitor_pop_rate_window_s,
                 snapshot_owner=factory_scheduler._queue_snapshot_owner,
