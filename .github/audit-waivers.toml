@@ -9,5 +9,5 @@ affected-range = ">=0.7,<2.20.0"
 waived-lock-range = "==2.20.0"
 rationale = "uv audit still reports PYSEC-2017-83 without a fixed version. GHSA-h7wm-ph43-c39p and Scrapy's release notes identify 2.20.0 as the first patched release; only that reviewed lock is waived."
 owner = "@azwpayne"
-expires = 2026-12-31
+expires = 2027-01-08
 evidence-fixture = ".github/audit-fixtures/PYSEC-2017-83.json"

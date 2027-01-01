@@ -283,7 +283,9 @@ CVE-2017-14158 covers `>=0.7,<2.20.0`. Scrapy 2.20.0 is the first release to
 limit memory across all responses by default. Both distribution formats enforce
 that floor, and `uv.lock` selects 2.20.0.
 
-**Why CI still needs one exception:** on 2026-12-25, an unfiltered
+**The exception expires January 8, 2027 UTC.** On January 1, the owner approved
+renewal for Scrapy 2.20.0 only. [GitHub](https://github.com/advisories/GHSA-h7wm-ph43-c39p)
+lists that version as patched, but OSV still lists no fix. An unfiltered
 `uv audit --locked` reported [PYSEC-2017-83](https://osv.dev/vulnerability/PYSEC-2017-83)
 for 2.20.0 with no fixed version. The [waiver](audit-waivers.toml) applies only
 to that record and the reviewed lock. It cannot authorize 2.19.0 or a future
@@ -291,7 +293,7 @@ update without a new review.
 
 - reviewed lock: `scrapy==2.20.0`;
 - accountable owner: `@azwpayne`;
-- expiry: **2026-12-31** (CI fails on and after this date).
+- expiry: **2027-01-08** (CI fails on and after this date).
 
 Before applying the advisory ID, CI runs `tools/check_audit_waiver.py`. The
 checker rejects missing metadata, malformed advisory-ID or `@owner` grammar,
@@ -305,7 +307,7 @@ negative tests inject dates to exercise expiry deterministically. `uv audit` the
 ignores only the ID emitted by the successful checker, so all other findings
 remain fatal.
 
-**Retire the exception before 2026-12-31 UTC.** The owner must recheck the
+**Retire the exception before 2027-01-08 UTC.** The owner must recheck the
 upstream records and run `uv audit --locked` **without** `--ignore`. A passing
 filtered audit cannot distinguish an absent advisory from a suppressed one.
 The checked-in fixture records the review, not the current upstream status.
