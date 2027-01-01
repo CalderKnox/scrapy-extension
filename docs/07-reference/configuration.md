@@ -92,6 +92,7 @@ These keys are read by the component factories and strategy builders rather than
 | `SCRAPY_BACKEND_SETTINGS` | empty dict | Global nested backend settings; takes precedence over flat settings and environment variables. |
 | `SCRAPY_ACK_UNSAFE_CONCURRENT_REQUESTS` | `false` | Safety opt-out allowing a single-slot-ack queue backend under `CONCURRENT_REQUESTS > 1`. |
 | `SCRAPY_QUEUE_KEY` / `SCRAPY_DUPEFILTER_KEY` | `scheduler-queue:{project}:{spider}` / `dupefilter:{project}:{spider}` | Component keys; literal values are the legacy/shared-key escape hatch. |
+| `SCRAPY_QUEUE_LEGACY_BODY_FORMAT` | `auto` | Decode unmarked bodies as Base64 with UTF-8 fallback. Choose `utf8` for raw text or `base64` for strict decoding. Marked bodies always use Base64. |
 | `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER` | `false` | Skip project/spider identity checks, including malformed stamps. Use only for externally routed shared queues. Does not bypass priority or request validation. |
 | `SCRAPY_DUPEFILTER_CLEAR_ON_OPEN` | `false` | Clear prior fingerprints when the filter opens. |
 | `SCRAPY_DEDUP_MEMORY_MAXSIZE` | `1000000` | Memory-filter LRU cap (`None` unbounded; otherwise `>= 1`). |

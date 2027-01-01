@@ -987,10 +987,10 @@ surfaces are excluded and need explicit operator action:
 
 ## Strategy Snapshots
 
-**Keep readable checkpoints at their existing keys.** No offline rewrite is
-needed. Before replacing workers, check that each worker can still reach the
-same storage and that its complete snapshot key fits. A new owner, spider name
-or queue name selects a different checkpoint.
+**Drain named projects with the old configuration before upgrading.** Verify
+ownership first. Named projects leave unscoped checkpoints untouched, but the
+`default` namespace can still read them. Isolate its storage from old named
+projects. Check the full key size before restarting workers.
 
 - **Elasticsearch:** the repository now rejects keys over 256 UTF-8 bytes
   before writing any chunks. Prior attempts with 257–512 bytes could leave
@@ -1011,14 +1011,24 @@ queue-only global configuration with no storage component can still start, but
 a nonempty stateful strategy now refuses clean close unless storage is configured
 or the operator explicitly selects lossy `BackendScheduler.abort(reason)`.
 
-Without an owner, the logical snapshot key is now a length-prefixed v3
-identity:
+Named projects use v4 keys. An omitted owner has length zero. Changing any
+component selects a different checkpoint.
+
+```text
+queue:snapshot:v4:<project-length>:<project>:<owner-length>:<owner>:<spider-length>:<spider>:<queue-length>:<queue>
+```
+
+If a strategy cannot restore a nonempty checkpoint, normal close cannot
+replace it. Restore the original strategy or use `reset_snapshot()` only
+when you intend to discard the saved state.
+
+The `default` namespace retains v3 keys without an owner:
 
 ```text
 queue:snapshot:v3:<spider-length>:<spider>:<queue-length>:<queue>
 ```
 
-With `SCRAPY_QUEUE_SNAPSHOT_OWNER=<owner>` (or the
+In `default`, with `SCRAPY_QUEUE_SNAPSHOT_OWNER=<owner>` (or the
 `SCRAPY_QUEUE_WORKER_ID` fallback), the logical key becomes a length-prefixed
 v2 identity:
 

@@ -535,6 +535,11 @@ when that loss is intended. In a multi-worker deployment, configure a stable uni
 `SCRAPY_QUEUE_SNAPSHOT_OWNER` per worker; when omitted,
 `SCRAPY_QUEUE_WORKER_ID` is the fallback.
 
+**Drain named projects before upgrading.** Verify checkpoint ownership and
+use the original configuration to drain pending work. Named projects no longer
+read unscoped checkpoints. Keep default storage separate from old named-project
+data. See [snapshot migration](docs/06-guides/user-guides/migration-guide.md#check-storage-and-identity).
+
 After restore, the checkpoint stays in storage until a clean close replaces it
 or a clean drain deletes it. A crash may replay processed entries, but it
 cannot lose the only copy of unprocessed entries.
@@ -570,6 +575,10 @@ values (`passthrough` or `batched`). `BackendPipeline` delegates item writes to 
 |----------|----------|-----------------|
 | `passthrough` (default) | writes each serialized item directly to the selected `StorageBackend` | backend durability applies immediately after `store()` returns |
 | `batched` | buffers backend-bound records and flushes them in global insertion order at threshold / spider close | every record retains the exact backend passed to its `store()` call through age/manual/close drains and partial-failure retry; accepted work is capped across the retry buffer and in-flight snapshot (default: `2 × threshold`), and a full strategy raises `StorageBackpressureError` before accepting another item. One `BatchedStorageStrategy` has one lifecycle owner; a distinct second pipeline attachment is rejected. A hard crash before or during flush can lose buffered or in-flight work. |
+
+DynamoDB checks the 400 KiB item limit, including key and attribute overhead,
+before batched admission. An oversized record is rejected before it can block
+the remaining buffer.
 
 Use `passthrough` when item loss is unacceptable. Use `batched` only when throughput is worth the crash-before-flush trade-off and duplicate writes are acceptable after partial flush retry.
 
@@ -623,6 +632,13 @@ A named spider also checks each request's project and spider fields by default:
 | Two nonempty strings naming another owner | Nacks the delivery or republishes the original bytes after an atomic pop. |
 | One field missing, or either value `null`, `""` or not a string | Raises `SerializationError` and treats the delivery as [poison](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/05-runbooks/runbook.md#poison-payload-handling). |
 
+For unmarked legacy request bodies, `SCRAPY_QUEUE_LEGACY_BODY_FORMAT` defaults
+to `auto` (Base64 first, UTF-8 fallback). Set `utf8` when draining raw text
+producers: `test` is also valid Base64. Use `base64` for strict decoding.
+Drain mixed formats separately. Current marked bodies always use Base64.
+JSON encoding and decoding both limit the wire representation to 900 nested
+containers, including generated type markers.
+
 Direct `BackendQueue` instances without a spider skip this check. Setting
 `SCRAPY_QUEUE_ALLOW_CROSS_SPIDER = True` also bypasses it, including the check
 for malformed stamps. Use this only when the application handles routing.
@@ -653,6 +669,12 @@ Ack is tied to Scrapy downloader response delivery — `response_received` or
 tolerate process death after response download but before item persistence, make
 item processing idempotent and use a durable storage strategy/topology; do not
 read the queue ACK as a pipeline-level at-least-once guarantee.
+
+Callback copies follow normal duplicate filtering even while the response ACK
+is pending. Retry and redirect replacements before response delivery retain
+the source handoff. Atomic pop recovery runs before checkpointing; ordinary
+transient retries that succeed count as recovery. Schedule close outside an
+active atomic pop monitor callback to avoid a reentrant close error.
 
 Replacement publication and source acknowledgement are two broker operations,
 not one distributed transaction. The scheduler orders them as “replacement
@@ -690,8 +712,9 @@ warm-up/release, spider-mixin lifecycle waits (manager connect/close when a
 crawler is attached; crawler-less instances keep the 5-second default), and
 deferred broker acknowledgements run synchronous backend SDK calls in
 Twisted's thread pool so a slow backend does not stop the reactor heartbeat.
-Writes remain FIFO and close retains ownership until the worker operation really
-finishes; a caller-visible timeout does not cancel a Python thread or pretend
+Pipeline store and close deadlines include time waiting behind earlier writes.
+Timed-out queued writes can still run. Writes remain FIFO and close retains
+ownership until the worker finishes; a caller-visible timeout does not cancel a Python thread or pretend
 that a write/ack completed.
 
 Scrapy's `Scheduler.enqueue_request()`, `next_request()`, and
