@@ -341,6 +341,15 @@ def _is_safe_dynamodb_storage_message(_message: str) -> bool:
     return False
 
 
+def _expiry_epoch(ttl: int) -> int:
+    try:
+        return math.ceil(time.time() + ttl)
+    except OverflowError:
+        raise StorageError(
+            _DYNAMODB_STORAGE_STORE_ERROR, operation="store", key=None
+        ) from None
+
+
 def _number_size_upper_bound(value: int) -> int:
     """Return a safe DynamoDB byte estimate for the positive integer value."""
     digits = len(str(abs(value)))
@@ -1189,6 +1198,13 @@ class DynamoDBBackend(Backend, StorageBackend):
                 pass
         return True
 
+    @staticmethod
+    def _validate_batched_store(key: str, data: bytes, ttl: int | None) -> None:
+        """Check the physical item before it can block a batched FIFO drain."""
+        _validate_dynamodb_store_arguments(None, key, data, ttl)
+        expire_at = _expiry_epoch(ttl) if ttl is not None else None
+        _validate_item_size(key, _freeze_storage_buffer(data), expire_at)
+
     # StorageBackend implementation
     @storage_operation_error_boundary(
         "store",
@@ -1222,12 +1238,7 @@ class DynamoDBBackend(Backend, StorageBackend):
         }
         expire_at: int | None = None
         if ttl is not None:
-            try:
-                expire_at = math.ceil(time.time() + ttl)
-            except OverflowError:
-                raise StorageError(
-                    _DYNAMODB_STORAGE_STORE_ERROR, operation="store", key=key
-                ) from None
+            expire_at = _expiry_epoch(ttl)
             item["expire_at"] = expire_at
         _validate_item_size(key, data, expire_at)
         with self._operation("store"):

@@ -28,6 +28,7 @@ import time
 from typing import TYPE_CHECKING
 
 from scrapy_extension.exceptions import (
+    BackendError,
     StorageBackpressureError,
     StorageError,
     storage_operation_error_boundary,
@@ -316,6 +317,15 @@ class BatchedStorageStrategy(StorageStrategy):
             value: The serialized item bytes.
             ttl: Optional time-to-live in seconds.
         """
+        # A deterministic input failure must never become the retry queue's head.
+        # Breaker proxies forward backend-specific hooks and report a missing
+        # attribute as BackendError. Keep validation outside the buffer lock.
+        try:
+            validate = getattr(storage_backend, "_validate_batched_store", None)
+        except BackendError:
+            validate = None
+        if validate is not None:
+            validate(key, value, ttl)
         flush_now = False
         with self._lock:
             if self._closed:
