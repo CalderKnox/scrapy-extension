@@ -1288,6 +1288,7 @@ def _logical_key(
     queue = object.__new__(BackendQueue)
     queue.queue_name = queue_name
     queue._snapshot_owner = owner
+    queue._project_name = "default"
     queue._spider = SimpleNamespace(name=spider) if spider is not None else None
     return queue._snapshot_key()
 

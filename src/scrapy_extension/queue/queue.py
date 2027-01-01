@@ -58,7 +58,10 @@ from scrapy_extension.queue.strategies.base import (
 from scrapy_extension.queue.strategies.passthrough import PassthroughQueueStrategy
 from scrapy_extension.utils._crawler_compat import crawler_late_attr
 from scrapy_extension.utils._drain import bounded_drain_wait
-from scrapy_extension.utils.identity import project_name_from_spider
+from scrapy_extension.utils.identity import (
+    DEFAULT_PROJECT_NAME,
+    project_name_from_spider,
+)
 from scrapy_extension.utils.reactor import (
     DEFAULT_REACTOR_IO_TIMEOUT_S,
     defer_to_thread_ordered,
@@ -2362,10 +2365,8 @@ class BackendQueue:
     def _snapshot_key(self) -> str:
         """Build the storage key for this queue's strategy snapshot.
 
-        Includes the spider name when available so different spiders do not share
-        state. When ``snapshot_owner`` is configured, preserves the existing v2
-        worker identity. Otherwise v3 length-prefixes both logical components so
-        valid ``:`` characters cannot make distinct spider/queue pairs collide.
+        Named projects use v4 length-framed project, owner, spider and queue.
+        The default namespace retains the historical v2/v3 worker keys.
         """
         snapshot_key = ""
         spider_component = ""
@@ -2380,6 +2381,14 @@ class BackendQueue:
                 identity_failed = True
             if identity_failed:
                 raise QueueError("Strategy snapshot identity is unavailable.") from None
+            if self._project_name != DEFAULT_PROJECT_NAME:
+                project = self._project_name
+                owner = self._snapshot_owner or ""
+                return (
+                    f"{self._SNAPSHOT_KEY_PREFIX}v4:{len(project)}:{project}:"
+                    f"{len(owner)}:{owner}:{len(spider_component)}:{spider_component}:"
+                    f"{len(self.queue_name)}:{self.queue_name}"
+                )
             if self._snapshot_owner is not None:
                 owner = self._snapshot_owner
                 snapshot_key = (
@@ -2410,7 +2419,10 @@ class BackendQueue:
         legacy_key = ""
         spider_name: object = None
         try:
-            if self._snapshot_owner is not None:
+            if (
+                self._snapshot_owner is not None
+                or self._project_name != DEFAULT_PROJECT_NAME
+            ):
                 return None
             spider_name = self._snapshot_spider_name()
             presence_failed = False
@@ -2790,6 +2802,11 @@ class BackendQueue:
             tombstone = None
             restore_failed = False
             try:
+                if (
+                    getattr(type(self._strategy), "restore", None)
+                    is QueueStrategy.restore
+                ):
+                    raise QueueError("Strategy cannot restore a nonempty snapshot.")
                 self._strategy.restore(state)
             except Exception:
                 restore_failed = True
