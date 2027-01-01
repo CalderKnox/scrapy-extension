@@ -31,5 +31,5 @@ Each section index lists the documents it contains.
 | [08-archive/ (GitHub only)](https://github.com/azwpayne/scrapy-extension/tree/main/docs/08-archive/) | Superseded documents and project history |
 
 The source distribution excludes the archive, including the
-[September 2026 risk review](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/insight-2026-09-24.md)
-and [maintainer plans and review records](https://github.com/azwpayne/scrapy-extension/tree/main/docs/08-archive/insight/).
+[September 2026 risk review](https://github.com/CalderKnox/scrapy-extension/blob/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/insight-2026-09-24.md)
+and [maintainer plans and review records](https://github.com/CalderKnox/scrapy-extension/tree/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/).

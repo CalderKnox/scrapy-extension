@@ -8,32 +8,18 @@
 with the [documentation index](../README.md). Archived checklists record
 what maintainers planned at the time.
 
-## Start here
+## Review history
 
-- [Archived audits](audit/) — point-in-time reviews and risk reports.
-- [Archived insights](insight/) — maintainer execution history, with a
-  consolidated [execution index](insight/EXECUTION-INDEX.md) and
-  [finding ledger](insight/LEDGER.md).
-- [Codebase maps](codebase-maps/) — source-bound snapshots and architecture
-  audits tied to an exact commit.
-- [Archived superpowers](superpowers/) — retired plans and design specs.
-- [Codebase deep insight](codebase-deep-insight.md) — historical 2026-07
-  component deep dive.
-- [Code review (2026-06-15)](code-review-2026-06-15.md) — standalone historical
-  review.
-
-For current behavior, follow the links from the root [documentation index](../README.md)
-and the project [README](../../README.md). When an archived document conflicts
-with active code or documentation, the active source wins.
+Use the [execution index](https://github.com/CalderKnox/scrapy-extension/blob/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/EXECUTION-INDEX.md) to trace completed work and the [finding ledger](https://github.com/CalderKnox/scrapy-extension/blob/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/LEDGER.md) to look up individual findings.
 
 ## Contents
 
 | Document | Description |
 | -------- | ----------- |
 | [audit/](audit/) | Point-in-time audit reports (cross-validation, prioritized findings, resource lifecycle) |
-| [insight/](insight/) | Round-based SPEC/PLAN/TASK records, deep-insight reports, execution index, and ledger |
+| [insight/](https://github.com/CalderKnox/scrapy-extension/tree/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/) | Round-based SPEC/PLAN/TASK records, deep-insight reports, execution index, and ledger |
 | [codebase-maps/](codebase-maps/) | Source-bound architecture maps and deep-code snapshots |
-| [superpowers/](superpowers/) | Historical implementation plans and design specs |
+| [superpowers/](https://github.com/CalderKnox/scrapy-extension/tree/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/superpowers/) | Historical implementation plans and design specs |
 | [Changelog round notes](changelog-round-notes.md) | Pre-1.0 changelog round narratives moved out of `[Unreleased]` |
 | [November 2026 codebase map](codebase-maps/codegraph-deep-map-2026-11-25.md) | Historical snapshot of commit `d0b49f1` |
 | [Codebase deep insight](codebase-deep-insight.md) | Historical 2026-07 component deep dive, superseded by the active architecture docs |

@@ -181,7 +181,7 @@ operators should know about:
   integer scalar-grammar failures raise `ValidationError`, while
   component/manager startup rebuilds both families as redacted
   `ConfigurationError`. See the
-  [settings-validation spec](https://github.com/azwpayne/scrapy-extension/blob/main/docs/08-archive/insight/SPEC-round8-settings-validation.md).
+  [settings-validation spec](https://github.com/CalderKnox/scrapy-extension/blob/53b1f8c910219e93d5f154b28a297475fd05378f/docs/08-archive/insight/SPEC-round8-settings-validation.md).
 - **`queue_len` depth sampling.** `BackendQueue(depth_sample_every=100)`
   bounds real backend depth probes while a non-zero cached depth is in its
   sampling window, reclaiming pop-path RTT budget at default config
