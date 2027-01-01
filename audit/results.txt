@@ -34,3 +34,31 @@ choice in the rubric and narrows compatibility. Removing that point leaves
 the ranking unchanged. The final implementation passes all eight probes.
 Run .venv/bin/python audit/replay.py from the checkout to replay the candidate
 tests and automatic scores. The judge marks are recorded, not regenerated.
+
+Codec follow-up, 53b1f8c. current.csv: 468 files, 2,412,999 bytes including
+2 previous experiment records. Space-separated inclusive line ranges are
+keyword-based paragraph triage. Description includes navigation and examples.
+This does not establish semantic equivalence or coverage for each claim.
+No tracked root, Cursor rules or skills. Archived specs 57 and 78 now have
+marker collision and nested decimal tests in test_agent_instruction_surface.py.
+
+Arm   Markdown   IDs     Probe / Judge per ID    Median   Own tests passed (runs)
+A        466     1,2,5         8 + 2                10             2/3
+B          7     0,3,6         8 + 2                10             1/3
+C          0     4,7,8         8 + 2                10             3/3
+
+Excluded a labelled pilot and a rate-limited batch before Codex trials.
+Nine independent ephemeral sessions, random order, clean parentless commits,
+matching non-Markdown tree entries. codec-access.jsonl records completed shell
+commands. All opened _json_codec.py. No recorded Markdown reads, including
+all seven API/reference files. Root listings expose file availability. Hidden
+prompts and OS accesses were not independently observable. No project text
+injected by runner. No detectable benefit or harm on this task. Ceiling scores
+and zero observed reads limit inference to availability. Retire both planning
+trees (427 files, 1,326,983 bytes) per codec-plan.txt. Keep public manuals.
+
+Independent blind judge saw only codec-diffs.jsonl, awarding both marks to
+each. All nine compiled and passed every codec_probe.py check (baseline 2/8).
+Own tests were diagnostic only. IDs 2,3,6 matched the word private in macOS
+traceback paths. Changing only the redaction helper to mask frame filenames
+made those three test modules pass (14,12,12). Original patches retained.
