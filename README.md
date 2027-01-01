@@ -538,7 +538,7 @@ when that loss is intended. In a multi-worker deployment, configure a stable uni
 **Drain named projects before upgrading.** Verify checkpoint ownership and
 use the original configuration to drain pending work. Named projects no longer
 read unscoped checkpoints. Keep default storage separate from old named-project
-data. See [snapshot migration](docs/06-guides/user-guides/migration-guide.md#check-storage-and-identity).
+data. See [snapshot migration](https://github.com/CalderKnox/scrapy-extension/blob/main/docs/06-guides/user-guides/migration-guide.md#check-storage-and-identity).
 
 After restore, the checkpoint stays in storage until a clean close replaces it
 or a clean drain deletes it. A crash may replay processed entries, but it
