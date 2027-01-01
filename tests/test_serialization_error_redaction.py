@@ -58,7 +58,10 @@ def _assert_terminal_error_is_redacted(error: BaseException, marker: str) -> Non
     assert error.__cause__ is None
     assert error.__context__ is None
     _assert_value_graph_is_redacted(error, marker)
-    assert marker not in "".join(traceback.format_exception(error))
+    formatted = traceback.TracebackException.from_exception(error)
+    for frame in formatted.stack:
+        frame.filename = "<source>"
+    assert marker not in "".join(formatted.format())
 
     trace = error.__traceback__
     while trace is not None:
@@ -66,6 +69,20 @@ def _assert_terminal_error_is_redacted(error: BaseException, marker: str) -> Non
         if is_package_frame(frame.f_code.co_filename):
             _assert_value_graph_is_redacted(frame.f_locals, marker)
         trace = trace.tb_next
+
+
+def test_traceback_paths_do_not_trigger_false_leaks() -> None:
+    def fail(message: str) -> None:
+        raise ValueError(message)
+
+    fail.__code__ = fail.__code__.replace(co_filename="/private/var/test.py")
+    with pytest.raises(ValueError) as caught:
+        fail("invalid input")
+    _assert_terminal_error_is_redacted(caught.value, "private")
+    with pytest.raises(ValueError) as leaked:
+        fail("private")
+    with pytest.raises(AssertionError):
+        _assert_terminal_error_is_redacted(leaked.value, "private")
 
 
 def _capture_monitor_errors(
